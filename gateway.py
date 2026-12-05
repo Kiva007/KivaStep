@@ -704,6 +704,7 @@ class Handler(BaseHTTPRequestHandler):
                     rid, "settled", math.ceil(estimate),
                     prompt_tokens=counts["input"],
                     completion_tokens=counts["output"],
+                    cached_input_tokens=counts["cached_input"],
                     latency_ms=latency, credits=float(estimate))
             else:
                 self.server.ledger.finish(rid, "unknown", latency_ms=latency)
@@ -1111,7 +1112,7 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
         rows.append(f"""<tr><td>{esc(row['at'])}</td><td>{esc(row['model'])}</td>
 <td><span class="ks-status {status_classes[row['status']]}">{labels[row['status']]}</span></td>
 <td>{row['reserved']:,}</td><td>{esc(row['consumed'] if row['consumed'] is not None else '—')}</td>
-<td>{num(row.get('prompt_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
+<td>{num(row.get('prompt_tokens'))}</td><td>{num(row.get('cached_input_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
 <td>{latency}</td><td>{credits}</td><td><code>{esc(row['id'])}</code></td></tr>""")
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>KivaStep 正式网关 · 我的用量</title>
@@ -1140,9 +1141,9 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
 <button name="action" value="create_key">新建 Key</button></form>
 <div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的 Key（可横向滚动）"><table><thead><tr><th>Key（前缀）</th><th>备注</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead>
 <tbody>{''.join(key_rows) or '<tr><td colspan="5">没有 Key</td></tr>'}</tbody></table></div></section>
-<section id="calls"><h2>最近 30 条调用</h2><p>输入 / 输出 tokens 与耗时按真实上游 usage 记录。Credits 列按官方价格换算填入。</p>
-<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的最近调用（可横向滚动）"><table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th></tr></thead>
-<tbody>{''.join(rows) or '<tr><td colspan="10">没有调用</td></tr>'}</tbody></table></div></section>
+<section id="calls"><h2>最近 30 条调用</h2><p>输入 / 输出 tokens 与耗时按真实上游 usage 记录。缓存命中 tokens 已包含在输入中；0 表示未命中，— 表示无记录。Credits 列按官方价格换算填入。</p>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的最近调用（可横向滚动）"><table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>缓存命中</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan="11">没有调用</td></tr>'}</tbody></table></div></section>
 </main></div>{bfcache_script(nonce)}</html>"""
 
 
@@ -1214,7 +1215,7 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
             name_html += ' <span class="ks-del">已删除成员</span>'
         recent.append(f"""<tr><td>{esc(row['at'])}</td><td>{name_html}</td><td>{esc(row['model'])}</td>
 <td>{labels[row['status']]}</td><td>{row['reserved']:,}</td><td>{esc(row['consumed'] if row['consumed'] is not None else '—')}</td>
-<td>{num(row.get('prompt_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
+<td>{num(row.get('prompt_tokens'))}</td><td>{num(row.get('cached_input_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
 <td>{latency}</td><td>{credits}</td>
 <td><code>{esc(row['id'])}</code></td><td>{release_btn}</td></tr>""")
     if quota is None:
@@ -1341,8 +1342,8 @@ small{{display:block}}.ks-inline{{display:inline}}
 <tbody>{''.join(rows) or '<tr><td colspan="7">没有成员</td></tr>'}</tbody></table></div></section>
 <div class="ks-two-col">{key_html}
 <section id="quota"><h2>上游官方额度（Credits）</h2>{quota_html}</section></div>
-<section id="calls"><h2>最近 30 条调用</h2><p>输入 / 输出 tokens 与耗时按真实上游 usage 记录。Credits 列按官方价格换算填入；待核对的行可用“释放”按钮释放其预留预算。</p><div class="ks-table-scroll" tabindex="0" role="region" aria-label="最近调用和账单（可横向滚动）"><table><thead><tr><th>时间</th><th>成员</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th><th>操作</th></tr></thead>
-<tbody>{''.join(recent) or '<tr><td colspan="12">没有调用</td></tr>'}</tbody></table></div></section></main></div>{bfcache_script(nonce)}</html>"""
+<section id="calls"><h2>最近 30 条调用</h2><p>输入 / 输出 tokens 与耗时按真实上游 usage 记录。Credits 列按官方价格换算填入；待核对的行可用“释放”按钮释放其预留预算。</p><div class="ks-table-scroll" tabindex="0" role="region" aria-label="最近调用和账单（可横向滚动）"><table><thead><tr><th>时间</th><th>成员</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>缓存命中</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th><th>操作</th></tr></thead>
+<tbody>{''.join(recent) or '<tr><td colspan="13">没有调用</td></tr>'}</tbody></table></div></section></main></div>{bfcache_script(nonce)}</html>"""
 
 
 def main():

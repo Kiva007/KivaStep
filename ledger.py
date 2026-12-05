@@ -77,6 +77,11 @@ class Ledger:
               consumed INT, status TEXT NOT NULL CHECK(status IN ('inflight','settled','unknown','released')),
               at TEXT NOT NULL,
               prompt_tokens INT, completion_tokens INT, latency_ms INT, credits REAL);
+            -- Optional metadata kept separately so older gateway versions
+            -- can still write to requests when rolling back the application.
+            CREATE TABLE IF NOT EXISTS request_cache (
+              request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+              cached_input_tokens INTEGER NOT NULL CHECK(cached_input_tokens >= 0));
             CREATE INDEX IF NOT EXISTS requests_member_period ON requests(member_id, period);
             CREATE TABLE IF NOT EXISTS audit (at TEXT NOT NULL, action TEXT NOT NULL, member_id TEXT NOT NULL);
             """)
@@ -320,7 +325,8 @@ class Ledger:
         return request_id
 
     def finish(self, request_id, status, consumed=None, *, prompt_tokens=None,
-               completion_tokens=None, latency_ms=None, credits=None):
+               completion_tokens=None, latency_ms=None, credits=None,
+               cached_input_tokens=None):
         if status not in {"settled", "unknown", "released"}:
             raise ValueError("invalid status")
         with self.connection(write=True) as db:
@@ -338,6 +344,10 @@ class Ledger:
             db.execute("""UPDATE requests SET status=?, consumed=?, prompt_tokens=?,
                 completion_tokens=?, latency_ms=?, credits=? WHERE id=? AND status='inflight'""",
                 (status, consumed, prompt_tokens, completion_tokens, latency_ms, credits, request_id))
+            if (status == "settled" and type(cached_input_tokens) is int
+                    and type(prompt_tokens) is int and 0 <= cached_input_tokens <= prompt_tokens):
+                db.execute("INSERT INTO request_cache VALUES (?,?)",
+                           (request_id, cached_input_tokens))
             # The provider has already run the request. Keep the full measured
             # debit even if it exceeds the hold so future admission sees it.
             if status == "settled" and consumed > row["reserved"]:
@@ -378,7 +388,9 @@ class Ledger:
                 CASE WHEN m.id IS NULL THEN 1 ELSE m.deleted END AS deleted,
                 r.model,r.period,
                 r.reserved,r.consumed,r.status,r.at,r.prompt_tokens,r.completion_tokens,
-                r.latency_ms,r.credits FROM requests r LEFT JOIN members m ON m.id=r.member_id
+                r.latency_ms,r.credits,c.cached_input_tokens
+                FROM requests r LEFT JOIN members m ON m.id=r.member_id
+                LEFT JOIN request_cache c ON c.request_id=r.id
                 WHERE (? IS NULL OR r.member_id=?) ORDER BY r.rowid DESC LIMIT 30""", (member_id, member_id))]
             keys = self.list_keys(member_id)
         return {"period_utc": period, "unit": "credits", "members": members,
