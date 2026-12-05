@@ -14,3 +14,16 @@
 - [ ] 5. 音频：先核 Step Plan 覆盖、官方扣费单位，再按接口分开做 TTS、ASR、语音对话、实时语音；不复用文本 token 的预留规则。按时长或字符计费的协议必须有独立限额和结算；实时最后。
 
 当前：Messages usage 观察器已完成单测；尚未接 HTTP 路由，缓存口径待正式 Step Plan 测试环境核对。参考 [StepFun Messages](https://platform.stepfun.ai/docs/en/api-reference/chat/messages-create) 与 [Claude Code 接入](https://platform.stepfun.ai/docs/en/guides/developer/integrations/claude-code)。
+
+## Messages 适配器接线
+
+先完成成员鉴权与预算预留，再创建 `MessagesObservation(request["model"])`。
+`with StepPlan(official_key).messages(request, observation) as payload:`
+非流式返回已观察的字典；流式返回 `(event_name, raw_frame)` 迭代器。
+原始 SSE 帧（含换行）直接写出，不追加 Chat Completions 的 `[DONE]`。
+在 `message_stop` 帧写出前落账；没有终止或无可信用量保留 unknown。
+收到 `error` 帧或上游读失败也不假定零扣费。不要重试已转发的请求。
+
+`observation.result()` 暴露四项计数。`for_chat_price_table()` 只在缓存读明确且
+缓存写明确为 0 时生成三档用量，并假定三类输入互斥。先用测试桶验证该语义，
+再将它交给生产结算；缺字段或者正数 cache creation 仍不可直接套用此价目表。

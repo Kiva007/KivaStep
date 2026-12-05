@@ -276,6 +276,63 @@ class StepPlan:
                 raise ValueError("upstream is not SSE")
             yield sse_data(response, observation)
 
+    @contextmanager
+    def messages(self, body, observation):
+        """Native Step Plan Messages, with no version/protocol conversion.
+
+        Pass a fresh MessagesObservation. A non-stream response is observed
+        before being yielded. Stream yields (event_name, raw_frame) with the
+        observation updated first; finish the ledger before forwarding the
+        message_stop frame. Never infer completion on EOF.
+        """
+        with self._open("messages", body) as response:
+            if body.get("stream") is not True:
+                value = self._json(response)
+                observation.observe_message(value)
+                yield value
+                return
+            if response.headers.get_content_type() != "text/event-stream":
+                raise ValueError("upstream is not Messages SSE")
+            yield messages_sse_frames(response, observation)
+
+
+def messages_sse_frames(response, observation):
+    """Yield complete native frames, retaining event names and line endings."""
+    frame, data, kind, size, total = [], [], None, 0, 0
+    while True:
+        line = response.readline(MAX_EVENT + 1)
+        if not line:
+            return  # A truncated last frame never becomes a terminal event.
+        size += len(line)
+        total += len(line)
+        if size > MAX_EVENT or total > MAX_STREAM or not line.endswith(b"\n"):
+            raise ValueError("invalid or oversized Messages SSE frame")
+        frame.append(line)
+        field = line.rstrip(b"\r\n")
+        if not field:
+            raw = b"".join(frame)
+            if data:
+                payload = json.loads(b"\n".join(data))
+                if not isinstance(payload, dict) or kind is None or payload.get("type") != kind:
+                    observation.invalid = True
+                    raise ValueError("invalid Messages SSE event")
+                observation.observe_event(kind, payload)
+                yield kind, raw
+                if kind in ("message_stop", "error"):
+                    return
+            else:
+                yield None, raw  # Includes comment-only keep-alives.
+            frame, data, kind, size = [], [], None, 0
+            continue
+        name, sep, value = field.partition(b":")
+        if sep:
+            if value.startswith(b" "):
+                value = value[1:]
+            if name == b"event":
+                kind = value.decode("ascii")
+            elif name == b"data":
+                data.append(value)
+
 
 def sse_data(response, observation):
     """Observe and yield each data item. Caller must persist state in finally."""
