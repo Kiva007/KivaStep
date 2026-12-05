@@ -61,28 +61,54 @@ def credits_for(model, counts, start, end):
     return format(total, "f")
 
 
+# For media, use the model's full context as a conservative input hold.
+# Unlike text, neither the URL length nor the Base64 length bounds visual tokens.
+MEDIA_CONTEXT = {
+    "step-5": 1_048_576,
+    "step-5-preview": 1_048_576,
+    "step-3.7-flash": 262_144,
+}
+MEDIA_TYPES = {"image_url", "video_url"}
+
+
 def reserve_credits(model, req, limit):
-    """预算预留（Credits，上限估计）：输入按消息体字节数上浮估算
-    （1 token 至少占 1 字节，另加 64 tokens 余量给上游可能附加的特殊 token），
-    输出按 max_tokens 上限，缓存按 0 命中；峰时模型按 2 倍上限预留。"""
-    raw = json.dumps(req.get("messages", []), ensure_ascii=False).encode("utf-8")
-    input_est = len(raw) + 64
-    counts = {"input": input_est, "output": limit, "cached_input": 0}
-    start = datetime.now(timezone.utc)
-    value = quote(model, counts, start, start, "standard")
-    uncached, cached, output = (Decimal(p) for p in PLAN_PRICES[model])
+    """Conservative admission estimate, not a provider token count."""
+    if limit != req.get("max_tokens"):
+        raise ValueError("reservation must use the forwarded output cap")
+    messages = req["messages"]
+    has_media = False
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    raise Rejected(400, "invalid_content_part")
+                kind = part["type"]
+                if kind in MEDIA_TYPES:
+                    has_media = True
+                elif kind != "text":
+                    raise Rejected(400, "unpriced_content_type")
+
+    if has_media:
+        if model not in MEDIA_CONTEXT:
+            raise Rejected(400, "media_budget_unsupported")
+        input_est = MEDIA_CONTEXT[model]
+    else:
+        # Count tool schemas, response format and other fields in addition to
+        # messages. Use the adapter's JSON encoding plus a templating margin.
+        wire_bytes = len(json.dumps(req, allow_nan=False, separators=(",", ":")).encode())
+        input_est = wire_bytes + 64 + 16 * (len(messages) + len(req.get("tools", [])))
+    uncached, _, output = (Decimal(p) for p in PLAN_PRICES[model])
     with localcontext() as ctx:
         ctx.prec = 64
-        worst = 2 * (input_est * uncached + limit * output)
-    if value is None:
-        return max(1, math.ceil(worst))
-    reserved = max(Decimal(value), worst) if model in PEAK_MODELS else Decimal(value)
-    return max(1, math.ceil(reserved))
+        estimate = (input_est * uncached + limit * output) * (2 if model in PEAK_MODELS else 1)
+    return max(1, math.ceil(estimate))
+
 
 MAX_REPLY = 1024 * 1024
 MAX_EVENT = 65536
 MAX_STREAM = 4 * MAX_REPLY
-DEFAULT_OUTPUT = 64
+DEFAULT_OUTPUT = 1024
 MAX_OUTPUT = 4096
 
 # Global concurrency cap: the official account holds a single Pro
@@ -337,6 +363,9 @@ def validated(raw):
         raise Rejected(400, "invalid_output_limit")
     if type(req.get("n", 1)) is not int or req.get("n", 1) != 1:
         raise Rejected(400, "n_must_be_1")
+    # Normalize both caller aliases to the one field sent to StepFun.
+    req.pop("max_completion_tokens", None)
+    req["max_tokens"] = limit
     include_usage = req.get("stream_options", {}).get("include_usage", False)
     if type(include_usage) is not bool:
         raise Rejected(400, "invalid_stream_option")

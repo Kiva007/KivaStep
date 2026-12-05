@@ -324,10 +324,10 @@ class Ledger:
         if status not in {"settled", "unknown", "released"}:
             raise ValueError("invalid status")
         with self.connection(write=True) as db:
-            row = db.execute("SELECT reserved,status FROM requests WHERE id=?", (request_id,)).fetchone()
+            row = db.execute("SELECT member_id,reserved,status FROM requests WHERE id=?", (request_id,)).fetchone()
             if not row or row["status"] != "inflight":
                 return
-            if status == "settled" and (type(consumed) is not int or not 0 <= consumed <= row["reserved"]):
+            if status == "settled" and (type(consumed) is not int or not 0 <= consumed <= INT_MAX_BUDGET):
                 status, consumed = "unknown", None
             if status != "settled":
                 # No usage breakdown without a complete upstream usage report,
@@ -338,6 +338,11 @@ class Ledger:
             db.execute("""UPDATE requests SET status=?, consumed=?, prompt_tokens=?,
                 completion_tokens=?, latency_ms=?, credits=? WHERE id=? AND status='inflight'""",
                 (status, consumed, prompt_tokens, completion_tokens, latency_ms, credits, request_id))
+            # The provider has already run the request. Keep the full measured
+            # debit even if it exceeds the hold so future admission sees it.
+            if status == "settled" and consumed > row["reserved"]:
+                db.execute("INSERT INTO audit VALUES (?,?,?)",
+                           (now(), "reservation_overrun", row["member_id"]))
 
     def release(self, request_id):
         """Release a held 'unknown' request: its reservation stops occupying budget.
