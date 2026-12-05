@@ -27,12 +27,14 @@ from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ledger import INT_MAX_BUDGET, Ledger, Rejected
+from panel_analytics import render_model_analytics
 from stepfun_adapter import PLAN_PRICES, PEAK_MODELS, Observation, StepPlan, quote, tokens
 
 MODELS = tuple(PLAN_PRICES)
+BUDGET_UNITS = {"K": 1_000, "M": 1_000_000}
 MAX_BODY = 65536
 STOP = "[DONE]"
 
@@ -121,6 +123,18 @@ GLOBAL_MAX_CONCURRENCY = 8
 # public host, so only this exact origin is accepted there.
 PUBLIC_HOST = "api.kivaspace.com"
 PUBLIC_ORIGIN = "https://" + PUBLIC_HOST
+PUBLIC_STEP_PLAN = PUBLIC_ORIGIN + "/step_plan"
+PANEL_SHARED_LINKS = (("keys", "key", "API Key"), ("logs", "list", "使用日志"),
+                      ("connection", "layers", "接入与模型"))
+PANEL_MEMBER_LINKS = (("overview", "home", "数据看板"), *PANEL_SHARED_LINKS)
+PANEL_ADMIN_LINKS = (PANEL_MEMBER_LINKS[0], ("members", "users", "成员与预算"),
+                     *PANEL_SHARED_LINKS, ("upstream", "database", "上游设置"))
+MODEL_CATALOG = (
+    ("step-3.7-flash", "对话"), ("step-router-v1", "模型路由"), ("stepaudio-2.5-chat", "语音对话"),
+    ("stepaudio-2.5-tts", "语音合成"), ("stepaudio-2.5-asr", "语音识别"),
+    ("stepaudio-2.5-realtime", "实时语音"), ("step-3.5-flash-2603", "对话"),
+    ("step-3.5-flash", "对话"), ("step-5", "对话"), ("step-5-preview", "对话"),
+)
 
 
 class ConcurrencyLimiter:
@@ -334,6 +348,24 @@ def usage_total(payload):
     return breakdown["total_tokens"] if breakdown else None
 
 
+def budget_credits(value, unit):
+    if unit:
+        multiplier = BUDGET_UNITS.get(unit)
+        if multiplier is None or not re.fullmatch(r"(?:[0-9]{1,13}(?:\.[0-9]{1,6})?|\.[0-9]{1,6})", value):
+            raise Rejected(400, "invalid_budget")
+        amount = Decimal(value) * multiplier
+        if amount != amount.to_integral_value():
+            raise Rejected(400, "invalid_budget")
+    else:
+        # Existing clients may still send integer Credits with no unit.
+        if not re.fullmatch(r"[0-9]{1,13}", value):
+            raise Rejected(400, "invalid_budget")
+        amount = int(value)
+    if amount > INT_MAX_BUDGET:
+        raise Rejected(400, "invalid_budget")
+    return int(amount)
+
+
 def validated(raw):
     try:
         req = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
@@ -460,9 +492,12 @@ class Handler(BaseHTTPRequestHandler):
     def error(self, code, msg, **kwargs):
         self.raw(code, encode({"error": {"message": msg, "code": msg}}), **kwargs)
 
-    def redirect_admin(self):
+    def panel_path(self):
+        return "/dashboard" if self.headers.get("X-Forwarded-Host") == PUBLIC_HOST else "/admin"
+
+    def redirect_admin(self, view):
         self.send_response(303)
-        self.send_header("Location", "/admin")
+        self.send_header("Location", f"{self.panel_path()}?view={view}")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -599,17 +634,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self.guard_host()
-            path = urlsplit(self.path).path
+            url = urlsplit(self.path)
+            path = url.path
             if path == "/healthz":
                 self.raw(200, encode({"status": "ok", "mode": "prod-real"}))
             elif path in {"/logout", "/admin/logout"}:
                 self.logout_page()
             elif path in {"/admin", "/admin/"}:
                 role, mid = self.require_unified()
+                try:
+                    query = parse_qs(url.query, max_num_fields=10)
+                except ValueError:
+                    raise Rejected(400, "invalid_panel_query")
+                view = query.get("view", ["overview"])[0]
+                links = PANEL_ADMIN_LINKS if role == "admin" else PANEL_MEMBER_LINKS
+                if view not in {item[0] for item in links}:
+                    view = "overview"
                 if role == "admin":
-                    self.admin_page()
+                    self.admin_page(view=view, query=query)
                 else:
-                    self.user_page(mid)
+                    self.user_page(mid, view=view, query=query)
             elif path in {"/user", "/user/", "/admin/user"}:
                 self.redirect_panel()
             elif path == "/v1/models":
@@ -817,14 +861,14 @@ class Handler(BaseHTTPRequestHandler):
             if len(label) > 80:
                 raise Rejected(400, "invalid_key_label")
             token = self.server.ledger.create_key(mid, label)
-            self.user_page(mid, new_token=token)
+            self.user_page(mid, new_token=token, view="keys")
             return
         if action == "revoke_key":
             key_id = field("key_id")
             if not re.fullmatch(r"(legacy-)?[a-f0-9]{16}", key_id):
                 raise Rejected(400, "invalid_key_id")
             self.server.ledger.revoke_key(key_id, member_id=mid)
-            self.redirect_admin()
+            self.redirect_admin("keys")
             return
         raise Rejected(400, "invalid_member_action")
 
@@ -846,10 +890,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.valid_csrf(field("csrf"), "admin"):
             raise Rejected(403, "invalid_csrf")
         action, name, mid = field("action"), field("name").strip(), field("member_id")
-        budget = field("budget")
         if action in {"create", "update"}:
-            if not re.fullmatch(r"[0-9]{1,13}", budget) or int(budget) > INT_MAX_BUDGET:
-                raise Rejected(400, "invalid_budget")
+            budget = budget_credits(field("budget"), field("budget_unit"))
         if action == "create":
             if not 1 <= len(name) <= 80 or any(ord(c) < 32 for c in name):
                 raise Rejected(400, "invalid_member_name")
@@ -866,9 +908,9 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[1-8]", conc or ""):
                 raise Rejected(400, "invalid_concurrency_limit")
             mid, token = self.server.ledger.create(
-                name, int(budget), login=login or None,
+                name, budget, login=login or None,
                 password=password or None, concurrency_limit=int(conc))
-            self.admin_page(new_token=token)
+            self.admin_page(new_token=token, view="members")
             return
         if action == "release":
             # Release a held 'unknown' request: its reservation stops occupying
@@ -877,7 +919,7 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[a-f0-9]{32}", rid):
                 raise Rejected(400, "invalid_request_id")
             self.server.ledger.release(rid)
-            self.redirect_admin()
+            self.redirect_admin("logs")
             return
         if action == "save_upstream_key":
             # Official upstream key: file only, never SQLite, never logged.
@@ -886,11 +928,11 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= len(key) <= 512 or any(ord(c) <= 32 or ord(c) == 127 for c in key):
                 raise Rejected(400, "invalid_upstream_key")
             write_upstream_key(self.server.upstream_key_file, key)
-            self.redirect_admin()
+            self.redirect_admin("upstream")
             return
         if action == "clear_upstream_key":
             clear_upstream_key(self.server.upstream_key_file)
-            self.redirect_admin()
+            self.redirect_admin("upstream")
             return
         if action == "test_upstream":
             # Connectivity test only: GET the official usage endpoint.
@@ -902,7 +944,7 @@ class Handler(BaseHTTPRequestHandler):
                           "latency_ms": 0}
             else:
                 result = test_upstream(key)
-            self.admin_page(upstream_result=result)
+            self.admin_page(upstream_result=result, view="upstream")
             return
         if action == "set_login":
             login = field("login").strip()
@@ -914,20 +956,20 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[a-f0-9]{16}", mid):
                 raise Rejected(400, "invalid_member_id")
             self.server.ledger.set_login(mid, login, password)
-            self.redirect_admin()
+            self.redirect_admin("members")
             return
         if action == "create_key":
             if not re.fullmatch(r"[a-f0-9]{16}", mid):
                 raise Rejected(400, "invalid_member_id")
             token = self.server.ledger.create_key(mid, field("label").strip())
-            self.admin_page(new_token=token)
+            self.admin_page(new_token=token, view="members")
             return
         if action == "revoke_key":
             key_id = field("key_id")
             if not re.fullmatch(r"(legacy-)?[a-f0-9]{16}", key_id):
                 raise Rejected(400, "invalid_key_id")
             self.server.ledger.revoke_key(key_id)
-            self.redirect_admin()
+            self.redirect_admin("keys" if field("view") == "keys" else "members")
             return
         if action == "delete_member":
             # Admin-only (require_admin already ran in do_POST; a member
@@ -939,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[a-f0-9]{16}", mid):
                 raise Rejected(400, "invalid_member_id")
             self.server.ledger.delete_member(mid)
-            self.redirect_admin()
+            self.redirect_admin("members")
             return
         if not re.fullmatch(r"[a-f0-9]{16}", mid):
             raise Rejected(400, "invalid_member_id")
@@ -947,25 +989,38 @@ class Handler(BaseHTTPRequestHandler):
             conc = field("concurrency_limit")
             if not re.fullmatch(r"[1-8]", conc or ""):
                 raise Rejected(400, "invalid_concurrency_limit")
-            self.server.ledger.update(mid, budget=int(budget), enabled=int(field("enabled")),
+            self.server.ledger.update(mid, budget=budget, enabled=int(field("enabled")),
                                       concurrency_limit=int(conc))
         elif action == "rotate":
             token = self.server.ledger.update(mid, rotate=True)
-            self.admin_page(new_token=token)
+            self.admin_page(new_token=token, view="members")
             return
         else:
             raise Rejected(400, "invalid_admin_action")
-        self.send_response(303)
-        self.send_header("Location", "/admin")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        self.redirect_admin("members")
 
-    def user_page(self, mid, new_token=None):
+    def panel_data(self, view, query, member_id=None):
+        ledger = self.server.ledger
+        data = ledger.summary(member_id, include_recent=False)
+        if view == "overview":
+            data["model_usage"] = ledger.model_usage(member_id)
+        elif view == "logs":
+            query = query or {}
+            page = query.get("page", ["1"])[0]
+            model = query.get("model", [""])[0]
+            history = ledger.request_history(
+                member_id, model=model if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", model) else "",
+                page=int(page) if re.fullmatch(r"[1-9][0-9]{0,8}", page) else 1,
+            )
+            data["history"] = history
+            data["recent"] = history["rows"]
+        return data
+
+    def user_page(self, mid, new_token=None, *, view="overview", query=None):
         # Member view: only this member's own budget, usage, calls and
         # Keys. No upstream key, no connectivity test, no other members,
         # no management actions of any kind.
-        data = self.server.ledger.summary(mid)
+        data = self.panel_data(view, query, mid)
         member = data["members"][0] if data["members"] else None
         if member is None:
             raise Rejected(404, "member_not_found")
@@ -974,83 +1029,446 @@ class Handler(BaseHTTPRequestHandler):
         page = render_user(member, data, self.server.issue_csrf("member:" + mid),
                            new_token, nonce=nonce,
                            inflight=counts["per_member"].get(mid, 0),
-                           global_inflight=counts["global"])
+                           global_inflight=counts["global"], view=view, panel_path=self.panel_path())
         self.raw(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
 
-    def admin_page(self, new_token=None, upstream_result=None):
+    def admin_page(self, new_token=None, upstream_result=None, *, view="overview", query=None):
         # Quota section reads the REAL official usage endpoint (one GET, no
         # chat request, no credits spent). When the page is rendered right
         # after an explicit connectivity test, reuse that result.
-        key = read_upstream_key(self.server.upstream_key_file)
+        key = read_upstream_key(self.server.upstream_key_file) if view in {"overview", "upstream"} else None
         if upstream_result is not None:
             quota = upstream_result
         elif key is None:
             quota = None
         else:
             quota = test_upstream(key)
-        data = self.server.ledger.summary()
+        data = self.panel_data(view, query)
         counts = self.server.limiter.counts()
         nonce = secrets.token_urlsafe(16)
         page = render(data, quota, self.server.issue_csrf("admin"), new_token,
                       key_tail=upstream_key_tail(key), test_result=upstream_result,
-                      inflight=counts, nonce=nonce)
+                      inflight=counts, nonce=nonce, view=view, panel_path=self.panel_path())
         self.raw(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
 
 
-USER_STYLE = """
-:root{color-scheme:light;--ks-bg:#f4f7fb;--ks-panel:#fff;--ks-line:#e2eaf3;--ks-text:#17243b;--ks-sub:#68778d;--ks-teal:#08a889;--ks-blue:#347ff0;--ks-focus:#e5a52a;--ks-field:#fff}
-*,*::before,*::after{box-sizing:border-box}
-html{background:var(--ks-bg);scroll-behavior:smooth}
-body{margin:0;background:radial-gradient(ellipse at 8% 0,#e5f6f4 0,transparent 35rem),linear-gradient(135deg,#f9fbfe,#f1f5fb);color:var(--ks-text);font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-.ks-shell{min-height:100vh;display:grid;grid-template-columns:220px minmax(0,1fr)}
-.ks-sidebar{position:sticky;top:0;height:100vh;background:rgba(255,255,255,.92);border-right:1px solid var(--ks-line);padding:22px 14px;display:flex;flex-direction:column;gap:24px}
-.ks-brand{display:flex;align-items:center;gap:10px;padding:2px 8px 18px;font-size:1.12rem;font-weight:800;color:#17243b}
-.ks-brand-mark{width:32px;height:32px;border-radius:10px;background:linear-gradient(135deg,#21c8a7,#347ff0);display:grid;place-items:center;color:#fff;font-size:17px}
-.ks-nav{display:grid;gap:6px}.ks-nav a{text-decoration:none;color:#53647c;padding:11px 12px;border-radius:9px;font-weight:650;display:flex;gap:10px;align-items:center}
-.ks-nav a:hover,.ks-nav a.active{background:#e9f1ff;color:#246bd1}
-.ks-sidebar-foot{margin-top:auto;padding:12px;border:1px solid var(--ks-line);border-radius:10px;color:#718096;font-size:.82rem}
-.ks-main{min-width:0;padding:25px clamp(14px,2vw,32px);max-width:1700px;width:100%;margin:0 auto}
-main>header{padding:0 0 17px;border-bottom:1px solid var(--ks-line);margin:0 0 15px}
-h1,h2,h3{line-height:1.25;overflow-wrap:anywhere;color:#14223a}
-h1{font-size:clamp(1.65rem,3vw,2.25rem);letter-spacing:-.035em;margin:.2rem 0 .35rem}
-h2{font-size:1.12rem;margin:0 0 .65rem}
-p{margin:.35rem 0 .85rem;overflow-wrap:anywhere}header p,small{color:var(--ks-sub)}a{color:#078f79;text-underline-offset:.2em}
-section{min-width:0;max-width:100%;background:rgba(255,255,255,.97);padding:clamp(15px,1.8vw,22px);margin:14px 0;border:1px solid var(--ks-line);border-radius:14px;overflow:visible;box-shadow:0 5px 18px #203c5b0b}
-aside.ks-once{background:#e8faf5;color:#087d69;border:1px solid #a9e8d8;border-radius:12px;margin:12px 0;padding:14px;overflow-wrap:anywhere}
-code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;color:#40536d}
-.ks-table-scroll{width:100%;max-width:100%;min-width:0;overflow:auto;overscroll-behavior-x:contain;border:1px solid var(--ks-line);border-radius:10px;margin:.8rem 0 .15rem;background:#fff}
-.ks-table-scroll table{width:100%;min-width:40rem;margin:0;border-collapse:separate;border-spacing:0;font-size:.86rem;font-variant-numeric:tabular-nums}
-.ks-table-scroll table:has(thead tr>:nth-child(9)){min-width:64rem}
-.ks-table-scroll thead th{color:#42536d;background:#f1f5fa;white-space:nowrap;font-weight:700}
-.ks-table-scroll :is(th,td){padding:.7rem .72rem;text-align:left;border-bottom:1px solid #e8edf4;vertical-align:middle}
-.ks-table-scroll tbody tr:nth-child(even){background:#f9fbfd}.ks-table-scroll tbody tr:last-child>*{border-bottom:0}.ks-table-scroll tbody tr:hover{background:#f0f7ff}
-.ks-table-scroll code{word-break:normal;white-space:nowrap}
-form{max-width:100%;min-width:0;margin:.55rem 0}label{color:var(--ks-sub);font-size:.88rem}
-input:not([type=hidden]),select,textarea,button,input[type=submit]{min-height:40px;max-width:100%;margin:.2rem .15rem;padding:.5rem .65rem;border:1px solid #d6e0ec;border-radius:8px;background:var(--ks-field);color:var(--ks-text);font:inherit;box-shadow:0 1px 2px #17243b08}
-input[type=number]{width:8rem}input[type=password],input[type=text],input:not([type]){width:min(100%,19rem)}
-button,input[type=submit]{background:#eaf3ff;color:#245d9d;border-color:#cbdcf1;font-weight:650;cursor:pointer;transition:background .15s,border-color .15s}
-button:hover,input[type=submit]:hover{background:#dcecff;border-color:#a9c9ed}button:active{transform:translateY(1px)}
-button[value=create_key]{background:#347ff0;color:#fff;border-color:#347ff0}button[value=create_key]:hover{background:#246bd1}
-button[value=revoke_key]{background:#fff;color:#c53e45;border-color:#f1c7ca}button[value=revoke_key]:hover{background:#fff0f1}
-button:disabled,input:disabled{opacity:.64;cursor:not-allowed}
-:is(a,button,input,select,textarea,.ks-table-scroll):focus-visible{outline:2px solid var(--ks-focus);outline-offset:2px}
-.ks-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:14px 0 18px}
-.ks-kpi{background:#fff;border:1px solid var(--ks-line);border-radius:13px;padding:15px 17px;box-shadow:0 5px 18px #203c5b08;min-width:0}
-.ks-kpi span{display:block;color:var(--ks-sub);font-size:.84rem}.ks-kpi strong{display:block;font-size:1.35rem;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.ks-kpi .ks-kpi-note{font-size:.78rem;font-weight:500;color:var(--ks-sub);letter-spacing:0}
-.ks-kpi .ks-kpi-icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:#edf4ff;color:#347ff0;font-size:17px;margin-bottom:8px}
-.ks-status{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:#e8faf2;color:#14815d;font-weight:700;font-size:.82rem;white-space:nowrap}
-.ks-status.off{background:#fff0ef;color:#b64d4a}.ks-status.pending{background:#fff6e8;color:#a96b12}.ks-status.released{background:#eef1f5;color:#637083}.ks-status.running{background:#edf4ff;color:#2c6ecb}
-.warn{display:inline-block;white-space:nowrap;color:#b43e42;background:#fff0ef;border:1px solid #f2cecc;border-radius:999px;padding:.15rem .52rem;margin:.15rem .2rem;font-weight:700}
-.ks-progress{height:8px;width:100%;margin-top:8px;accent-color:#20b985}
-.ks-title-sep{color:#08a889}.ks-member-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
-.ks-member-identity{text-align:right;color:#53647c;font-size:.88rem}.ks-member-identity strong{display:inline-flex;background:#edf4ff;color:#245d9d;border-radius:9px;padding:7px 10px}
-.ks-logout{background:#fff;color:#b84b49;border-color:#f0d0ce}.ks-logout:hover{background:#fff0ef}
-.ks-inline{display:inline}
-@media(max-width:1100px){.ks-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media(max-width:760px){.ks-shell{display:block}.ks-sidebar{position:relative;height:auto;padding:12px;border-right:0;border-bottom:1px solid var(--ks-line);gap:8px}.ks-brand{padding:0 5px 5px}.ks-nav{display:flex;overflow:auto;gap:4px}.ks-nav a{white-space:nowrap;padding:8px 10px}.ks-sidebar-foot{display:none}.ks-main{padding:14px}.ks-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:570px){.ks-kpis{gap:8px}.ks-kpi{padding:12px}.ks-kpi strong{font-size:1.12rem}section{padding:13px}section>form:not([hidden]){display:grid;gap:.3rem}section>form:not([hidden]) label{display:grid;gap:.25rem}section>form:not([hidden]) :is(input:not([type=hidden]),select,textarea,button){width:100%;margin:.1rem 0}.ks-member-identity{text-align:left}}
+PANEL_STYLE = """
+:root {
+  color-scheme: light;
+  --ink:#14253a; --muted:#54667b; --line:#dce6ef; --surface:#fff;
+  --canvas:#f4f7fa; --accent:#087e70; --accent-dark:#056457; --tint:#e1f5f0;
+  --blue:#225fc5; --blue-tint:#e9f1ff; --amber:#8a530b; --amber-tint:#fff3df;
+  --danger:#ab3041; --danger-tint:#fff0f2;
+  font: 14px/1.55 "Segoe UI Variable", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+}
+*,*::before,*::after { box-sizing:border-box; }
+body { margin:0; color:var(--ink); background:var(--canvas); }
+.ks-shell { display:grid; grid-template-columns:clamp(190px, 13.2vw, 280px) minmax(0,1fr); min-height:100vh; }
+.ks-member { --accent:var(--blue); --accent-dark:#194fa8; --tint:var(--blue-tint); }
+.ks-sidebar {
+  position:sticky; top:0; height:100vh; height:100dvh; min-height:0; overflow:auto;
+  display:flex; flex-direction:column; gap:28px; padding:21px 14px;
+  background:linear-gradient(160deg,#f7fbfd,#eef5f7); border-right:1px solid var(--line);
+}
+.ks-brand { display:flex; align-items:center; gap:11px; color:var(--ink); padding:0 10px; font-weight:780; font-size:1.4rem; }
+.ks-brand-mark {
+  display:grid; place-items:center; flex:none; width:36px; height:36px; color:#fff;
+  background:linear-gradient(155deg,#1bc3b1,var(--accent)); border-radius:11px;
+}
+.ks-icon { display:inline-block; width:1.25rem; height:1.25rem; vertical-align:middle; flex:none; }
+.ks-brand-mark .ks-icon { width:24px; height:24px; }
+.ks-nav { display:grid; gap:5px; }
+.ks-nav a { display:flex; gap:12px; align-items:center; padding:11px 12px; border-radius:9px; color:#40566c; font-weight:650; text-decoration:none; white-space:nowrap; }
+.ks-nav a:hover,.ks-nav .active { color:var(--accent-dark); background:var(--tint); }
+.ks-main { min-width:0; padding:clamp(16px, 1.6vw, 34px); container:panel / inline-size; }
+.ks-page-head { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:14px 20px; margin-bottom:20px; }
+h1,h2 { margin:0; line-height:1.24; overflow-wrap:anywhere; }
+h1 { font-size:clamp(1.55rem, 2.05vw, 2.6rem); letter-spacing:-.035em; }
+h2 { font-size:1.23rem; }
+p { margin:.45rem 0 .8rem; color:var(--muted); overflow-wrap:anywhere; }
+a { color:var(--accent-dark); text-underline-offset:.2em; }
+.ks-page-head p { max-width:84ch; margin-bottom:0; }
+.ks-head-actions { display:flex; align-items:flex-start; gap:12px; }
+.ks-identity { min-width:0; text-align:right; }
+.ks-identity small { display:block; margin-top:4px; color:var(--muted); overflow-wrap:anywhere; }
+.ks-account { position:relative; }
+.ks-account summary {
+  display:inline-flex; gap:7px; align-items:center; min-height:38px; max-width:100%;
+  padding:6px 10px; border:1px solid var(--line); border-radius:9px;
+  background:#f2f6fa; color:var(--ink); font-weight:650; cursor:pointer; list-style:none;
+}
+.ks-account summary::-webkit-details-marker { display:none; }
+.ks-account summary:hover { background:var(--tint); }
+.ks-account summary span { max-width:14rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ks-chevron { width:14px; height:14px; transition:transform .18s; }
+details[open]>summary .ks-chevron { transform:rotate(180deg); }
+.ks-account-menu {
+  position:absolute; z-index:2; inset-inline-end:0; inset-block-start:calc(100% + 6px);
+  min-width:148px; padding:5px; background:var(--surface); border:1px solid var(--line);
+  border-radius:10px; box-shadow:0 9px 26px #243d5522; text-align:left;
+}
+.ks-account-menu .ks-logout { width:100%; justify-content:flex-start; border:0; color:var(--danger); background:transparent; }
+.ks-account-menu .ks-logout:hover { background:var(--danger-tint); }
+.ks-upstream-state { align-self:center; white-space:nowrap; }
+.ks-status {
+  display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px;
+  color:#116646; background:#e3f5ec; font-weight:680; font-size:.85rem; white-space:nowrap;
+}
+.ks-status .ks-icon { width:14px; height:14px; }
+.ks-status.off { color:var(--danger); background:var(--danger-tint); }
+.ks-status.pending { color:var(--amber); background:var(--amber-tint); }
+.ks-status.released { color:#526276; background:#eaf0f5; }
+.ks-status.running { color:var(--blue); background:var(--blue-tint); }
+.ks-main section,.ks-once {
+  min-width:0; margin:0 0 16px; padding:clamp(14px,1.5vw,24px);
+  border:1px solid var(--line); border-radius:14px; background:var(--surface);
+  box-shadow:0 3px 10px #172c3d09;
+}
+.ks-once { background:var(--tint); overflow-wrap:anywhere; }
+.ks-section-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 14px; margin-bottom:7px; }
+.ks-section-head h2 { display:flex; align-items:center; gap:9px; }
+.ks-section-head h2 .ks-icon { color:var(--accent); width:21px; height:21px; }
+.ks-kpis { display:grid; gap:10px; grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:16px; }
+.ks-member .ks-kpis { grid-template-columns:repeat(7,minmax(0,1fr)); margin:.95rem 0 0; }
+.ks-kpi {
+  min-width:0; display:flex; align-items:flex-start; gap:clamp(7px,1vw,15px);
+  padding:clamp(10px,1vw,17px); border:1px solid var(--line); border-radius:11px;
+  background:linear-gradient(145deg,#fff,#f5fafa);
+}
+.ks-member .ks-kpi { background:#fff; }
+.ks-kpi-icon {
+  display:grid; place-items:center; flex:none; width:clamp(32px,2.6vw,48px); aspect-ratio:1;
+  color:var(--accent); background:var(--tint); border-radius:50%;
+}
+.ks-kpi-icon .ks-icon { width:53%; height:53%; }
+.ks-kpi-icon.blue { color:var(--blue); background:var(--blue-tint); }
+.ks-kpi-icon.amber { color:var(--amber); background:var(--amber-tint); }
+.ks-kpi-icon.green { color:#087d56; background:#e3f5ec; }
+.ks-kpi-label { display:block; color:var(--muted); font-weight:650; }
+.ks-kpi-value { display:block; font-size:clamp(1.12rem,1.4vw,1.8rem); font-weight:800; line-height:1.2; font-variant-numeric:tabular-nums; margin-top:4px; overflow-wrap:anywhere; }
+.ks-member .ks-kpi-value { font-size:clamp(1rem,1.25vw,1.48rem); }
+.ks-kpi-note { display:block; color:var(--muted); font-size:.82rem; margin-top:3px; overflow-wrap:anywhere; }
+.ks-ring { width:85%; height:85%; transform:rotate(-90deg); }
+.ks-ring circle:first-child { stroke:#dceee6; }
+.ks-ring circle:last-child { stroke:#209967; }
+.ks-warning { display:block; color:var(--danger); font-weight:700; font-size:.85rem; }
+.ks-del { margin-inline-end:6px; }
+.ks-two-col { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.ks-two-col table { min-width:28rem; }
+.ks-table-scroll { max-width:100%; overflow:auto; overscroll-behavior-x:contain; border:1px solid var(--line); border-radius:9px; }
+table { border-collapse:separate; border-spacing:0; width:100%; min-width:37rem; font-size:.91rem; font-variant-numeric:tabular-nums; }
+.ks-calls table { min-width:69rem; }
+thead th { background:#eef3f8; color:#354c63; white-space:nowrap; }
+th,td { padding:.65rem .73rem; text-align:left; vertical-align:middle; border-bottom:1px solid #e5edf4; }
+tbody tr:nth-child(even) { background:#f8fbfd; }
+tbody tr:last-child>* { border-bottom:0; }
+tbody tr:hover { background:#f0f7fa; }
+td code,td time { white-space:nowrap; }
+code { font-family:"Cascadia Mono", Consolas, monospace; overflow-wrap:anywhere; }
+.ks-empty,.ks-calls tbody td[colspan] { padding:16px; color:var(--muted); }
+form { min-width:0; margin:.55rem 0; }
+label { color:var(--muted); font-size:.88rem; }
+input:not([type=hidden]),select,button,.ks-button {
+  min-height:36px; min-width:0; max-width:100%; padding:6px 10px;
+  border:1px solid #cad9e6; border-radius:8px; background:#fff; color:var(--ink); font:inherit;
+}
+button,.ks-button { display:inline-flex; align-items:center; justify-content:center; gap:6px; font-weight:650; text-decoration:none; cursor:pointer; background:#edf4fa; }
+button:hover,.ks-button:hover { background:var(--tint); }
+.ks-primary { color:#fff; background:var(--accent); border-color:var(--accent); }
+.ks-primary:hover { background:var(--accent-dark); }
+button:is([value=revoke_key],[value=delete_member],[value=clear_upstream_key]) { color:var(--danger); border-color:#e8c2ca; background:#fff; }
+button:is([value=revoke_key],[value=delete_member],[value=clear_upstream_key]):hover { background:var(--danger-tint); }
+:is(a,button,input,select,summary,.ks-table-scroll):focus-visible { outline:2px solid #2666c4; outline-offset:2px; }
+.ks-inline { display:inline; }
+.ks-create { display:grid; grid-template-columns:minmax(8rem,1.4fr) minmax(8.5rem,1fr) repeat(2,minmax(8rem,1.1fr)) minmax(5.4rem,.7fr) auto; gap:9px; align-items:end; margin:14px 0; padding:10px; background:#f2f6fa; border:1px solid var(--line); border-radius:9px; }
+.ks-create label { display:grid; gap:3px; min-width:0; }
+.ks-create input { width:100%; }
+.ks-budget-field { min-width:0; display:grid; grid-template-columns:minmax(0,1fr) 3.65rem; gap:5px; align-items:end; }
+.ks-budget-field label { display:grid; gap:3px; min-width:0; }
+.ks-budget-field input,.ks-budget-field select { width:100%; }
+.ks-budget-field select { padding-inline:7px; }
+.ks-key-form { display:flex; align-items:end; gap:8px; max-width:690px; margin:12px 0; }
+.ks-key-form label { display:grid; flex:1; gap:3px; min-width:0; }
+.ks-key-form button,.ks-create button { white-space:nowrap; }
+.ks-key-settings { display:flex; align-items:end; flex-wrap:wrap; gap:7px; }
+.ks-key-settings label { display:grid; flex:1 1 11rem; gap:3px; }
+.ks-members table { min-width:48rem; }
+.ks-members tbody td { white-space:nowrap; }
+.ks-member-name { width:24%; min-width:11.5rem; max-width:22rem; overflow-wrap:anywhere; font-weight:700; }
+.ks-member-name small { display:block; font-weight:400; color:var(--muted); }
+.ks-member-drawer {
+  position:fixed; inset:0 0 0 auto; margin:0; padding:0; width:min(100%,36rem);
+  height:100vh; height:100dvh; max-width:100%; max-height:none; color:var(--ink);
+  border:0; border-left:1px solid var(--line); background:var(--canvas);
+  box-shadow:-12px 0 40px #182e4330; overflow:auto; overscroll-behavior:contain;
+}
+.ks-member-drawer:not([open]) { display:none; }
+.ks-member-drawer::backdrop { background:#13263663; }
+.ks-member-drawer-head {
+  position:sticky; z-index:1; top:0; display:flex; align-items:start; justify-content:space-between;
+  gap:12px; padding:16px 20px; border-bottom:1px solid var(--line); background:var(--surface);
+}
+.ks-member-drawer-head div { min-width:0; }
+.ks-member-drawer-head small { display:block; margin-top:5px; color:var(--muted); overflow-wrap:anywhere; }
+.ks-member-drawer-head form { flex:none; margin:0; }
+.ks-member-drawer-body { padding:14px 20px; display:grid; gap:12px; }
+.ks-member-group { padding:14px; border:1px solid var(--line); border-radius:10px; background:var(--surface); }
+.ks-member-group h3 { margin:0 0 8px; font-size:1rem; }
+.ks-member-group form { margin:0; }
+.ks-member-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr)); gap:8px; margin-bottom:8px; }
+.ks-member-fields label,.ks-member-key-create label { display:grid; gap:3px; min-width:0; }
+.ks-member-key-create { display:flex; flex-wrap:wrap; gap:8px; align-items:end; }
+.ks-member-key-create label { flex:1 1 10rem; }
+.ks-member-keys { list-style:none; margin:8px 0; padding:0; }
+.ks-member-keys li { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 10px; padding:6px 0; border-bottom:1px solid var(--line); }
+.ks-member-keys .ks-key-meta { min-width:0; flex:1 1 13rem; overflow-wrap:anywhere; }
+.ks-member-danger { border-color:#e8c2ca; }
+@media (max-width:480px) {
+  .ks-member-drawer-head,.ks-member-drawer-body { padding-inline:12px; }
+  .ks-member-fields { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+.ks-overview-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(245px,28%); gap:16px; align-items:start; }
+.ks-api-preview h3,.ks-connection-grid h3 { margin:0; font-size:1rem; }
+.ks-api-preview .ks-button { margin-top:8px; }
+.ks-api-url { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin:7px 0; }
+.ks-api-url code { min-width:0; flex:1 1 12em; border-radius:7px; padding:8px; background:#eef4f8; }
+.ks-api-url button[hidden] { display:none; }
+.ks-connection-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.ks-connection-grid article { min-width:0; padding:12px; border:1px solid var(--line); border-radius:9px; background:#f9fbfd; }
+.ks-connection-grid article p { margin:.35rem 0; }
+.ks-model-catalog table { min-width:28rem; }
+.ks-log-filter { display:flex; align-items:end; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.ks-log-filter label { display:grid; gap:4px; }
+.ks-log-filter select { width:min(18rem,100%); }
+.ks-pager,.ks-pager nav { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px 12px; }
+.ks-pager { margin-top:12px; color:var(--muted); font-size:.88rem; }
+.ks-page-disabled { opacity:.66; padding:5px; }
+.ks-analytics { container:analysis / inline-size; }
+.ks-analytics-grid { position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:14px; }
+.ks-analytics-title { align-self:center; }
+.ks-analytics-title p { margin:.25rem 0 0; font-size:.86rem; }
+.ks-chart-radio { position:absolute; width:1px; height:1px; min-height:0; padding:0; clip-path:inset(50%); }
+.ks-chart-switch { display:grid; grid-template-columns:repeat(4,auto); gap:4px; align-self:center; padding:4px; background:#f0f4f8; border-radius:10px; }
+.ks-chart-switch label { padding:6px 9px; text-align:center; border-radius:7px; white-space:nowrap; cursor:pointer; font-weight:650; }
+.ks-chart-switch label:hover { background:#e4edf5; }
+#ks-model-spend:checked ~ .ks-chart-switch label[for="ks-model-spend"],
+#ks-model-trend:checked ~ .ks-chart-switch label[for="ks-model-trend"],
+#ks-model-share:checked ~ .ks-chart-switch label[for="ks-model-share"],
+#ks-model-rank:checked ~ .ks-chart-switch label[for="ks-model-rank"] { background:var(--surface); color:var(--accent-dark); box-shadow:0 1px 4px #21374c1a; }
+#ks-model-spend:focus-visible ~ .ks-chart-switch label[for="ks-model-spend"],
+#ks-model-trend:focus-visible ~ .ks-chart-switch label[for="ks-model-trend"],
+#ks-model-share:focus-visible ~ .ks-chart-switch label[for="ks-model-share"],
+#ks-model-rank:focus-visible ~ .ks-chart-switch label[for="ks-model-rank"] { outline:2px solid #2666c4; outline-offset:1px; }
+.ks-chart-panel { display:none; min-width:0; grid-column:1/-1; border-top:1px solid var(--line); padding-top:14px; }
+#ks-model-spend:checked ~ .ks-chart-spend,#ks-model-trend:checked ~ .ks-chart-trend,
+#ks-model-share:checked ~ .ks-chart-share,#ks-model-rank:checked ~ .ks-chart-rank { display:block; }
+.ks-chart-panel h3 { margin:0; font-size:1.08rem; }
+.ks-chart-stat { margin:.25rem 0 .9rem; font-variant-numeric:tabular-nums; }
+.ks-chart-empty { display:grid; place-items:center; min-height:138px; margin:0; padding:14px; border:1px dashed var(--line); border-radius:9px; background:#f8fafc; text-align:center; }
+.ks-chart-time {
+  display:grid; grid-template-columns:3.6rem minmax(0,1fr); grid-template-rows:clamp(150px,15vw,245px) auto;
+  gap:6px 9px; padding-block:7px; font-size:.82rem; color:var(--muted); font-variant-numeric:tabular-nums;
+}
+.ks-chart-axis { display:flex; flex-direction:column; justify-content:space-between; text-align:right; line-height:1; }
+.ks-chart-plot { display:block; width:100%; height:100%; overflow:visible; }
+.ks-chart-gridline { stroke:var(--line); vector-effect:non-scaling-stroke; }
+.ks-chart-area { fill:var(--tint); }
+.ks-chart-line { stroke:var(--accent); stroke-width:2.5; stroke-linejoin:round; stroke-linecap:round; fill:none; vector-effect:non-scaling-stroke; }
+.ks-chart-dates { grid-column:2; display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); text-align:center; }
+.ks-chart-legend,.ks-chart-values ul,.ks-chart-ranking { display:grid; gap:6px; list-style:none; padding:0; margin:8px 0 0; }
+.ks-chart-spend .ks-chart-legend { grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr)); }
+.ks-chart-legend li { display:grid; grid-template-columns:12px minmax(0,1fr) auto auto; align-items:center; gap:7px; padding:6px 8px; border-radius:7px; background:#f4f7fa; font-size:.86rem; overflow-wrap:anywhere; }
+.ks-chart-dot { width:12px; height:12px; }
+.ks-chart-percent { color:var(--muted); font-variant-numeric:tabular-nums; }
+.ks-chart-values { display:block; margin-top:10px; color:var(--muted); font-size:.86rem; }
+.ks-chart-values summary { cursor:pointer; }
+.ks-chart-values ul { grid-template-columns:repeat(auto-fit,minmax(min(100%,123px),1fr)); }
+.ks-chart-values li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 8px; padding:6px 8px; border-radius:7px; background:#f4f7fa; }
+.ks-chart-values small { flex-basis:100%; overflow-wrap:anywhere; }
+.ks-chart-split { display:grid; grid-template-columns:minmax(140px,215px) minmax(0,1fr); align-items:center; gap:15px 24px; max-width:760px; }
+.ks-chart-donut { width:100%; max-width:215px; height:auto; justify-self:center; }
+.ks-chart-ranking { max-width:900px; }
+.ks-chart-ranking li { display:grid; grid-template-columns:2ch minmax(0,1fr) auto; align-items:center; gap:0 10px; padding:5px 0; }
+.ks-chart-rank-number { color:var(--muted); font-variant-numeric:tabular-nums; }
+.ks-chart-ranking meter { grid-column:2/-1; width:100%; height:9px; }
+.ks-chart-ranking meter::-webkit-meter-bar { border:0; background:#edf2f7; }
+.ks-chart-ranking meter::-webkit-meter-optimum-value { background:var(--accent); }
+.ks-chart-ranking meter::-moz-meter-bar { background:var(--accent); }
+@container panel (max-width:1100px) { .ks-member .ks-kpis { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+@container panel (max-width:850px) {
+  .ks-create { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .ks-two-col,.ks-overview-grid { grid-template-columns:minmax(0,1fr); gap:0; }
+}
+@container panel (max-width:660px) {
+  .ks-kpis,.ks-member .ks-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ks-upstream-state { display:none; }
+  .ks-connection-grid { grid-template-columns:minmax(0,1fr); }
+}
+@container analysis (max-width:620px) {
+  .ks-analytics-grid { grid-template-columns:minmax(0,1fr); }
+  .ks-chart-switch { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ks-chart-split { grid-template-columns:minmax(0,1fr); }
+  .ks-chart-donut { max-width:148px; }
+  .ks-chart-time { grid-template-columns:2.65rem minmax(0,1fr); gap:6px 4px; }
+  .ks-chart-dates { font-size:.74rem; }
+}
+@container panel (max-width:415px) { .ks-create { grid-template-columns:repeat(2,minmax(0,1fr)); } .ks-create button { grid-column:1/-1; } .ks-account summary span { max-width:6.5rem; } }
+@media (max-width:760px) {
+  .ks-shell { display:block; }
+  .ks-sidebar { position:static; height:auto; gap:10px; padding:10px 14px; border:0; border-bottom:1px solid var(--line); }
+  .ks-brand { padding:0; font-size:1.12rem; }
+  .ks-brand-mark { width:29px; height:29px; border-radius:8px; }
+  .ks-brand-mark .ks-icon { width:20px; height:20px; }
+  .ks-nav { display:flex; overflow:auto; }
+  .ks-nav a { padding:6px 8px; gap:6px; }
+  .ks-nav a .ks-icon { width:15px; height:15px; }
+  .ks-page-head { gap:8px; }
+}
+@media (prefers-reduced-motion:reduce) { .ks-chevron { transition:none; } }
 """
+
+
+PANEL_ICONS = {
+    "cube": '<path d="m12 2 9 5v10l-9 5-9-5V7l9-5Z"/><path d="m3 7 9 5 9-5M12 12v10M7.5 4.5l9 5"/>',
+    "home": '<path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M9 21v-7h6v7"/>',
+    "users": '<circle cx="9" cy="8" r="3"/><path d="M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M17 5a3 3 0 0 1 0 6m2 4a4 4 0 0 1 3 4v2"/>',
+    "person": '<circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1Z"/>',
+    "key": '<path d="M15.5 4a5.5 5.5 0 0 0-5.2 7.3L3 18.6V21h3l1.1-1.1v-2h2v-2h2l1.7-1.7A5.5 5.5 0 1 0 15.5 4Z"/><path d="M16 8h.01"/>',
+    "database": '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>',
+    "list": '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h.01M8 12h.01M8 16h.01M12 8h4m-4 4h4m-4 4h4"/>',
+    "calendar": '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-13 6 2 2 4-4"/>',
+    "layers": '<path d="m2 8 10-5 10 5-10 5-10-5Zm0 4 10 5 10-5M2 16l10 5 10-5"/>',
+    "clock": '<path d="M6 3h12M6 21h12M7 3v4l5 5-5 5v4m10-18v4l-5 5 5 5v4"/>',
+    "activity": '<path d="M3 12h4l3-6 4 12 3-6h4"/>',
+    "check": '<path d="m5 12 4 4L19 6"/>',
+    "down": '<path d="m6 9 6 6 6-6"/>',
+    "exit": '<path d="M10 17l5-5-5-5m5 5H3m9-9h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/>',
+    "reload": '<path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/>',
+}
+
+
+def panel_icon(name, extra_class=""):
+    return (f'<svg class="ks-icon {extra_class}" viewBox="0 0 24 24" fill="none" '
+            f'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
+            f'stroke-linejoin="round" aria-hidden="true">{PANEL_ICONS[name]}</svg>')
+
+
+def panel_sidebar(label, links, view, path):
+    items = []
+    for target, icon, title in links:
+        current = ' class="active" aria-current="page"' if target == view else ""
+        items.append(f'<a href="{path}?view={target}"{current}>{panel_icon(icon)}{title}</a>')
+    return (f'<aside class="ks-sidebar"><div class="ks-brand">'
+            f'<span class="ks-brand-mark">{panel_icon("cube")}</span>KivaStep</div>'
+            f'<nav class="ks-nav" aria-label="{label}">{"".join(items)}</nav></aside>')
+
+
+def panel_account(label, member_id=None, *, path="/admin"):
+    identity = f'<small>ID：{html.escape(str(member_id))}</small>' if member_id is not None else ""
+    return f"""<div class="ks-identity"><details class="ks-account">
+<summary>{panel_icon("person")}<span>{html.escape(label)}</span>{panel_icon("down", "ks-chevron")}</summary>
+<div class="ks-account-menu"><button type="button" class="ks-logout" data-logout-url="{path}/logout">{panel_icon("exit")}退出登录</button></div>
+</details>{identity}</div>"""
+
+
+def panel_metric(symbol, label, value, note="", tone=""):
+    note_html = f'<span class="ks-kpi-note">{note}</span>' if note else ""
+    return f"""<div class="ks-kpi"><div class="ks-kpi-icon {tone}">{symbol}</div>
+<div><span class="ks-kpi-label">{label}</span><strong class="ks-kpi-value">{value}</strong>{note_html}</div></div>"""
+
+
+def panel_call_time(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return html.escape(str(value)) if value is not None else "—"
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(timezone.utc)
+    return f'<time datetime="{stamp.isoformat(timespec="seconds")}">{stamp:%Y-%m-%d %H:%M:%S}</time>'
+
+
+def panel_url(address):
+    url = html.escape(address, quote=True)
+    return f'<div class="ks-api-url"><code>{url}</code><button type="button" data-copy-url="{url}" hidden>复制</button></div>'
+
+
+def panel_api_preview(path):
+    return f"""<section class="ks-api-preview"><div class="ks-section-head"><h2>{panel_icon("key")}API 信息</h2></div>
+<p>Step Plan · 消耗套餐 Credits</p><h3>OpenAI SDK Base URL</h3>
+{panel_url(PUBLIC_STEP_PLAN + "/v1")}
+<a class="ks-button" href="{path}?view=connection">查看接入地址和模型</a></section>"""
+
+
+def panel_connection():
+    routes = (
+        ("OpenAI SDK Base URL", PUBLIC_STEP_PLAN + "/v1", "OpenAI 兼容", ""),
+        ("Claude Code / Anthropic SDK Base URL", PUBLIC_STEP_PLAN, "线上路由待核验",
+         "填入 ANTHROPIC_BASE_URL。客户端会自动追加 /v1/messages，请勿填写完整请求地址。"),
+        ("Chat Completions", PUBLIC_STEP_PLAN + "/v1/chat/completions", "OpenAI 兼容 · 完整请求地址", ""),
+        ("Messages", PUBLIC_STEP_PLAN + "/v1/messages", "Anthropic 兼容 · 线上路由待核验", ""),
+    )
+    cards = []
+    for name, address, detail, note in routes:
+        note_html = f"<p>{note}</p>" if note else ""
+        cards.append(f'<article><h3>{name}</h3><p>{detail}</p>{panel_url(address)}{note_html}</article>')
+    models = []
+    for model, kind in MODEL_CATALOG:
+        state = ('<span class="ks-status">网关已实现</span>' if model in MODELS
+                 else '<span class="ks-status pending">线上路由待核验</span>')
+        models.append(f'<tr><th scope="row"><code>{model}</code></th><td>{kind}</td><td>{state}</td></tr>')
+    return f"""<section><div class="ks-section-head"><h2>{panel_icon("key")}Step Plan 接入信息</h2></div>
+<p>Step Plan · 消耗套餐 Credits</p><div class="ks-connection-grid">{''.join(cards)}</div></section>
+<section><div class="ks-section-head"><h2>{panel_icon("layers")}可用模型目录</h2></div>
+<p>「网关已实现」表示当前代码支持 Chat Completions；其他条目按接入清单列出。</p>
+<div class="ks-table-scroll ks-model-catalog" tabindex="0" role="region" aria-label="模型目录">
+<table><thead><tr><th>模型 ID</th><th>类型</th><th>接入状态</th></tr></thead><tbody>{''.join(models)}</tbody></table></div></section>"""
+
+
+def panel_log_filters(history, path):
+    model = history["model"]
+    models = dict.fromkeys((*MODELS, *(item[0] for item in MODEL_CATALOG), model))
+    options = "".join(f'<option value="{html.escape(item, quote=True)}"{" selected" if item == model else ""}>'
+                      f'{html.escape(item)}</option>' for item in models if item)
+    return f"""<form class="ks-log-filter" method="get" action="{path}">
+<input type="hidden" name="view" value="logs"><label>模型 <select name="model">
+<option value="">全部模型</option>{options}</select></label>
+<button class="ks-primary" type="submit">查询</button><a class="ks-button" href="{path}?view=logs">重置</a></form>"""
+
+
+def panel_log_pager(history, path):
+    page, pages, total = history["page"], history["pages"], history["total"]
+    offset = history["offset"]
+
+    def link(label, destination):
+        if not 1 <= destination <= pages:
+            return f'<span class="ks-page-disabled">{label}</span>'
+        query = {"view": "logs", "page": destination}
+        if history["model"]:
+            query["model"] = history["model"]
+        return f'<a class="ks-button" href="{path}?{html.escape(urlencode(query), quote=True)}">{label}</a>'
+
+    count = f"第 {offset + 1:,} – {offset + len(history['rows']):,} 条，共 {total:,} 条" if total else "共 0 条"
+    return f"""<footer class="ks-pager"><span>{count}</span><nav aria-label="使用日志分页">
+{link("上一页", page - 1)}<span>{page:,} / {pages:,}</span>{link("下一页", page + 1)}</nav></footer>"""
+
+
+def panel_admin_keys(keys, hidden, path):
+    entries = []
+    for key in keys:
+        active = key["enabled"]
+        state = '<span class="ks-status">启用</span>' if active else '<span class="ks-status off">已作废</span>'
+        action = "—"
+        if active:
+            action = (f'<form class="ks-inline" method="post" action="/admin/members">{hidden}'
+                      f'<input type="hidden" name="key_id" value="{html.escape(key["id"], quote=True)}">'
+                      '<input type="hidden" name="view" value="keys"><button name="action" value="revoke_key">作废</button></form>')
+        entries.append(f"""<tr><td>{html.escape(key['member_name'])}</td><td><code>ksm_…{html.escape(key['key_prefix'])}</code></td>
+<td>{html.escape(key['label'] or '—')}</td><td>{panel_call_time(key['created_at'])}</td><td>{state}</td><td>{action}</td></tr>""")
+    return f"""<section><div class="ks-section-head"><h2>{panel_icon("key")}成员 API Key</h2>
+<a class="ks-button" href="{path}?view=members">到成员页新建 Key</a></div>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="成员 API Key">
+<table><thead><tr><th>成员</th><th>Key（掩码）</th><th>备注</th><th>创建时间（UTC）</th><th>状态</th><th>操作</th></tr></thead>
+<tbody>{''.join(entries) or '<tr><td class="ks-empty" colspan="6">没有 Key</td></tr>'}</tbody></table></div></section>"""
 
 
 def bfcache_script(nonce):
@@ -1065,6 +1483,9 @@ def bfcache_script(nonce):
     return (f'<script nonce="{nonce}">'
             "(function(){"
             "function clearOnce(){document.querySelectorAll('.ks-once').forEach(function(n){n.remove();});}"
+            "document.querySelectorAll('[data-member-dialog]').forEach(function(b){"
+            "var dialog=document.getElementById(b.dataset.memberDialog);"
+            "b.addEventListener('click',function(){dialog.showModal();});});"
             "document.querySelectorAll('form.ks-delete-form').forEach(function(f){"
             "f.addEventListener('submit',function(e){"
             "var n=f.getAttribute('data-member-name')||'';"
@@ -1075,10 +1496,15 @@ def bfcache_script(nonce):
             "window.addEventListener('pageshow',function(e){"
             "if(e.persisted){clearOnce();hide();location.reload();}"
             "else{document.documentElement.style.display='';}});"
-            "document.querySelectorAll('.ks-logout').forEach(function(b){""b.addEventListener('click',function(){""var p=location.pathname;var n=p.length;if(n>1&&p.charAt(n-1)==='/'){p=p.slice(0,n-1);}""var lurl=(p==='/admin'||p==='/dashboard')?p+'/logout':'/logout';""var done=false;var once=function(){if(!done){done=true;location.href=lurl;}};""try{var x=new XMLHttpRequest();""x.open('GET',lurl,true,'logout','logout-'+Math.random().toString(36).slice(2));""x.timeout=3000;x.onload=once;x.onerror=once;x.ontimeout=once;x.send();""setTimeout(once,3500);}catch(e){once();}""});});""})();</script>")
+            "if(navigator.clipboard){document.querySelectorAll('[data-copy-url]').forEach(function(b){"
+            "b.hidden=false;b.addEventListener('click',function(){"
+            "navigator.clipboard.writeText(b.dataset.copyUrl).then(function(){b.textContent='已复制';},"
+            "function(){b.textContent='请手动复制';});"
+            "});});}"
+            "document.querySelectorAll('.ks-logout').forEach(function(b){""b.addEventListener('click',function(){""var lurl=b.dataset.logoutUrl;""var done=false;var once=function(){if(!done){done=true;location.href=lurl;}};""try{var x=new XMLHttpRequest();""x.open('GET',lurl,true,'logout','logout-'+Math.random().toString(36).slice(2));""x.timeout=3000;x.onload=once;x.onerror=once;x.ontimeout=once;x.send();""setTimeout(once,3500);}catch(e){once();}""});});""})();</script>")
 
 
-def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflight=0, nonce=""):
+def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflight=0, nonce="", *, view="overview", panel_path="/admin"):
     """Member panel: own budget/usage, own Keys, and own calls only."""
     esc = lambda v: html.escape(str(v), quote=True)
     hidden = f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
@@ -1094,14 +1520,16 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
                       f"""<input type="hidden" name="key_id" value="{esc(key['id'])}">"""
                       f"""<button name="action" value="revoke_key">作废</button></form>""")
         key_rows.append(f"""<tr><td><code>ksm_…{esc(key['key_prefix'])}</code></td><td>{esc(key['label'] or '—')}</td>
-<td>{esc(key['created_at'])}</td><td><span class="ks-status {status_class}">{status}</span></td><td>{revoke}</td></tr>""")
+<td><time>{esc(key['created_at'])}</time></td><td><span class="ks-status {status_class}">{status}</span></td><td>{revoke}</td></tr>""")
     labels = {"settled": "已结算", "unknown": "待核对", "released": "已释放", "inflight": "处理中"}
     status_classes = {"settled": "on", "unknown": "pending", "released": "released", "inflight": "running"}
     remaining = max(0, member["budget"] - member["consumed"] - member["held_unknown"] - member["inflight"])
     used = member["consumed"] + member["held_unknown"] + member["inflight"]
     pct = (used / member["budget"] * 100) if member["budget"] else 0
-    pct_bar = min(100, pct)  # 进度条宽度封顶 100%，文字显示真实比例
-    warn = f'<strong class="warn">⚠ 已用 {pct:.0f}%</strong>' if pct >= 80 else ""
+    available_arc = max(0, 100 - pct) if member["budget"] else 0
+    ring = f"""<svg class="ks-ring" viewBox="0 0 40 40" fill="none" stroke-width="4" aria-hidden="true">
+<circle cx="20" cy="20" r="16"/><circle cx="20" cy="20" r="16" pathLength="100" stroke-dasharray="{available_arc:.2f} 100"/></svg>"""
+    pct_note = f'<span class="ks-warning">已用 {pct:.1f}%</span>' if pct >= 80 else f"已用 {pct:.1f}%"
     status = ["停用", "启用"][member["enabled"]]
     status_class = "on" if member["enabled"] else "off"
     rows = []
@@ -1109,98 +1537,157 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
         num = lambda v: f"{v:,}" if v is not None else "—"
         credits = f"{row['credits']:g}" if row.get("credits") is not None else "—"
         latency = f"{row['latency_ms']:,} ms" if row.get("latency_ms") is not None else "—"
-        rows.append(f"""<tr><td>{esc(row['at'])}</td><td>{esc(row['model'])}</td>
+        rows.append(f"""<tr><td>{panel_call_time(row['at'])}</td><td>{esc(row['model'])}</td>
 <td><span class="ks-status {status_classes[row['status']]}">{labels[row['status']]}</span></td>
 <td>{row['reserved']:,}</td><td>{esc(row['consumed'] if row['consumed'] is not None else '—')}</td>
 <td>{num(row.get('prompt_tokens'))}</td><td>{num(row.get('cached_input_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
 <td>{latency}</td><td>{credits}</td><td><code>{esc(row['id'])}</code></td></tr>""")
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>KivaStep 正式网关 · 我的用量</title>
-<link rel="icon" href="/favicon.ico">
-<style nonce="{nonce}">{USER_STYLE}</style>
-<div class="ks-shell"><aside class="ks-sidebar"><div class="ks-brand"><span class="ks-brand-mark">◆</span><span>KivaStep</span></div>
-<nav class="ks-nav" aria-label="成员面板导航"><a class="active" href="#top">⌂　我的用量</a><a href="#keys">⚿　我的 Key</a><a href="#calls">▦　调用记录</a></nav>
-<div class="ks-sidebar-foot">KivaStep<br>AI Gateway · Member</div></aside>
-<main class="ks-main" id="top"><header><div class="ks-member-head"><div><h1>我的用量</h1><p>只显示你自己的预算、调用记录与 Key。预算与设置只读，不能改；Key 可以自建与作废。待核对的调用请联系管理员处理。</p></div>
-<div class="ks-member-identity"><strong>● 成员：{esc(member['name'])}</strong><div>ID：{esc(member['id'])}</div><button type="button" class="ks-logout" title="退出当前账号">退出登录</button></div></div></header>
-{token_box}
-<section id="budget"><h2>我的月度预算</h2><p>周期：{esc(data['period_utc'])}（UTC），单位为 Credits（按官方价目精算，结算取整到 1）。预算使用达 80% 以上时标红提醒。并发上限与所有 Key 共用：名下全部 Key 的在途请求加起来不能超过该上限，全网关在途总数不超过 8。</p>
+    sidebar = panel_sidebar("成员面板导航", PANEL_MEMBER_LINKS, view, panel_path)
+    if view == "keys":
+        title, description = "我的 API Key", "管理用于调用网关的个人 Key。"
+        content = f"""<section id="keys"><div class="ks-section-head"><h2>{panel_icon("key")}我的 Key</h2></div>
+<p>新建和作废立即生效。Key 明文只在新建时显示一次。</p>
+<form class="ks-key-form" method="post" action="/user/keys">{hidden}
+<label>新 Key 备注 <input name="label" maxlength="80" placeholder="如：本地开发、备用"></label>
+<button class="ks-primary" name="action" value="create_key">{panel_icon("key")}新建 Key</button></form>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的 Key（可横向滚动）"><table><thead><tr><th>Key（前缀）</th><th>备注</th><th>创建时间（UTC）</th><th>状态</th><th>操作</th></tr></thead>
+<tbody>{''.join(key_rows) or '<tr><td class="ks-empty" colspan="5">没有 Key</td></tr>'}</tbody></table></div></section>"""
+    elif view == "logs":
+        title, description = "使用日志", "查看本人调用、结算和缓存命中记录。"
+        history = data["history"]
+        content = f"""<section class="ks-calls" id="calls"><div class="ks-section-head"><h2>{panel_icon("list")}使用日志</h2></div>
+{panel_log_filters(history, panel_path)}
+<p>缓存命中已计入输入 tokens。0 表示未命中，— 表示无记录。</p>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的最近调用（可横向滚动）"><table><thead><tr><th>时间（UTC）</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>缓存命中</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan="11">没有调用</td></tr>'}</tbody></table></div>
+{panel_log_pager(history, panel_path)}</section>"""
+    elif view == "connection":
+        title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
+        content = panel_connection()
+    else:
+        title, description = "我的用量", "查看月度预算和最近 7 天的模型使用数据。"
+        status_badge = f'<span class="ks-status {status_class}">{status}</span>'
+        concurrency_note = f"当前在途 {inflight} · 全局 {global_inflight} / 8"
+        content = f"""<section id="budget"><div class="ks-section-head"><h2>{panel_icon("calendar")}我的月度预算</h2></div>
+<p>周期 {esc(data['period_utc'])}（UTC），单位为 Credits。所有 Key 共用成员并发上限。</p>
 <div class="ks-kpis">
-<div class="ks-kpi"><div class="ks-kpi-icon">◉</div><span>状态</span><strong><span class="ks-status {status_class}">{status}</span></strong></div>
-<div class="ks-kpi"><div class="ks-kpi-icon">▱</div><span>月预算</span><strong>{member['budget']:,}</strong><span class="ks-kpi-note">Credits</span></div>
-<div class="ks-kpi"><div class="ks-kpi-icon">✓</div><span>已结算</span><strong>{member['consumed']:,}</strong><span class="ks-kpi-note">Credits</span></div>
-<div class="ks-kpi"><div class="ks-kpi-icon">⌛</div><span>待核对保留</span><strong>{member['held_unknown']:,}</strong><span class="ks-kpi-note">Credits</span></div>
-<div class="ks-kpi"><div class="ks-kpi-icon">↻</div><span>在途</span><strong>{member['inflight']:,}</strong><span class="ks-kpi-note">Credits</span></div>
-<div class="ks-kpi"><div class="ks-kpi-icon">◌</div><span>可用预算 {warn}</span><strong>{remaining:,}</strong><span class="ks-kpi-note">Credits · 已用 {pct:.1f}%</span><progress class="ks-progress" max="100" value="{pct_bar:.1f}"> {pct:.1f}% </progress></div>
-<div class="ks-kpi"><div class="ks-kpi-icon">▰</div><span>并发上限</span><strong>{member['concurrency_limit']}</strong><span class="ks-kpi-note">当前在途：{inflight}（全局 {global_inflight} / 8）</span></div>
-</div>
-<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的月度预算明细（可横向滚动）"><table><thead><tr><th>状态</th><th>月预算</th><th>已结算</th><th>待核对保留</th><th>在途</th><th>可用预算</th><th>并发上限</th><th>当前在途</th></tr></thead>
-<tbody><tr><td><span class="ks-status {status_class}">{status}</span></td><td>{member['budget']:,}</td><td>{member['consumed']:,}</td><td>{member['held_unknown']:,}</td><td>{member['inflight']:,}</td><td>{remaining:,}{warn}</td><td>{member['concurrency_limit']}</td><td>{inflight}（全局 {global_inflight} / 8）</td></tr></tbody></table></div></section>
-<section id="keys"><h2>我的 Key</h2><p>自建 Key 立即生效，可用于调用 API；只显示一次明文，刷新后不再显示。作废后该 Key 立即失效。</p>
-<form method="post" action="/user/keys">{hidden}<label>新 Key 备注 <input name="label" maxlength="80" placeholder="如：本地测试"></label>
-<button name="action" value="create_key">新建 Key</button></form>
-<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的 Key（可横向滚动）"><table><thead><tr><th>Key（前缀）</th><th>备注</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead>
-<tbody>{''.join(key_rows) or '<tr><td colspan="5">没有 Key</td></tr>'}</tbody></table></div></section>
-<section id="calls"><h2>最近 30 条调用</h2><p>输入 / 输出 tokens 与耗时按真实上游 usage 记录。缓存命中 tokens 已包含在输入中；0 表示未命中，— 表示无记录。Credits 列按官方价格换算填入。</p>
-<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的最近调用（可横向滚动）"><table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>缓存命中</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th></tr></thead>
-<tbody>{''.join(rows) or '<tr><td colspan="11">没有调用</td></tr>'}</tbody></table></div></section>
-</main></div>{bfcache_script(nonce)}</html>"""
+{panel_metric(panel_icon("activity"), "状态", status_badge, tone="green")}
+{panel_metric(panel_icon("layers"), "月预算", f"{member['budget']:,}")}
+{panel_metric(panel_icon("check"), "已结算", f"{member['consumed']:,}", tone="green")}
+{panel_metric(panel_icon("clock"), "待核对保留", f"{member['held_unknown']:,}", tone="amber")}
+{panel_metric(panel_icon("reload"), "在途", f"{member['inflight']:,}")}
+{panel_metric(ring, "可用预算", f"{remaining:,}", pct_note, tone="green")}
+{panel_metric(panel_icon("layers"), "并发上限", member["concurrency_limit"], concurrency_note)}
+</div></section>
+<div class="ks-overview-grid">
+{render_model_analytics(data.get("model_usage"))}
+{panel_api_preview(panel_path)}
+</div>"""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KivaStep · {title}</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
+<div class="ks-shell ks-member">{sidebar}<main class="ks-main" id="top">
+<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
+{panel_account(member["name"], member["id"], path=panel_path)}</header>
+{token_box}{content}</main></div>{bfcache_script(nonce)}</html>"""
 
 
-def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflight=None, nonce=""):
-    esc = lambda v: html.escape(str(v), quote=True)
-    hidden = f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
-    token_box = f'<aside class="ks-once">Key 仅显示一次： <code>{esc(new_token)}</code><br>请勿发群聊。<a href="/admin">返回后台</a></aside>' if new_token else ""
+def panel_budget_field(credits, label="月预算"):
+    unit = "M" if credits >= BUDGET_UNITS["M"] else "K"
+    value = Decimal(credits) / BUDGET_UNITS[unit]
+    options = "".join(f'<option value="{key}"{" selected" if key == unit else ""}>{key}</option>'
+                      for key in BUDGET_UNITS)
+    return f"""<div class="ks-budget-field">
+<label>{label} <input name="budget" type="number" min="0" step="any" required value="{value:f}"></label>
+<select name="budget_unit" aria-label="预算单位" title="K = 1,000 Credits，M = 1,000,000 Credits">{options}</select></div>"""
+
+
+def panel_members(data, hidden, inflight):
+    esc = lambda value: html.escape(str(value), quote=True)
     keys_by_member = {}
     for key in data.get("keys", []):
         keys_by_member.setdefault(key["member_id"], []).append(key)
-    inflight = inflight or {}
-    per_member_live = inflight.get("per_member", {})
+
     rows = []
+    drawers = []
+    per_member_live = inflight.get("per_member", {})
     for member in data["members"]:
         mid = esc(member["id"])
-        status = ["停用", "启用"][member["enabled"]]
-        remaining = max(0, member["budget"] - member["consumed"] - member["held_unknown"] - member["inflight"])
+        name = esc(member["name"])
+        login = esc(member.get("login") or "")
+        account = f"账号：{login}" if login else '<span class="ks-warning">未设登录账号</span>'
+        status = "启用" if member["enabled"] else "停用"
+        status_class = "" if member["enabled"] else "off"
         used = member["consumed"] + member["held_unknown"] + member["inflight"]
-        pct = (used / member["budget"] * 100) if member["budget"] else 0
-        warn = f' <strong class="warn">⚠ 已用 {pct:.0f}%</strong>' if pct >= 80 else ""
-        if member.get("login"):
-            login_html = f"账号：{esc(member['login'])}"
-        else:
-            login_html = '<strong class="warn">⚠ 未设登录账号</strong>'
+        remaining = max(0, member["budget"] - used)
+        pct = used / member["budget"] * 100 if member["budget"] else 0
+        warn = f'<span class="ks-warning">已用 {pct:.0f}%</span>' if pct >= 80 else ""
         live = per_member_live.get(member["id"], 0)
+        drawer_id = f"member-{mid}"
+        member_fields = f'{hidden}<input type="hidden" name="member_id" value="{mid}">'
+        rows.append(f"""<tr><th scope="row" class="ks-member-name">{name}<small>{mid}</small><small>{account}</small></th>
+<td><span class="ks-status {status_class}">{status}</span></td><td>{member['consumed']:,}</td>
+<td>{member['held_unknown']:,} / {member['inflight']:,}</td><td>{remaining:,}{warn}</td>
+<td>{member['concurrency_limit']}（在途 {live}）</td>
+<td><button type="button" aria-label="管理 {name}" aria-haspopup="dialog" aria-controls="{drawer_id}" data-member-dialog="{drawer_id}">管理成员</button></td>
+</tr>""")
         key_items = []
         for key in keys_by_member.get(member["id"], []):
-            kstatus = "启用" if key["enabled"] else "已作废"
+            key_status = ('<span class="ks-status">启用</span>' if key["enabled"]
+                          else '<span class="ks-status off">已作废</span>')
             revoke = ""
             if key["enabled"]:
-                revoke = (f""" <form method="post" action="/admin/members" class="ks-inline">{hidden}"""
-                          f"""<input type="hidden" name="key_id" value="{esc(key['id'])}">"""
-                          f"""<button name="action" value="revoke_key">作废</button></form>""")
-            key_items.append(f"<li><code>ksm_…{esc(key['key_prefix'])}</code> {esc(key['label'] or '—')} · {esc(key['created_at'])} · {kstatus}{revoke}</li>")
-        keys_html = f"<ul>{''.join(key_items)}</ul>" if key_items else "<p>没有 Key</p>"
-        rows.append(f"""<tr><th scope="row">{esc(member['name'])}<small>{mid}</small><small>{login_html}</small></th>
-<td>{status}</td><td>{member['consumed']:,}</td><td>{member['held_unknown']:,} / {member['inflight']:,}</td><td>{remaining:,}{warn}</td>
-<td>{member['concurrency_limit']}（在途 {live}）</td>
-<td><form method="post" action="/admin/members">{hidden}<input type="hidden" name="member_id" value="{mid}">
-<label>预算 <input name="budget" type="number" min="0" max="{INT_MAX_BUDGET}" required value="{member['budget']}"></label>
+                revoke = f"""<form method="post" action="/admin/members">{hidden}
+<input type="hidden" name="key_id" value="{esc(key['id'])}">
+<button name="action" value="revoke_key">作废</button></form>"""
+            key_items.append(f"""<li><div class="ks-key-meta"><code>ksm_…{esc(key['key_prefix'])}</code>
+{esc(key['label'] or '—')} · {panel_call_time(key['created_at'])}</div>{key_status}{revoke}</li>""")
+        keys_html = f'<ul class="ks-member-keys">{"".join(key_items)}</ul>' if key_items else "<p>没有 Key</p>"
+        drawers.append(f"""<dialog class="ks-member-drawer" id="{drawer_id}" aria-labelledby="{drawer_id}-title">
+<header class="ks-member-drawer-head"><div><h2 id="{drawer_id}-title">{name}</h2><small>ID：{mid} · {account}</small></div>
+<form method="dialog"><button autofocus>关闭</button></form></header>
+<div class="ks-member-drawer-body">
+<div class="ks-member-group"><h3>预算与状态</h3><form method="post" action="/admin/members">{member_fields}
+<div class="ks-member-fields">
+{panel_budget_field(member['budget'], "预算")}
 <label>并发上限 <input name="concurrency_limit" type="number" min="1" max="8" required value="{member['concurrency_limit']}"></label>
 <label>状态 <select name="enabled"><option value="1" {'selected' if member['enabled'] else ''}>启用</option>
 <option value="0" {'selected' if not member['enabled'] else ''}>停用</option></select></label>
-<button name="action" value="update">保存</button>
-<button name="action" value="rotate" formnovalidate>轮换 Key（作废全部旧 Key）</button></form>
-<form method="post" action="/admin/members">{hidden}<input type="hidden" name="member_id" value="{mid}">
-<label>登录账号 <input name="login" maxlength="64" placeholder="成员登录账号" value="{esc(member.get('login') or '')}"></label>
+</div><button class="ks-primary" name="action" value="update">保存</button></form></div>
+<div class="ks-member-group"><h3>登录账号</h3><form method="post" action="/admin/members">{member_fields}
+<div class="ks-member-fields">
+<label>登录账号 <input name="login" maxlength="64" placeholder="成员登录账号" value="{login}"></label>
 <label>登录密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 位"></label>
-<button name="action" value="set_login">设置账号密码</button></form>
-<form method="post" action="/admin/members">{hidden}<input type="hidden" name="member_id" value="{mid}">
+</div><button name="action" value="set_login">设置账号密码</button></form></div>
+<div class="ks-member-group"><h3>API Key</h3>
+<form class="ks-member-key-create" method="post" action="/admin/members">{member_fields}
 <label>新 Key 备注 <input name="label" maxlength="80" placeholder="如：备用"></label>
-<button name="action" value="create_key">为该成员新建 Key</button></form>
-<form method="post" action="/admin/members" class="ks-delete-form" data-member-name="{esc(member['name'])}">{hidden}<input type="hidden" name="member_id" value="{mid}">
-<button name="action" value="delete_member">删除成员</button></form>
-{keys_html}</td></tr>""")
+<button class="ks-primary" name="action" value="create_key">新建 Key</button></form>
+{keys_html}<form method="post" action="/admin/members">{member_fields}
+<button name="action" value="rotate">轮换 Key（作废全部旧 Key）</button></form></div>
+<div class="ks-member-group ks-member-danger"><h3>删除成员</h3>
+<form method="post" action="/admin/members" class="ks-delete-form" data-member-name="{name}">{member_fields}
+<button name="action" value="delete_member">删除成员</button></form></div>
+</div></dialog>""")
+    return f"""<section id="members"><div class="ks-section-head"><h2>{panel_icon("users")}成员与预算</h2></div>
+<p>周期 {esc(data['period_utc'])}（UTC）。1 K = 1,000 Credits，1 M = 1,000,000 Credits。</p>
+<form class="ks-create" method="post" action="/admin/members">{hidden}<label>名称 <input name="name" maxlength="80" placeholder="输入成员名称" required></label>
+{panel_budget_field(10_000)}
+<label>登录账号 <input name="login" maxlength="64" placeholder="成员登录账号"></label>
+<label>登录密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 位"></label>
+<label>并发上限 <input name="concurrency_limit" type="number" min="1" max="8" value="8" required></label>
+<button class="ks-primary" name="action" value="create">添加成员并生成 Key</button></form>
+<div class="ks-table-scroll ks-members" tabindex="0" role="region" aria-label="成员与预算（可横向滚动）"><table><thead><tr><th>成员</th><th>状态</th><th>已结算</th><th>待核对 / 在途</th><th>可用预算</th><th>并发</th><th>管理</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td class="ks-empty" colspan="7">没有成员</td></tr>'}</tbody></table></div></section>{''.join(drawers)}"""
+
+
+def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflight=None, nonce="", *, view="overview", panel_path="/admin"):
+    esc = lambda v: html.escape(str(v), quote=True)
+    hidden = f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+    token_box = f'<aside class="ks-once">Key 仅显示一次： <code>{esc(new_token)}</code><br>请勿发群聊。<a href="{panel_path}?view=members">返回成员管理</a></aside>' if new_token else ""
+    inflight = inflight or {}
     recent = []
     labels = {"settled":"已结算","unknown":"待核对","released":"已释放","inflight":"处理中"}
+    status_classes = {"settled":"", "unknown":"pending", "released":"released", "inflight":"running"}
     for row in data["recent"]:
         num = lambda v: f"{v:,}" if v is not None else "—"
         credits = f"{row['credits']:g}" if row.get("credits") is not None else "—"
@@ -1212,18 +1699,18 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
                 f"""<button name="action" value="release">释放</button></form>""")
         name_html = esc(row['name'])
         if row.get('deleted'):
-            name_html += ' <span class="ks-del">已删除成员</span>'
-        recent.append(f"""<tr><td>{esc(row['at'])}</td><td>{name_html}</td><td>{esc(row['model'])}</td>
-<td>{labels[row['status']]}</td><td>{row['reserved']:,}</td><td>{esc(row['consumed'] if row['consumed'] is not None else '—')}</td>
+            name_html = '<span class="ks-status released ks-del">已删除</span>' + name_html
+        recent.append(f"""<tr><td>{panel_call_time(row['at'])}</td><td>{name_html}</td><td>{esc(row['model'])}</td>
+<td><span class="ks-status {status_classes[row['status']]}">{labels[row['status']]}</span></td><td>{row['reserved']:,}</td><td>{esc(row['consumed'] if row['consumed'] is not None else '—')}</td>
 <td>{num(row.get('prompt_tokens'))}</td><td>{num(row.get('cached_input_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
 <td>{latency}</td><td>{credits}</td>
 <td><code>{esc(row['id'])}</code></td><td>{release_btn}</td></tr>""")
     if quota is None:
-        quota_html = "<p>上游官方密钥未设置，先在下方保存密钥再查看官方额度。</p>"
+        quota_html = "<p>保存上游官方密钥后可查看额度。</p>"
     elif not quota["ok"]:
         code = f"状态码 {quota['status']}" if quota["status"] else "无状态码"
         quota_html = (f"<p><strong>官方额度读取失败：</strong>{esc(code)} · {esc(quota['reason'])}"
-                      f" · 耗时 {quota['latency_ms']:,} ms。未沿用旧值。<a href='/admin'>重试查询</a></p>")
+                      f" · 耗时 {quota['latency_ms']:,} ms。未沿用旧值。</p>")
     else:
         num = lambda v: f"{v:,}" if type(v) is int else "—"
         bucket_rows = "".join(f"""<tr><th scope="row">{esc(b['name'])}</th><td>{num(b['limit'])}</td>"""
@@ -1233,7 +1720,7 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
                         f"""<th>重置时间</th></tr></thead><tbody>{bucket_rows}</tbody></table></div>"""
                         if bucket_rows else "<p>官方未返回额度桶。</p>")
         quota_html = (f"<p>套餐：{esc(quota['plan'])} · 订阅到期：{esc(quota['expires'])}"
-                      f" · 耗时 {quota['latency_ms']:,} ms · <a href='/admin'>刷新</a></p>{buckets_html}")
+                      f" · 耗时 {quota['latency_ms']:,} ms</p>{buckets_html}")
     key_status = f"已设置（尾号 …{esc(key_tail)}）" if key_tail else "未设置"
     if test_result is None:
         test_html = "<p>尚未测试。测试只调用官方额度接口，不发聊天请求、不消耗调用额度。</p>"
@@ -1254,96 +1741,69 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
                      f" · 耗时 {test_result['latency_ms']:,} ms</p>{buckets_html}")
     member_count = len(data["members"])
     settled_total = sum(m["consumed"] for m in data["members"])
-    held_total = sum(m["held_unknown"] + m["inflight"] for m in data["members"])
+    held_total = sum(m["held_unknown"] for m in data["members"])
+    inflight_reserved = sum(m["inflight"] for m in data["members"])
     global_live = inflight.get("global", 0)
-    key_html = f"""<section id="upstream"><h2>上游官方密钥</h2><p>状态：{key_status}</p>
-<p>此密钥就是成员请求的真实上游凭证：成员请求用它调用官方 StepFun，并按官方价目精算 Credits、消耗官方额度。密钥只存文件，不进数据库、不写日志、不在任何响应里返回完整值。</p>
-<form method="post" action="/admin/members">{hidden}
+    sidebar = panel_sidebar("管理台导航", PANEL_ADMIN_LINKS, view, panel_path)
+    if quota is None:
+        quota_badge = '<span class="ks-status ks-upstream-state released">上游未配置</span>'
+    elif quota["ok"]:
+        quota_badge = f'<span class="ks-status ks-upstream-state">{panel_icon("check")}额度查询正常</span>'
+    else:
+        quota_badge = '<span class="ks-status ks-upstream-state off">额度查询失败</span>'
+    key_html = f"""<section id="upstream"><div class="ks-section-head">
+<h2>{panel_icon("key")}上游官方密钥</h2><span class="ks-status{' released' if not key_tail else ''}">{key_status}</span></div>
+<p>成员请求共用这枚 StepFun 凭据和官方额度。密钥只存服务器文件。</p>
+<form method="post" action="/admin/members" class="ks-key-settings">{hidden}
 <label>官方密钥 <input name="upstream_key" type="password" autocomplete="new-password" maxlength="512" placeholder="粘贴 StepFun 官方 key" required></label>
-<button name="action" value="save_upstream_key">保存密钥</button>
+<button class="ks-primary" name="action" value="save_upstream_key">保存密钥</button>
 <button name="action" value="clear_upstream_key" formnovalidate>清除密钥</button></form>
 <form method="post" action="/admin/members">{hidden}<button name="action" value="test_upstream">测试连通性</button></form>
 {test_html}</section>"""
+    header_status = ""
+    if view == "members":
+        title, description = "成员与预算", "分配预算、并发和成员登录权限。"
+        content = panel_members(data, hidden, inflight)
+    elif view == "keys":
+        title, description = "API Key", "查看成员 Key 的启用状态并作废旧 Key。"
+        content = panel_admin_keys(data["keys"], hidden, panel_path)
+    elif view == "logs":
+        title, description = "使用日志", "按模型查询历史调用和 Credits 结算。"
+        history = data["history"]
+        content = f"""<section class="ks-calls" id="calls"><div class="ks-section-head"><h2>{panel_icon("list")}使用日志</h2></div>
+{panel_log_filters(history, panel_path)}
+<p>缓存命中已计入输入 tokens。0 表示未命中，— 表示无记录。仅待核对的调用可释放预留预算。</p>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="最近调用和账单（可横向滚动）"><table><thead><tr><th>时间（UTC）</th><th>成员</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>缓存命中</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th><th>操作</th></tr></thead>
+<tbody>{''.join(recent) or '<tr><td colspan="13">没有调用</td></tr>'}</tbody></table></div>
+{panel_log_pager(history, panel_path)}</section>"""
+    elif view == "connection":
+        title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
+        content = panel_connection()
+    elif view == "upstream":
+        title, description = "上游设置", "配置官方凭据并查看 Step Plan 额度。"
+        header_status = quota_badge
+        content = f"""<div class="ks-two-col">{key_html}
+<section id="quota"><div class="ks-section-head"><h2>{panel_icon("database")}上游官方额度（Credits）</h2>
+<a class="ks-button" href="{panel_path}?view=upstream">{panel_icon("reload")}刷新</a></div>{quota_html}</section></div>"""
+    else:
+        title, description = "KivaStep 正式网关管理台", "查看成员预算、模型调用和 API 接入信息。"
+        header_status = quota_badge
+        content = f"""<div class="ks-kpis">
+{panel_metric(panel_icon("users"), "成员总数", member_count)}
+{panel_metric(panel_icon("database"), "本月已结算", f"{settled_total:,}", "Credits")}
+{panel_metric(panel_icon("clock"), "待核对 / 在途", f"{held_total:,} / {inflight_reserved:,}", "Credits", tone="blue")}
+{panel_metric(panel_icon("layers"), "全局在途", f"{global_live} / 8")}
+</div>
+<div class="ks-overview-grid">
+{render_model_analytics(data.get("model_usage"))}
+{panel_api_preview(panel_path)}
+</div>"""
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>KivaStep 正式网关管理台</title>
-<link rel="icon" href="/favicon.ico">
-<style nonce="{nonce}">
-
-:root{{--ks-bg:#f4f7fb;--ks-panel:#fff;--ks-line:#e1e8f1;--ks-text:#17243b;--ks-sub:#68778d;--ks-teal:#08a889;--ks-focus:#e5a52a;--ks-field:#fff}}
-*,*::before,*::after{{box-sizing:border-box}}
-html{{background:var(--ks-bg);scroll-behavior:smooth}}
-body{{margin:0;background:radial-gradient(ellipse at 8% 0,#e3f7f3 0,transparent 34rem),linear-gradient(135deg,#f8fafc,#f1f5fb);color:var(--ks-text);font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}}
-.ks-shell{{min-height:100vh;display:grid;grid-template-columns:220px minmax(0,1fr)}}
-.ks-sidebar{{position:sticky;top:0;height:100vh;background:rgba(255,255,255,.92);border-right:1px solid var(--ks-line);padding:22px 14px;display:flex;flex-direction:column;gap:24px}}
-.ks-brand{{display:flex;align-items:center;gap:10px;padding:2px 8px 18px;font-size:1.12rem;font-weight:800;color:#17243b}}
-.ks-brand-mark{{width:32px;height:32px;border-radius:10px;background:linear-gradient(135deg,#21c8a7,#0b9cbb);display:grid;place-items:center;color:#fff;font-size:17px}}
-.ks-nav{{display:grid;gap:6px}}.ks-nav a{{text-decoration:none;color:#53647c;padding:11px 12px;border-radius:9px;font-weight:650;display:flex;gap:10px;align-items:center}}
-.ks-nav a:hover,.ks-nav a:first-child{{background:#e6f8f4;color:#078d77}}
-.ks-sidebar-foot{{margin-top:auto;padding:12px;border:1px solid var(--ks-line);border-radius:10px;color:#718096;font-size:.82rem}}
-.ks-main{{min-width:0;padding:25px clamp(14px,2vw,32px);max-width:1700px;width:100%;margin:0 auto}}
-main>header{{padding:0 0 17px;border-bottom:1px solid var(--ks-line);margin:0 0 15px}}
-h1,h2,h3{{line-height:1.25;overflow-wrap:anywhere;color:#14223a}}
-h1{{font-size:clamp(1.65rem,3vw,2.25rem);letter-spacing:-.035em;margin:.2rem 0 .35rem}}
-h2{{font-size:1.12rem;margin:0 0 .65rem}}
-p{{margin:.35rem 0 .85rem;overflow-wrap:anywhere}}header p,small{{color:var(--ks-sub)}}a{{color:#078f79;text-underline-offset:.2em}}
-section{{min-width:0;max-width:100%;background:rgba(255,255,255,.97);padding:clamp(15px,1.8vw,22px);margin:14px 0;border:1px solid var(--ks-line);border-radius:14px;overflow:visible;box-shadow:0 5px 18px #203c5b0b}}
-aside{{background:#e8faf5;color:#087d69;border:1px solid #a9e8d8;border-radius:12px;margin:12px 0;padding:14px;overflow-wrap:anywhere}}
-code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;color:#40536d}}
-.ks-table-scroll{{width:100%;max-width:100%;min-width:0;overflow:auto;overscroll-behavior-x:contain;border:1px solid var(--ks-line);border-radius:10px;margin:.8rem 0 .15rem;background:#fff}}
-.ks-table-scroll table{{width:100%;min-width:40rem;margin:0;border-collapse:separate;border-spacing:0;font-size:.86rem;font-variant-numeric:tabular-nums}}
-.ks-table-scroll table:has(thead tr>:nth-child(9)){{min-width:64rem}}
-.ks-table-scroll thead th{{color:#42536d;background:#f1f5fa;white-space:nowrap;font-weight:700}}
-.ks-table-scroll :is(th,td){{padding:.7rem .72rem;text-align:left;border-bottom:1px solid #e8edf4;vertical-align:middle}}
-.ks-table-scroll tbody tr:nth-child(even){{background:#f9fbfd}}.ks-table-scroll tbody tr:last-child>*{{border-bottom:0}}.ks-table-scroll tbody tr:hover{{background:#f0faf7}}
-.ks-table-scroll code{{word-break:normal;white-space:nowrap}}
-form{{max-width:100%;min-width:0;margin:.55rem 0}}label{{color:var(--ks-sub);font-size:.88rem}}
-input:not([type=hidden]),select,textarea,button,input[type=submit]{{min-height:40px;max-width:100%;margin:.2rem .15rem;padding:.5rem .65rem;border:1px solid #d6e0ec;border-radius:8px;background:var(--ks-field);color:var(--ks-text);font:inherit;box-shadow:0 1px 2px #17243b08}}
-input[type=number]{{width:8rem}}input[type=password],input[type=text],input:not([type]){{width:min(100%,19rem)}}
-button,input[type=submit]{{background:#eaf3ff;color:#245d9d;border-color:#cbdcf1;font-weight:650;cursor:pointer;transition:background .15s}}
-button:hover,input[type=submit]:hover{{background:#dcecff;border-color:#a9c9ed}}
-button[value=create],button[value=create_key],button[value=save_upstream_key]{{background:#08ae8d;color:#fff;border-color:#08ae8d}}
-button[value=create]:hover,button[value=create_key]:hover,button[value=save_upstream_key]:hover{{background:#079779}}
-button[value=release],button[value=clear_upstream_key],button[value=delete_member]{{background:#fff1f0;color:#b84b49;border-color:#f0d0ce}}
-button:disabled,input:disabled{{opacity:.64;cursor:not-allowed}}
-:is(a,button,input,select,textarea,.ks-table-scroll):focus-visible{{outline:2px solid var(--ks-focus);outline-offset:2px}}
-small{{display:block}}.ks-inline{{display:inline}}
-.ks-logout{{background:#fff;color:#b84b49;border-color:#f0d0ce}}.ks-logout:hover{{background:#fff0ef}}
-.warn{{display:inline-block;white-space:nowrap;color:#b43e42;background:#fff0ef;border:1px solid #f2cecc;border-radius:999px;padding:.15rem .52rem;margin:.15rem .2rem;font-weight:700}}
-.ks-del{{display:inline-block;white-space:nowrap;color:#5b6b7f;background:#eef2f7;border:1px solid #d3dce6;border-radius:999px;padding:.05rem .45rem;margin-left:.35rem;font-size:.8rem;font-weight:600}}
-.ks-kpis{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin:14px 0 18px}}
-.ks-kpi{{background:#fff;border:1px solid var(--ks-line);border-radius:13px;padding:15px 17px;box-shadow:0 5px 18px #203c5b08}}
-.ks-kpi span{{display:block;color:var(--ks-sub);font-size:.84rem}}.ks-kpi strong{{display:block;font-size:1.4rem;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums}}
-.ks-create{{display:grid;grid-template-columns:repeat(5,minmax(120px,1fr)) auto;gap:9px;align-items:end;background:#f7fafc;border:1px solid #e7edf4;border-radius:11px;padding:12px;margin:.8rem 0}}
-.ks-create label{{display:grid;gap:4px}}.ks-create input{{width:100%!important;margin:0!important}}
-.ks-create button{{white-space:nowrap;margin:0}}
-.ks-members td:last-child{{min-width:390px}}.ks-members td:last-child form{{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:7px 0;border-bottom:1px solid #edf1f6}}
-.ks-members td:last-child form:last-of-type{{border-bottom:0}}.ks-members td:last-child label{{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}}
-.ks-members td:last-child input,.ks-members td:last-child select{{width:auto;min-width:100px;margin:2px}}
-.ks-members td:last-child ul{{margin:.5rem 0;padding-left:1.2rem;color:#64748b}}.ks-members td:last-child li{{margin:.3rem 0;overflow-wrap:anywhere}}
-.ks-two-col{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:14px;align-items:stretch}}
-.ks-two-col>section{{margin:0;min-width:0}}.ks-status{{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:#e8faf2;color:#14815d;font-weight:700;font-size:.82rem}}
-.ks-status.off{{background:#fff0ef;color:#b64d4a}}
-@media(max-width:1100px){{.ks-shell{{grid-template-columns:190px minmax(0,1fr)}}.ks-create{{grid-template-columns:repeat(3,minmax(120px,1fr))}}.ks-two-col{{grid-template-columns:1fr}}}}
-@media(max-width:760px){{.ks-shell{{display:block}}.ks-sidebar{{position:relative;height:auto;padding:12px;border-right:0;border-bottom:1px solid var(--ks-line);gap:8px}}.ks-brand{{padding:0 5px 5px}}.ks-nav{{display:flex;overflow:auto;gap:4px}}.ks-nav a{{white-space:nowrap;padding:8px 10px}}.ks-sidebar-foot{{display:none}}.ks-main{{padding:14px}}.ks-kpis{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
-@media(max-width:570px){{.ks-create{{grid-template-columns:1fr 1fr}}.ks-create label{{min-width:0}}.ks-create button{{grid-column:1/-1;width:100%}}section{{padding:13px}}section>form:not([hidden]){{display:grid;gap:.3rem}}section>form:not([hidden]) label{{display:grid;gap:.25rem}}section>form:not([hidden]) :is(input:not([type=hidden]),select,textarea,button){{width:100%;margin:.1rem 0}}.ks-members td:last-child{{min-width:320px}}}}
-
-</style>
-<div class="ks-shell"><aside class="ks-sidebar"><div class="ks-brand"><span class="ks-brand-mark">◆</span><span>KivaStep</span></div><nav class="ks-nav" aria-label="管理台导航"><a href="#top">⌂　总览</a><a href="#members">♧　成员与预算</a><a href="#upstream">⚿　上游官方密钥</a><a href="#quota">▤　上游官方额度</a><a href="#calls">▦　调用记录</a></nav><div class="ks-sidebar-foot">KivaStep<br>AI Gateway · Admin</div></aside><main class="ks-main" id="top"><header><h1>KivaStep 正式网关管理台</h1><p>真实 StepFun 上游。成员请求调用官方 Step Plan 接口、按官方价目精算 Credits；断流或缺 usage 时留待核对，不猜扣费。</p><button type="button" class="ks-logout" title="退出当前账号">退出登录</button></header>
-{token_box}
-<div class="ks-kpis"><div class="ks-kpi"><span>成员总数</span><strong>{member_count}</strong></div><div class="ks-kpi"><span>本月已结算</span><strong>{settled_total:,} <small>Credits</small></strong></div><div class="ks-kpi"><span>待核对 / 在途</span><strong>{held_total:,} <small>Credits</small></strong></div><div class="ks-kpi"><span>全局在途</span><strong>{global_live} <small>/ 8</small></strong></div></div>
-<section id="members"><h2>成员与预算</h2><p>周期：{esc(data['period_utc'])}（UTC），单位为 Credits（按官方价目精算，结算取整到 1）。预算使用达 80% 以上时标红提醒。并发：单个成员上限 1–8，全网关在途总数不超过 8（当前全局在途 {inflight.get('global', 0)} / 8）。成员用注册的账号密码登录面板，Key 只调 API、不能登录。</p>
-<form class="ks-create" method="post" action="/admin/members">{hidden}<label>名称 <input name="name" maxlength="80" required></label>
-<label>月预算 <input name="budget" type="number" min="0" max="{INT_MAX_BUDGET}" value="10000" required></label>
-<label>登录账号 <input name="login" maxlength="64" placeholder="成员登录账号"></label>
-<label>登录密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 位"></label>
-<label>并发上限 <input name="concurrency_limit" type="number" min="1" max="8" value="8" required></label>
-<button name="action" value="create">添加成员并生成 Key</button></form>
-<div class="ks-table-scroll ks-members" tabindex="0" role="region" aria-label="成员与预算（可横向滚动）"><table><thead><tr><th>成员</th><th>状态</th><th>已结算</th><th>未知保留 / 在途</th><th>可用预算</th><th>并发</th><th>管理</th></tr></thead>
-<tbody>{''.join(rows) or '<tr><td colspan="7">没有成员</td></tr>'}</tbody></table></div></section>
-<div class="ks-two-col">{key_html}
-<section id="quota"><h2>上游官方额度（Credits）</h2>{quota_html}</section></div>
-<section id="calls"><h2>最近 30 条调用</h2><p>输入 / 输出 tokens 与耗时按真实上游 usage 记录。Credits 列按官方价格换算填入；待核对的行可用“释放”按钮释放其预留预算。</p><div class="ks-table-scroll" tabindex="0" role="region" aria-label="最近调用和账单（可横向滚动）"><table><thead><tr><th>时间</th><th>成员</th><th>模型</th><th>状态</th><th>预留</th><th>结算</th><th>输入</th><th>缓存命中</th><th>输出</th><th>耗时</th><th>Credits</th><th>请求 ID</th><th>操作</th></tr></thead>
-<tbody>{''.join(recent) or '<tr><td colspan="13">没有调用</td></tr>'}</tbody></table></div></section></main></div>{bfcache_script(nonce)}</html>"""
+<title>{title} · KivaStep</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
+<div class="ks-shell">{sidebar}<main class="ks-main" id="top">
+<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
+<div class="ks-head-actions">{header_status}{panel_account("管理员", path=panel_path)}</div></header>
+{token_box}{content}</main></div>{bfcache_script(nonce)}</html>"""
 
 
 def main():

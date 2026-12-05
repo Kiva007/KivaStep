@@ -1,5 +1,6 @@
 """Offline admission and settlement checks; all HTTP stays on loopback."""
 import base64
+from datetime import date, timedelta
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 import gateway
 import stepfun_adapter
@@ -90,9 +92,9 @@ class BudgetTests(unittest.TestCase):
         status, body = self.http("POST", "/v1/chat/completions", "Bearer " + key, request)
         return status, json.loads(body)
 
-    def panel(self, login, password):
+    def panel(self, login, password, view="overview", **params):
         auth = "Basic " + base64.b64encode(f"{login}:{password}".encode()).decode()
-        status, body = self.http("GET", "/admin", auth)
+        status, body = self.http("GET", "/admin?" + urlencode({"view": view, **params}), auth)
         self.assertEqual(status, 200)
         return body.decode()
 
@@ -184,8 +186,8 @@ class BudgetTests(unittest.TestCase):
         calls = ledger.summary(member)["recent"]
         self.assertEqual([c["cached_input_tokens"] for c in calls], [None, 0, 640])
         self.assertEqual(calls[2]["consumed"], 306)
-        admin = self.panel("admin", "placeholder-admin-password")
-        user = self.panel("member-a", "password-a")
+        admin = self.panel("admin", "placeholder-admin-password", "logs")
+        user = self.panel("member-a", "password-a", "logs")
         other_id = ledger.summary(other)["recent"][0]["id"]
         self.assertIn(other_id, admin)
         self.assertNotIn(other_id, user)
@@ -212,6 +214,48 @@ class BudgetTests(unittest.TestCase):
         reopened.finish(row["id"], "settled", 1, prompt_tokens=900, cached_input_tokens=0)
         self.assertEqual(reopened.summary(member)["recent"][0]["cached_input_tokens"], 640)
 
+    def test_model_analytics_counts_the_full_utc_window_and_scopes_members(self):
+        ledger = self.app.ledger
+        member, key = ledger.create("analytics-a", 100_000, "analytics-a", "password-a")
+        other, other_key = ledger.create("analytics-b", 100_000, "analytics-b", "password-b")
+        for _ in range(31):
+            settled = ledger.reserve(member, key, "step-3.5-flash", 40)
+            ledger.finish(settled, "settled", 10)
+        unknown = ledger.reserve(member, key, "step-3.5-flash", 90)
+        ledger.finish(unknown, "unknown")
+        previous = ledger.reserve(member, key, "step-3.5-flash", 100)
+        ledger.finish(previous, "settled", 100)
+        other_call = ledger.reserve(other, other_key, "step-3.7-flash", 70)
+        ledger.finish(other_call, "settled", 70)
+        days = ledger.model_usage(member)["days"]
+        self.assertEqual(len(days), 7)
+        before_window = date.fromisoformat(days[0]) - timedelta(days=1)
+        with ledger.connection(write=True) as db:
+            db.execute("UPDATE requests SET at=? WHERE id=?", (days[0] + "T00:00:00+00:00", settled))
+            db.execute("UPDATE requests SET at=? WHERE id=?", (f"{before_window}T23:59:59+00:00", previous))
+        usage = ledger.model_usage(member)
+        self.assertEqual(usage["rows"][0]["day"], days[0])
+        self.assertEqual(sum(row["calls"] for row in usage["rows"]), 32)
+        self.assertEqual(sum(row["credits"] for row in usage["rows"]), 310)
+        self.assertEqual(len(ledger.summary(member)["recent"]), 30)
+        admin = self.panel("admin", "placeholder-admin-password")
+        user = self.panel("analytics-a", "password-a")
+        self.assertIn("账本记录 33 次调用", admin)
+        self.assertIn("已结算 380 Credits", admin)
+        self.assertIn("账本记录 32 次调用", user)
+        self.assertIn("已结算 310 Credits", user)
+        self.assertNotIn("step-3.7-flash", user)
+        first_page = self.panel("analytics-a", "password-a", "logs")
+        second_page = self.panel("analytics-a", "password-a", "logs", page=2)
+        self.assertIn("第 1 – 30 条，共 33 条", first_page)
+        self.assertIn("第 31 – 33 条，共 33 条", second_page)
+        self.assertNotIn("step-3.7-flash</td>", second_page)
+        filtered = self.panel("admin", "placeholder-admin-password", "logs", model="step-3.7-flash")
+        self.assertIn("第 1 – 1 条，共 1 条", filtered)
+        status, body = self.http("GET", "/v1/usage", "Bearer " + key)
+        self.assertEqual(status, 200)
+        self.assertNotIn("model_usage", json.loads(body))
+
     def test_additive_migration_keeps_legacy_rows_and_insert_shape(self):
         ledger = self.app.ledger
         member, key = ledger.create("legacy", 100_000, "legacy", "password-x")
@@ -223,15 +267,71 @@ class BudgetTests(unittest.TestCase):
         migrated.reserve(member, key, "step-3.5-flash", 80)
         old = next(r for r in migrated.summary(member)["recent"] if r["id"] == legacy)
         self.assertEqual((old["cached_input_tokens"], old["consumed"]), (None, 43))
-        self.assertIn('<td>13</td><td>—</td><td>16</td>', self.panel("legacy", "password-x"))
+        self.assertIn('<td>13</td><td>—</td><td>16</td>', self.panel("legacy", "password-x", "logs"))
 
     def test_empty_cache_table_headers_match_colspan(self):
         self.app.ledger.create("empty", 100_000, "empty", "password-x")
         for login, password, columns in (("empty", "password-x", 11),
                                           ("admin", "placeholder-admin-password", 13)):
-            page = self.panel(login, password)
+            page = self.panel(login, password, "logs")
             self.assertIn("<th>缓存命中</th>", page)
             self.assertIn(f'<td colspan="{columns}">没有调用</td>', page)
+            self.assertIn("最近 7 天暂无调用记录。", self.panel(login, password))
+
+    def test_console_pages_and_catalog_use_the_existing_role_and_model_boundaries(self):
+        _, key = self.app.ledger.create("sidebar-user", 100_000, "sidebar-user", "password-x")
+        user = self.panel("sidebar-user", "password-x", "connection")
+        for path in ("/step_plan/v1", "/step_plan", "/step_plan/v1/chat/completions", "/step_plan/v1/messages"):
+            self.assertIn(f'<code>https://api.kivaspace.com{path}</code>', user)
+        self.assertIn("ANTHROPIC_BASE_URL", user)
+        for model, _ in gateway.MODEL_CATALOG:
+            self.assertIn(f"<code>{model}</code>", user)
+        self.assertEqual(user.count('class="ks-status pending">线上路由待核验'), 5)
+        forbidden = self.panel("sidebar-user", "password-x", "upstream")
+        self.assertIn("我的月度预算", forbidden)
+        self.assertNotIn('name="upstream_key"', forbidden)
+        keys = self.panel("admin", "placeholder-admin-password", "keys")
+        self.assertIn("成员 API Key", keys)
+        self.assertIn("sidebar-user", keys)
+        self.assertNotIn(key, keys)
+        status, body = self.http("GET", "/v1/models", "Bearer " + key)
+        self.assertEqual(status, 200)
+        self.assertEqual([entry["id"] for entry in json.loads(body)["data"]], list(gateway.MODELS))
+
+    def test_budget_units_create_and_update_exact_credits(self):
+        page = self.panel("admin", "placeholder-admin-password", "members")
+        self.assertIn('required value="10"', page)
+        self.assertIn('<option value="K" selected>K</option><option value="M">M</option>', page)
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
+        auth = "Basic " + base64.b64encode(b"admin:placeholder-admin-password").decode()
+
+        def submit(**fields):
+            port = self.app.server_port
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                fields.update(csrf=csrf, concurrency_limit="8")
+                conn.request("POST", "/admin/members", urlencode(fields), {
+                    "Authorization": auth, "Origin": f"http://127.0.0.1:{port}",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                })
+                response = conn.getresponse()
+                response.read()
+                return response.status
+            finally:
+                conn.close()
+
+        ledger = self.app.ledger
+        self.assertEqual(submit(action="create", name="budget-unit", budget=".5", budget_unit="M"), 200)
+        member = ledger.summary()["members"][0]
+        self.assertEqual(member["budget"], 500_000)
+        update = {"action": "update", "member_id": member["id"], "enabled": "1"}
+        self.assertEqual(submit(**update, budget="1.234567", budget_unit="M"), 303)
+        self.assertEqual(ledger.get_member(member["id"])["budget"], 1_234_567)
+        self.assertIn('required value="1.234567"', self.panel("admin", "placeholder-admin-password", "members"))
+        self.assertEqual(submit(**update, budget="23456"), 303)
+        for amount, unit in (("1.0001", "K"), ("1000000.000001", "M"), ("1", "B")):
+            self.assertEqual(submit(**update, budget=amount, budget_unit=unit), 400)
+        self.assertEqual(ledger.get_member(member["id"])["budget"], 23_456)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import hmac
 import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 INT_MAX_BUDGET = 10**12
@@ -368,7 +368,53 @@ class Ledger:
             db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "release", row["member_id"]))
         return True
 
-    def summary(self, member_id=None):
+    def model_usage(self, member_id=None):
+        """Daily usage for the panel, including today and the previous six UTC days."""
+        today = datetime.now(timezone.utc).date()
+        days = [(today - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
+        end = (today + timedelta(days=1)).isoformat()
+        member_filter = ""
+        params = (days[0], end)
+        if member_id is not None:
+            member_filter = " AND member_id=?"
+            params += (member_id,)
+        with self.connection() as db:
+            rows = db.execute(f"""SELECT substr(at,1,10) AS day, model, COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN status='settled' THEN consumed END), 0) AS credits
+                FROM requests WHERE at>=? AND at<?{member_filter}
+                GROUP BY substr(at,1,10), model ORDER BY day, model""", params).fetchall()
+        return {"days": days, "rows": [dict(row) for row in rows]}
+
+    def _request_rows(self, db, where, params, limit, offset=0):
+        return [dict(row) for row in db.execute(f"""SELECT r.id,r.member_id,
+            COALESCE(m.name,'已删除成员') AS name,
+            CASE WHEN m.id IS NULL THEN 1 ELSE m.deleted END AS deleted,
+            r.model,r.period,r.reserved,r.consumed,r.status,r.at,r.prompt_tokens,
+            r.completion_tokens,r.latency_ms,r.credits,c.cached_input_tokens
+            FROM requests r LEFT JOIN members m ON m.id=r.member_id
+            LEFT JOIN request_cache c ON c.request_id=r.id
+            {where} ORDER BY r.rowid DESC LIMIT ? OFFSET ?""", (*params, limit, offset))]
+
+    def request_history(self, member_id=None, *, model="", page=1, page_size=30):
+        conditions, params = [], []
+        if member_id is not None:
+            conditions.append("r.member_id=?")
+            params.append(member_id)
+        if model:
+            conditions.append("r.model=?")
+            params.append(model)
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
+        with self.connection() as db:
+            db.execute("BEGIN")
+            total = db.execute(f"SELECT COUNT(*) FROM requests r {where}", params).fetchone()[0]
+            pages = max(1, (total + page_size - 1) // page_size)
+            page = max(1, min(page, pages))
+            offset = (page - 1) * page_size
+            rows = self._request_rows(db, where, params, page_size, offset)
+        return {"rows": rows, "total": total, "page": page, "pages": pages,
+                "offset": offset, "model": model}
+
+    def summary(self, member_id=None, *, include_recent=True):
         period = month()
         with self.connection() as db:
             members = [dict(r) for r in db.execute("""SELECT m.id,m.name,m.enabled,m.budget,m.login,
@@ -383,15 +429,8 @@ class Ledger:
               FROM members m LEFT JOIN requests r ON m.id=r.member_id AND r.period=?
                 WHERE m.deleted=0 AND (? IS NULL OR m.id=?) GROUP BY m.id ORDER BY m.name, m.id""",
                 (period, member_id, member_id))]
-            requests = [dict(r) for r in db.execute("""SELECT r.id,r.member_id,
-                COALESCE(m.name,'已删除成员') AS name,
-                CASE WHEN m.id IS NULL THEN 1 ELSE m.deleted END AS deleted,
-                r.model,r.period,
-                r.reserved,r.consumed,r.status,r.at,r.prompt_tokens,r.completion_tokens,
-                r.latency_ms,r.credits,c.cached_input_tokens
-                FROM requests r LEFT JOIN members m ON m.id=r.member_id
-                LEFT JOIN request_cache c ON c.request_id=r.id
-                WHERE (? IS NULL OR r.member_id=?) ORDER BY r.rowid DESC LIMIT 30""", (member_id, member_id))]
+            requests = self._request_rows(db, "WHERE (? IS NULL OR r.member_id=?)",
+                                          (member_id, member_id), 30) if include_recent else []
             keys = self.list_keys(member_id)
         return {"period_utc": period, "unit": "credits", "members": members,
                 "recent": requests, "keys": keys}
