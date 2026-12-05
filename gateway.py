@@ -28,6 +28,7 @@ from decimal import Decimal, localcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
+from types import MappingProxyType
 
 from ledger import INT_MAX_BUDGET, Ledger, Rejected
 from panel_analytics import render_model_analytics
@@ -36,6 +37,7 @@ from stepfun_adapter import PLAN_PRICES, PEAK_MODELS, Observation, StepPlan, quo
 MODELS = tuple(PLAN_PRICES)
 BUDGET_UNITS = {"K": 1_000, "M": 1_000_000}
 MAX_BODY = 65536
+MAX_CHAT_BODY = 16 * 1024 * 1024
 STOP = "[DONE]"
 
 
@@ -110,8 +112,16 @@ def reserve_credits(model, req, limit):
 MAX_REPLY = 1024 * 1024
 MAX_EVENT = 65536
 MAX_STREAM = 4 * MAX_REPLY
-DEFAULT_OUTPUT = 1024
-MAX_OUTPUT = 4096
+# Only populate with confirmed limits for the official Step Plan endpoint.
+# Self-hosted checkpoint limits and context lengths are not API output caps.
+def parse_output_limits(raw):
+    value = json.loads(raw)
+    if not isinstance(value, dict) or any(
+        model not in MODELS or type(cap) is not int or not 1 <= cap <= INT_MAX_BUDGET
+        for model, cap in value.items()
+    ):
+        raise ValueError("expected a JSON object of Step Plan models and positive output caps")
+    return value
 
 # Global concurrency cap: the official account holds a single Pro
 # subscription, so the whole gateway may never have more than 8 requests
@@ -366,12 +376,12 @@ def budget_credits(value, unit):
     return int(amount)
 
 
-def validated(raw):
+def validated(raw, output_limits=None):
     try:
         req = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
     except (UnicodeError, ValueError, RecursionError):
         raise Rejected(400, "invalid_json")
-    if not isinstance(req, dict) or req.get("model") not in MODELS:
+    if not isinstance(req, dict) or not isinstance(req.get("model"), str) or req["model"] not in MODELS:
         raise Rejected(400, "unsupported_model")
     if not isinstance(req.get("messages"), list) or not req["messages"] or not all(
         isinstance(m, dict) and isinstance(m.get("role"), str) for m in req["messages"]
@@ -390,8 +400,12 @@ def validated(raw):
         raise Rejected(400, "invalid_tools")
     if "max_tokens" in req and "max_completion_tokens" in req:
         raise Rejected(400, "conflicting_output_limits")
-    limit = req.get("max_completion_tokens", req.get("max_tokens", DEFAULT_OUTPUT))
-    if type(limit) is not int or not 1 <= limit <= MAX_OUTPUT:
+    cap = (output_limits or {}).get(req["model"])
+    named = "max_completion_tokens" if "max_completion_tokens" in req else "max_tokens"
+    if named not in req and cap is None:
+        raise Rejected(400, "output_limit_required")
+    limit = req.get(named, cap)
+    if type(limit) is not int or not 1 <= limit <= INT_MAX_BUDGET or (cap is not None and limit > cap):
         raise Rejected(400, "invalid_output_limit")
     if type(req.get("n", 1)) is not int or req.get("n", 1) != 1:
         raise Rejected(400, "n_must_be_1")
@@ -409,7 +423,8 @@ def validated(raw):
 
 class App(ThreadingHTTPServer):
     def __init__(self, port, state, admin_password,
-                 upstream_key_file=UPSTREAM_KEY_FILE):
+                 upstream_key_file=UPSTREAM_KEY_FILE, *, output_limits=None):
+        self.output_limits = MappingProxyType(dict(output_limits or {}))
         self.upstream_key_file = upstream_key_file
         self.ledger = Ledger(state)
         self.limiter = ConcurrencyLimiter()
@@ -502,14 +517,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def body(self):
+    def body(self, limit=MAX_BODY):
         if self.headers.get("Transfer-Encoding"):
             raise Rejected(400, "transfer_encoding_unsupported")
         try:
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise Rejected(400, "invalid_content_length")
-        if size > MAX_BODY:
+        if size > limit:
             raise Rejected(413, "body_too_large")
         if size <= 0:
             raise Rejected(400, "body_required")
@@ -689,7 +704,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.server.limiter.try_acquire(mid, limit):
                     raise Rejected(429, "concurrency_limit_exceeded")
                 try:
-                    req, bound, include_usage = validated(self.body())
+                    req, bound, include_usage = validated(
+                        self.body(MAX_CHAT_BODY), self.server.output_limits)
                     rid = self.server.ledger.reserve(mid, token, req["model"], bound)
                     self.chat(req, mid, rid, include_usage)
                 finally:
@@ -779,6 +795,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.begin(200, "text/event-stream", rid=rid, is_stream=True)
                 for frame in payload:
                     if frame == b"[DONE]":
+                        # Upstream completion is authoritative even if delivery fails.
+                        finish_once(True)
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
                         continue
@@ -1814,6 +1832,10 @@ def main():
     p.add_argument("--upstream-key-file", type=Path, default=UPSTREAM_KEY_FILE)
     p.add_argument("--ready-file", type=Path)
     a = p.parse_args()
+    try:
+        output_limits = parse_output_limits(os.environ.get("KIVASTEP_OUTPUT_LIMITS", "{}"))
+    except ValueError:
+        p.error("invalid KIVASTEP_OUTPUT_LIMITS: expected JSON mapping from Step Plan model to output cap")
     os.umask(0o077)
     a.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     password = a.admin_password_file.read_text().strip()
@@ -1824,7 +1846,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             p.error("another gateway owns this state")
-        with App(a.port, a.state, password, a.upstream_key_file) as server:
+        with App(a.port, a.state, password, a.upstream_key_file, output_limits=output_limits) as server:
             port = server.server_port
             print(f"gateway admin http://127.0.0.1:{port}/admin [PROD REAL]", flush=True)
             if a.ready_file:

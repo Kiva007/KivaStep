@@ -4,6 +4,9 @@ from datetime import date, timedelta
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import random
+import struct
+import zlib
 import re
 from pathlib import Path
 import tempfile
@@ -33,6 +36,9 @@ class BudgetTests(unittest.TestCase):
         self.arrivals = []
         self.prompts = 13
         self.cached = 0
+        self.send_done = True
+        self.enter_upstream = threading.Event()
+        self.unblock_upstream = None
         parent = self
 
         class Upstream(BaseHTTPRequestHandler):
@@ -42,6 +48,9 @@ class BudgetTests(unittest.TestCase):
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 parent.arrivals.append(req)
+                parent.enter_upstream.set()
+                if parent.unblock_upstream is not None:
+                    parent.unblock_upstream.wait(3)
                 usage = {"prompt_tokens": parent.prompts, "completion_tokens": 16,
                          "total_tokens": parent.prompts + 16}
                 if parent.cached is not None:
@@ -49,7 +58,9 @@ class BudgetTests(unittest.TestCase):
                 event = {"id": "chatcmpl-test", "model": req["model"], "usage": usage}
                 out = json.dumps(event).encode()
                 if req.get("stream"):
-                    out = b"data: " + out + b"\n\ndata: [DONE]\n\n"
+                    out = b"data: " + out + b"\n\n"
+                    if parent.send_done:
+                        out += b"data: [DONE]\n\n"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream" if req.get("stream")
                                  else "application/json")
@@ -67,7 +78,8 @@ class BudgetTests(unittest.TestCase):
         key = Path(tmp.name) / "fake.key"
         key.write_text("offline-fixture-only-no-real-credentials")
         self.app = gateway.App(0, str(Path(tmp.name) / "ledger.sqlite"),
-                               "placeholder-admin-password", key)
+                               "placeholder-admin-password", key,
+                               output_limits={"step-3.5-flash": 16_384})
         self.listen(self.app)
 
     def listen(self, server):
@@ -78,11 +90,13 @@ class BudgetTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-    def http(self, method, path, auth, request=None):
+    def http(self, method, path, auth, request=None, *, origin=None, declared_size=None, content_type="application/json"):
         conn = http.client.HTTPConnection("127.0.0.1", self.app.server_port, timeout=4)
         try:
-            conn.request(method, path, None if request is None else json.dumps(request),
-                         {"Authorization": auth, "Content-Type": "application/json"})
+            conn.request(method, path, request if request is None or isinstance(request, bytes) else json.dumps(request),
+                         {"Authorization": auth, "Content-Type": content_type,
+                          **({"Origin": origin} if origin else {}),
+                          **({"Content-Length": str(declared_size)} if declared_size else {})})
             res = conn.getresponse()
             return res.status, res.read()
         finally:
@@ -99,13 +113,12 @@ class BudgetTests(unittest.TestCase):
         return body.decode()
 
     def estimate(self, request):
-        return gateway.validated(json.dumps(request).encode())[1]
+        return gateway.validated(json.dumps(request).encode(), self.app.output_limits)[1]
 
     def test_default_on_wire_matches_reservation(self):
         member, key = self.app.ledger.create("default", 100_000)
         self.assertEqual(self.post(key, payload())[0], 200)
-        self.assertEqual(self.arrivals[0]["max_tokens"], gateway.DEFAULT_OUTPUT)
-        self.assertGreater(gateway.DEFAULT_OUTPUT, 64)
+        self.assertEqual(self.arrivals[0]["max_tokens"], 16_384)
         self.assertEqual(self.app.ledger.summary(member)["recent"][0]["reserved"],
                          self.estimate(payload()))
 
@@ -116,6 +129,120 @@ class BudgetTests(unittest.TestCase):
         self.assertNotIn("max_completion_tokens", self.arrivals[0])
         self.assertEqual(self.post(key, payload(max_tokens=32, max_completion_tokens=32))[0], 400)
         self.assertEqual(len(self.arrivals), 1)
+
+    def test_unknown_default_fails_closed_and_explicit_limits_keep_working(self):
+        _, key = self.app.ledger.create("unconfigured-cap", 100_000)
+        code, result = self.post(key, payload(model="step-3.7-flash"))
+        self.assertEqual((code, result["error"]["code"]), (400, "output_limit_required"))
+        self.assertEqual(self.post(key, payload(max_tokens=16_385))[0], 400)
+        self.assertEqual(self.arrivals, [])
+        self.assertEqual(self.post(key, payload(model="step-3.7-flash", max_tokens=8192))[0], 200)
+        self.assertEqual(self.arrivals[0]["max_tokens"], 8192)
+
+    def test_default_over_budget_never_reaches_upstream(self):
+        member, key = self.app.ledger.create("small-default", self.estimate(payload()) - 1)
+        self.assertEqual(self.post(key, payload())[0], 429)
+        self.assertEqual(self.arrivals, [])
+        self.assertEqual(self.app.ledger.summary(member)["recent"], [])
+        self.assertEqual(self.post(key, payload(max_tokens=32))[0], 200)
+
+    def test_chat_only_limit_and_no_debit_at_limit_plus_one(self):
+        member, key = self.app.ledger.create("body-limits", 100_000)
+        raw = json.dumps(payload(max_tokens=32)).encode()
+        path = "/v1/chat/completions"
+        for size in (64 * 1024, 1024**2, 8 * 1024**2, gateway.MAX_CHAT_BODY):
+            body = raw + b" " * (size - len(raw))
+            self.assertEqual(self.http("POST", path, "Bearer " + key, body)[0], 200)
+        self.assertEqual(self.http("POST", path, "Bearer " + key, b"",
+                                   declared_size=gateway.MAX_CHAT_BODY + 1)[0], 413)
+        self.assertEqual(len(self.arrivals), 4)
+        self.assertEqual(len(self.app.ledger.summary(member)["recent"]), 4)
+        admin = "Basic " + base64.b64encode(b"admin:placeholder-admin-password").decode()
+        status, _ = self.http("POST", "/admin/members", admin, b"", declared_size=gateway.MAX_BODY + 1,
+                              origin=f"http://127.0.0.1:{self.app.server_port}",
+                              content_type="application/x-www-form-urlencoded")
+        self.assertEqual(status, 413)
+
+    def test_parallel_requests_compete_for_same_member_budget(self):
+        request = payload(max_tokens=32)
+        bound = self.estimate(request)
+        member, key = self.app.ledger.create("parallel-budget", bound * 2 - 1)
+        self.unblock_upstream = threading.Event()
+        first = []
+        worker = threading.Thread(target=lambda: first.append(self.post(key, request)), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(self.enter_upstream.wait(2))
+            status, result = self.post(key, request)
+            self.assertEqual((status, result["error"]["code"]), (429, "member_budget_exhausted"))
+            self.assertEqual(len(self.arrivals), 1)
+        finally:
+            self.unblock_upstream.set()
+            worker.join(4)
+        self.assertEqual(first[0][0], 200)
+        self.assertEqual(len(self.app.ledger.summary(member)["recent"]), 1)
+
+    def test_large_real_png_and_tools_are_forwarded_unchanged(self):
+        w, h = 2304, 1600
+        rng = random.Random(219)
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        pixels = b"".join(b"\0" + rng.randbytes(w * 3) for _ in range(h))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(pixels, level=1)) + chunk(b"IEND", b""))
+        image = "data:image/png;base64," + base64.b64encode(png).decode()
+        request = payload(model="step-5", max_tokens=32, tools=[tool("image tool")],
+                          messages=[{"role": "user", "content":
+                                     [{"type": "image_url", "image_url": {"url": image}}]}])
+        raw = json.dumps(request).encode()
+        self.assertGreater(len(raw), 14 * 1024**2)
+        self.assertLess(len(raw), gateway.MAX_CHAT_BODY)
+        member, low_key = self.app.ledger.create("media-low", 10_000_000)
+        _, ok_key = self.app.ledger.create("media-ok", 60_000_000)
+        path = "/v1/chat/completions"
+        self.assertEqual(self.http("POST", path, "Bearer " + low_key, raw)[0], 429)
+        self.assertEqual(self.arrivals, [])
+        self.assertEqual(self.app.ledger.summary(member)["recent"], [])
+        self.assertEqual(self.http("POST", path, "Bearer " + ok_key, raw)[0], 200)
+        self.assertEqual(self.arrivals, [request])
+
+    def test_sse_completed_upstream_even_if_downstream_done_write_fails(self):
+        member, key = self.app.ledger.create("done-write", 100_000)
+        real_begin = gateway.Handler.begin
+
+        class FailDone:
+            failures = 0
+            def __init__(self, writer):
+                self.writer = writer
+            def write(self, data):
+                if data == b"data: [DONE]\n\n":
+                    type(self).failures += 1
+                    raise BrokenPipeError("injected downstream write failure")
+                return self.writer.write(data)
+            def __getattr__(self, name):
+                return getattr(self.writer, name)
+
+        def begin(handler, *args, **kwargs):
+            real_begin(handler, *args, **kwargs)
+            if kwargs.get("is_stream"):
+                handler.wfile = FailDone(handler.wfile)
+
+        with patch.object(gateway.Handler, "begin", begin):
+            self.assertEqual(self.http("POST", "/v1/chat/completions", "Bearer " + key,
+                                       payload(stream=True, max_tokens=32))[0], 200)
+        self.assertEqual(FailDone.failures, 1)
+        rows = self.app.ledger.summary(member)["recent"]
+        self.assertEqual([(r["status"], r["consumed"]) for r in rows], [("settled", 43)])
+
+    def test_sse_without_upstream_done_stays_unknown(self):
+        member, key = self.app.ledger.create("missing-done", 100_000)
+        self.send_done = False
+        status, body = self.http("POST", "/v1/chat/completions", "Bearer " + key,
+                                 payload(stream=True, max_tokens=32))
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"[DONE]", body)
+        row = self.app.ledger.summary(member)["recent"][0]
+        self.assertEqual((row["status"], row["consumed"]), ("unknown", None))
 
     def test_tools_and_schema_affect_admission(self):
         bare = payload(max_tokens=32)

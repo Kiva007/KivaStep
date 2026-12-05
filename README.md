@@ -30,3 +30,18 @@ StepFun API 网关：一个入口、成员制、按请求记账。Python 标准�
 ## License
 
 MIT
+
+### Step Plan 输出限额与发布检查
+
+按官方 **Step Plan API** 上限配置 `KIVASTEP_OUTPUT_LIMITS`，类型为 JSON 对象，
+键是实际模型 ID，值是获核实的正整数输出 token 上限。不要填总上下文、
+第三方托管上限或模型权重的自托管上限。已配置的模型：客户端不传输出上限时，
+网关以该配置值预留并显式转发给 StepFun；超配置范围返回 400。
+未配置的模型：请求必须传 `max_tokens` 或 `max_completion_tokens`，不传返回
+`400 output_limit_required`。显式指定的值会原样用于预留及转发，由 StepFun
+检查未配置模型的实际参数范围。不自动截断、不自动重试。
+发布前须为现有依赖省略上限的客户端核实并配置模型数值，或先验证客户端已发送上限。
+
+上线前确认 Nginx 仅正式聊天入口 `/step_plan/v1/chat/completions` 的请求体上限为
+`16m`，原路径改写仍到网关的 `/v1/chat/completions`；面板 64 KiB 不变。
+模型上限配置不改变非流式超时；长输出优先用流式。
