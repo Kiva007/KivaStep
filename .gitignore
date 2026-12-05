@@ -1,0 +1,10 @@
+# Secrets and local state — never commit these.
+*.sqlite
+*.sqlite.lock
+*.key
+*.pass
+*.pass.txt
+admin.pass.txt
+stepfun.key
+__pycache__/
+*.pyc
