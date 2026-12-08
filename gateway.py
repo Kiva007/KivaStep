@@ -2929,16 +2929,16 @@ th a.ks-sort:hover { text-decoration:underline; }
 .ks-chart-dot { width:12px; height:12px; }
 .ks-chart-percent { color:var(--muted); font-variant-numeric:tabular-nums; }
 
-.ks-chart-time { padding-top:21px; }
-.ks-day-total { font-size:13px; font-weight:700; fill:var(--text,#13243b);
-  stroke:var(--surface,#fff); stroke-width:2.5px; paint-order:stroke; }
+.ks-chart-time { padding-top:21px; color:inherit; }
+.ks-chart-axis,.ks-chart-dates { color:var(--muted); }
+.ks-day-total { font-size:13px; font-weight:700; fill:currentColor; stroke:none; }
 .ks-chart-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 .ks-chart-mobile-totals { display:none; }
 @container analysis (max-width:475px) {
   .ks-chart-time { padding-top:9px; grid-template-rows:clamp(150px,15vw,245px) auto auto; }
   .ks-day-total { display:none; }
   .ks-chart-mobile-totals { grid-column:2; display:grid; grid-template-columns:repeat(7,minmax(0,1fr));
-    text-align:center; font-size:.64rem; font-weight:700; color:#13243b; }
+    text-align:center; font-size:.64rem; font-weight:700; color:inherit; }
 }
 .ks-chart-split { display:grid; grid-template-columns:minmax(140px,215px) minmax(0,1fr); align-items:center; gap:15px 24px; max-width:760px; }
 .ks-chart-donut { width:100%; max-width:215px; height:auto; justify-self:center; }
