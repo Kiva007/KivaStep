@@ -2660,6 +2660,23 @@ a { color:var(--accent-dark); text-underline-offset:.2em; }
 .ks-account summary:hover { background:var(--tint); }
 .ks-account summary span { max-width:14rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ks-chevron { width:14px; height:14px; transition:transform .18s; }
+.ks-sidebar-foot { margin-block-start:auto; flex:none; min-width:0; padding-top:9px;
+  border-top:1px solid var(--line); }
+.ks-sidebar-foot .ks-identity { text-align:left; }
+.ks-sidebar-foot .ks-account summary { display:flex; width:100%; padding:7px; gap:9px;
+  border:0; background:transparent; }
+.ks-sidebar-foot .ks-account summary:hover { background:var(--tint); }
+.ks-sidebar-foot .ks-account summary .ks-account-profile { flex:1; min-width:0; }
+.ks-account-profile small { margin-top:0; font-weight:500; }
+.ks-sidebar-foot .ks-account .ks-account-avatar { display:grid; place-items:center; flex:none;
+  width:34px; height:34px; background:var(--tint); color:var(--accent-dark); border-radius:9px; }
+.ks-sidebar-foot .ks-account-menu { inset-inline:0; inset-block-start:auto; inset-block-end:calc(100% + 5px);
+  min-width:0; }
+.ks-sidebar-foot .ks-account-menu small { padding:3px 6px; }
+@media(max-width:760px) {
+  .ks-sidebar-foot { margin-block-start:0; padding-top:2px; }
+  .ks-sidebar-foot .ks-account-menu { position:static; margin-top:5px; }
+}
 details[open]>summary .ks-chevron { transform:rotate(180deg); }
 .ks-account-menu {
   position:absolute; z-index:2; inset-inline-end:0; inset-block-start:calc(100% + 6px);
@@ -2946,22 +2963,24 @@ def panel_icon(name, extra_class=""):
             f'stroke-linejoin="round" aria-hidden="true">{PANEL_ICONS[name]}</svg>')
 
 
-def panel_sidebar(label, links, view, path):
+def panel_sidebar(label, links, view, path, *, account):
     items = []
     for target, icon, title in links:
         current = ' class="active" aria-current="page"' if target == view else ""
         items.append(f'<a href="{path}?view={target}"{current}>{panel_icon(icon)}{title}</a>')
     return (f'<aside class="ks-sidebar"><div class="ks-brand">'
             f'<span class="ks-brand-mark">{panel_icon("cube")}</span>KivaStep</div>'
-            f'<nav class="ks-nav" aria-label="{label}">{"".join(items)}</nav></aside>')
+            f'<nav class="ks-nav" aria-label="{label}">{"".join(items)}</nav>'
+            f'<footer class="ks-sidebar-foot">{account}</footer></aside>')
 
 
 def panel_account(label, member_id=None, *, path="/admin"):
     identity = f'<small>ID：{html.escape(str(member_id))}</small>' if member_id is not None else ""
     return f"""<div class="ks-identity"><details class="ks-account">
-<summary>{panel_icon("person")}<span>{html.escape(label)}</span>{panel_icon("down", "ks-chevron")}</summary>
-<div class="ks-account-menu"><button type="button" class="ks-logout" data-logout-url="{path}/logout">{panel_icon("exit")}退出登录</button></div>
-</details>{identity}</div>"""
+<summary><span class="ks-account-avatar">{panel_icon("person")}</span>
+<span class="ks-account-profile">{html.escape(label)}<small>当前登录</small></span>{panel_icon("down", "ks-chevron")}</summary>
+<div class="ks-account-menu">{identity}<button type="button" class="ks-logout" data-logout-url="{path}/logout">{panel_icon("exit")}退出登录</button></div>
+</details></div>"""
 
 
 def panel_metric(symbol, label, value, note="", tone=""):
@@ -3651,7 +3670,8 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
 <td><span class="ks-status {status_classes[row['status']]}"{reason_title}>{labels[row['status']]}</span>{reason_html}</td>
 <td>{panel_credits_cell(row)}</td><td><button type="button" data-request-dialog="req-{esc(row['id'])}">查看详情</button></td></tr>""")
     request_drawers = "".join(panel_request_drawer(row, hidden) for row in data["recent"])
-    sidebar = panel_sidebar("成员面板导航", PANEL_MEMBER_LINKS, view, panel_path)
+    sidebar = panel_sidebar("成员面板导航", PANEL_MEMBER_LINKS, view, panel_path,
+                            account=panel_account(member["name"], member["id"], path=panel_path))
     if view == "keys":
         title, description = "我的 API Key", "管理用于调用网关的个人 Key。"
         content = f"""<section id="keys"><div class="ks-section-head"><h2>{panel_icon("key")}我的 Key</h2></div>
@@ -3705,8 +3725,7 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>KivaStep · {title}</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
 <div class="ks-shell ks-member">{sidebar}<main class="ks-main" id="top">
-<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
-{panel_account(member["name"], member["id"], path=panel_path)}</header>
+<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div></header>
 {token_box}{content}</main></div>{bfcache_script(nonce)}{refresh_script}</html>"""
 
 
@@ -3923,7 +3942,8 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
     held_total = sum(m["held_unknown"] for m in data["members"])
     inflight_reserved = sum(m["inflight"] for m in data["members"])
     global_live = inflight.get("global", 0)
-    sidebar = panel_sidebar("管理台导航", PANEL_ADMIN_LINKS, view, panel_path)
+    sidebar = panel_sidebar("管理台导航", PANEL_ADMIN_LINKS, view, panel_path,
+                            account=panel_account("管理员", path=panel_path))
     if quota is None:
         quota_badge = '<span class="ks-status ks-upstream-state released">上游未配置</span>'
     elif quota["ok"]:
@@ -3994,7 +4014,7 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
 <title>{title} · KivaStep</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
 <div class="ks-shell">{sidebar}<main class="ks-main" id="top">
 <header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
-<div class="ks-head-actions">{header_status}{panel_account("管理员", path=panel_path)}</div></header>
+<div class="ks-head-actions">{header_status}</div></header>
 {token_box}{content}</main></div>{bfcache_script(nonce)}{refresh_script}{panel_upstream_script(nonce) if view == "overview" else ""}</html>"""
 
 
