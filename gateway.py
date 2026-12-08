@@ -2650,10 +2650,9 @@ h2 { font-size:1.23rem; }
 p { margin:.45rem 0 .8rem; color:var(--muted); overflow-wrap:anywhere; }
 a { color:var(--accent-dark); text-underline-offset:.2em; }
 .ks-page-head p { max-width:84ch; margin-bottom:0; }
-.ks-main.ks-main-overview { padding-block-start:clamp(10px,1vw,16px); }
-.ks-overview-head { align-items:center; gap:6px 12px; margin-bottom:12px; }
-.ks-overview-head h1 { font-size:clamp(1.3rem,1.55vw,1.65rem); line-height:1.2; }
-.ks-head-actions { display:flex; align-items:flex-start; gap:12px; }
+.ks-main.ks-main-admin { padding-block-start:clamp(10px,1vw,16px); }
+.ks-page-name { position:absolute; width:1px; height:1px; margin:-1px; padding:0;
+  overflow:hidden; clip-path:inset(50%); white-space:nowrap; border:0; }
 .ks-identity { min-width:0; text-align:right; }
 .ks-identity small { display:block; margin-top:4px; color:var(--muted); overflow-wrap:anywhere; }
 .ks-account { position:relative; }
@@ -2691,7 +2690,6 @@ details[open]>summary .ks-chevron { transform:rotate(180deg); }
 }
 .ks-account-menu .ks-logout { width:100%; justify-content:flex-start; border:0; color:var(--danger); background:transparent; }
 .ks-account-menu .ks-logout:hover { background:var(--danger-tint); }
-.ks-upstream-state { align-self:center; white-space:nowrap; }
 .ks-status {
   display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px;
   color:#116646; background:#e3f5ec; font-weight:680; font-size:.85rem; white-space:nowrap;
@@ -2959,7 +2957,6 @@ th a.ks-sort:hover { text-decoration:underline; }
 }
 @container panel (max-width:660px) {
   .ks-kpis,.ks-member .ks-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .ks-upstream-state { display:none; }
   .ks-connection-grid { grid-template-columns:minmax(0,1fr); }
 }
 @container analysis (max-width:620px) {
@@ -3507,7 +3504,7 @@ def panel_admin_keys(keys, hidden, path, ksort="created", kdir="asc"):
 <a class="ks-button" href="{path}?view=members">到成员页新建 Key</a></div>
 {bulk}
 <div class="ks-table-scroll" tabindex="0" role="region" aria-label="成员 API Key">
-<table><thead><tr><th>{panel_select_all("ks-bulk-keys")}</th><th>{sort("member", "成员", "asc")}</th><th>名称</th><th>Key（掩码）</th><th>限额 / 已用</th><th>{sort("created", "创建时间")}</th><th>{sort("status", "状态")}</th><th>操作</th></tr></thead>
+<table><thead><tr><th>{panel_select_all("ks-bulk-keys")}</th><th>{sort("member", "成员", "asc")}</th><th>名称</th><th>Key（掩码）</th><th title="空限额表示不限额；按预留准入、按实际用量结算。">限额 / 已用</th><th>{sort("created", "创建时间")}</th><th>{sort("status", "状态")}</th><th>操作</th></tr></thead>
 <tbody>{''.join(entries) or '<tr><td class="ks-empty" colspan="8">没有 Key</td></tr>'}</tbody></table></div></section>{''.join(dialogs)}"""
 
 
@@ -4058,12 +4055,6 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
     global_live = inflight.get("global", 0)
     sidebar = panel_sidebar("管理台导航", PANEL_ADMIN_LINKS, view, panel_path,
                             account=panel_account("管理员", path=panel_path))
-    if quota is None:
-        quota_badge = '<span class="ks-status ks-upstream-state released">上游未配置</span>'
-    elif quota["ok"]:
-        quota_badge = f'<span class="ks-status ks-upstream-state">{panel_icon("check")}额度查询正常</span>'
-    else:
-        quota_badge = '<span class="ks-status ks-upstream-state off">额度查询失败</span>'
     key_html = f"""<dialog class="ks-member-drawer ks-upstream-drawer" id="ks-manage-upstream"
 aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}">
 <header class="ks-member-drawer-head"><div><h2 id="ks-manage-upstream-title">管理上游</h2>
@@ -4082,16 +4073,15 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
 <form method="post" action="/admin/members" data-clear-upstream>{hidden}
 <button name="action" value="clear_upstream_key"{"" if key_tail else " disabled"}>清除密钥</button></form></div>
 </div></dialog>"""
-    header_status = ""
     if view == "members":
-        title, description = "成员与预算", "分配预算、并发和成员登录权限。"
+        title = "成员与预算"
         content = panel_members(data, hidden, inflight, panel_path)
     elif view == "keys":
-        title, description = "API Key", "查看成员 Key 的限额、已用与启用状态；限额修改立即生效，空限额表示不限额。限额按预留做准入、按实际结算。"
+        title = "API Key"
         content = panel_admin_keys(data["keys"], hidden, panel_path,
                                    data.get("ksort", "created"), data.get("kdir", "asc"))
     elif view == "logs":
-        title, description = "使用日志", "按模型查询历史调用和 Credits 结算。"
+        title = "使用日志"
         history = data["history"]
         log_extra = {}
         for field in ("model", "member", "key", "client", "status"):
@@ -4107,11 +4097,10 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
 <tbody>{''.join(recent) or '<tr><td colspan="16">没有调用</td></tr>'}</tbody></table></div>
 {panel_log_pager(history, panel_path)}<div id="ks-request-drawers">{request_drawers}</div></section>"""
     elif view == "connection":
-        title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
+        title = "接入与模型"
         content = panel_connection()
     else:
-        title, description = "数据看板", ""
-        header_status = quota_badge
+        title = "数据看板"
         metrics = data.get("overview_metrics", {})
         content = f"""{panel_overview_cards(metrics, settled_total, held_total, inflight_reserved, global_live)}
 <div class="ks-overview-grid ks-admin-overview-grid">
@@ -4121,14 +4110,10 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
 {panel_upstream_card(quota, stale_quota, panel_path)}</aside>
 </div>{key_html}"""
     refresh_script = panel_refresh_script(nonce) if view in ("logs", "overview") else ""
-    main_variant = " ks-main-overview" if view == "overview" else ""
-    head_variant = " ks-overview-head" if view == "overview" else ""
-    subtitle = f"<p>{description}</p>" if description else ""
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} · KivaStep</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
-<div class="ks-shell">{sidebar}<main class="ks-main{main_variant}" id="top">
-<header class="ks-page-head{head_variant}"><div><h1>{title}</h1>{subtitle}</div>
-<div class="ks-head-actions">{header_status}</div></header>
+<div class="ks-shell">{sidebar}<main class="ks-main ks-main-admin" id="top" aria-labelledby="ks-page-name">
+<h1 id="ks-page-name" class="ks-page-name">{title}</h1>
 {token_box}{content}</main></div>{bfcache_script(nonce)}{refresh_script}{panel_upstream_script(nonce) if view == "overview" else ""}</html>"""
 
 

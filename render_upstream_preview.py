@@ -91,6 +91,13 @@ with tempfile.TemporaryDirectory() as tmp:
             assert side.index("OpenAI SDK Base URL") < side.index("Anthropic SDK Base URL") < side.index("上游额度")
             assert ">上游设置</a>" not in markup and "94.2%" in markup
             assert "<dt>总额</dt><dd>8,000,000,000 Credits</dd>" in markup
+            for view, title in (("overview", "数据看板"), ("members", "成员与预算"), ("keys", "API Key"),
+                                ("connection", "接入与模型"), ("logs", "使用日志")):
+                page,_=request(f"/admin?view={view}")
+                assert '<header class="ks-page-head' not in page and '额度查询正常' not in page
+                assert f'<h1 id="ks-page-name" class="ks-page-name">{title}</h1>' in page
+                assert f'<title>{title} · KivaStep</title>' in page
+            assert "最近成功检查" in side and "查询耗时" in side
             old,url=request("/admin?view=upstream")
             assert "view=overview&upstream=1" in url and 'data-auto-open="1"' in old
             csrf=app.issue_csrf("admin")
@@ -107,9 +114,10 @@ with tempfile.TemporaryDirectory() as tmp:
             recovered,_=request("/admin")
             assert "93.9%" in recovered and "上次成功快照（非实时）" not in recovered
             cleared,_=request("/admin/members",fields={"csrf":csrf,"action":"clear_upstream_key"})
-            assert not key_path.exists() and "上游未配置" in cleared and 'data-auto-open="1"' in cleared
+            assert not key_path.exists() and "设置上游密钥后可查看套餐额度" in cleared and 'data-auto-open="1"' in cleared
             calls=len(state["calls"])
             member,_=request("/admin?view=upstream","demo0",member_pw)
+            assert '<header class="ks-page-head">' in member
             assert 'id="quota"' not in member and 'id="ks-manage-upstream"' not in member and len(state["calls"])==calls
             try:
                 request("/admin/members","demo0",member_pw,{"csrf":csrf,"action":"clear_upstream_key"})
@@ -122,7 +130,8 @@ with tempfile.TemporaryDirectory() as tmp:
             # attached to server actions. Same markup/style as the screenshots.
             markup = re.sub(r'<script nonce="[^"]+">\(function\(\)\{var box=document.getElementById\(\x27ks-logs\x27\);.*?</script>', '', markup, flags=re.S)
             markup = markup.replace('<link rel="icon" href="/favicon.ico">','')
-            markup = markup.replace('<div class="ks-head-actions">','<div class="ks-head-actions"><span class="ks-status released">本地预览 · 模拟数据</span>',1)
+            markup = markup.replace('aria-labelledby="ks-page-name">', 'aria-labelledby="ks-page-name">'
+                                    '<p><span class="ks-status released">本地预览 · 模拟数据</span></p>', 1)
             markup = re.sub(r'data-logout-url="[^"]+"', 'data-demo-logout', markup)
             markup = markup.replace('class="ks-logout"', 'class="ks-demo-logout"')
             demo = """<script>
