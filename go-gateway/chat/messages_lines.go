@@ -29,7 +29,7 @@ func relayMessagesLines(
 			_ = write(wireEnd, nil)
 			return
 		}
-		line, err := boundedMessagesLine(r)
+		line, err := boundedRawLine(r, maxEvent+1)
 		// HTTPResponse.readline exposes short fixed-length EOF to
 		// the existing Python Messages parser. Preserve its partial
 		// line/event vs no-frame diagnostic; chunked short reads remain
@@ -57,11 +57,11 @@ func relayMessagesLines(
 
 // Bound a private IPC record at the exact legacy readline(MAX_EVENT+1)
 // size. If it is overlarge, the Python parser records the specific reason.
-func boundedMessagesLine(r *bufio.Reader) ([]byte, error) {
+func boundedRawLine(r *bufio.Reader, limit int) ([]byte, error) {
 	var line []byte
 	for {
 		part, err := r.ReadSlice('\n')
-		left := maxEvent + 1 - len(line)
+		left := limit - len(line)
 		if len(part) >= left {
 			return append(line, part[:left]...), nil
 		}

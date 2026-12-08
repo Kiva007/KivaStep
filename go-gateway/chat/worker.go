@@ -10,6 +10,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -29,6 +30,8 @@ const (
 	wireHelloAck byte = 9
 	wireJSON     byte = 10
 	wireLine     byte = 11
+	wireAudio    byte = 12
+	wireProgress byte = 13
 	wireStartCap      = maxBody + 64*1024
 )
 
@@ -88,21 +91,29 @@ const productionHello = "kivastep/step-plan/production/chat/v2"
 const productionNonstreamHello = "kivastep/step-plan/production/chat_nonstream/v3"
 const productionMessagesStreamHello = "kivastep/step-plan/production/messages_stream/v4"
 const productionMessagesNonstreamHello = "kivastep/step-plan/production/messages_nonstream/v5"
+const productionTTSHello = "kivastep/step-plan/production/tts/v6"
+const productionASRHello = "kivastep/step-plan/production/asr/v7"
 
 type workerOperations struct {
 	chatNonstream     string
 	messagesStream    string
 	messagesNonstream string
+	tts               string
+	asr               string
 }
 
 var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.+=/-]{20,512}$`)
 
 func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureKey string, capabilities ...workerOperations) {
 	defer conn.Close()
-	fail := func(reason string) {
+	var writeMu sync.Mutex
+	write := func(k byte, data []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		_ = writeWire(conn, wireFailure, []byte(reason))
+		return writeWire(conn, k, data)
 	}
+	fail := func(reason string) { _ = write(wireFailure, []byte(reason)) }
 	version, key, operation := 1, fixtureKey, ""
 	var ops workerOperations
 	if len(capabilities) == 1 {
@@ -120,6 +131,10 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 			approved, version, operation = challenge, 4, "messages_stream"
 		case ops.messagesNonstream != "" && challenge == ops.messagesNonstream && transport.messagesEndpoint != "" && transport.nonstreamDeadline > 0:
 			approved, version, operation = challenge, 5, "messages_nonstream"
+		case ops.tts != "" && challenge == ops.tts && transport.ttsEndpoint != "" && transport.ttsTimeout > 0:
+			approved, version, operation = challenge, 6, "tts"
+		case ops.asr != "" && challenge == ops.asr && transport.asrEndpoint != "" && transport.asrTimeout > 0:
+			approved, version, operation = challenge, 7, "asr"
 		}
 		if err != nil || kind != wireHello || string(got) != approved {
 			fail("go_worker_ipc_failure")
@@ -158,15 +173,33 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		Stream bool   `json:"stream"`
 	}
 	messages := version == 4 || version == 5
+	tts, asr := version == 6, version == 7
 	nonstream := version == 3 || version == 5
 	modelAllowed := start.Model == "step-5"
-	if messages {
+	if tts {
+		modelAllowed = start.Model == "stepaudio-2.5-tts" && len(start.Body) <= 64<<10
+	} else if messages {
 		modelAllowed = modelAllowed || start.Model == "step-3.7-flash"
 	} else {
 		modelAllowed = modelAllowed || start.Model == "step-5-preview"
 	}
-	if json.Unmarshal(start.Body, &prepared) != nil || !modelAllowed ||
-		start.Model != prepared.Model || prepared.Stream == nonstream {
+	if asr {
+		var shape struct {
+			Audio struct {
+				Input struct {
+					Transcription struct {
+						Model string `json:"model"`
+					} `json:"transcription"`
+				} `json:"input"`
+			} `json:"audio"`
+		}
+		if len(start.Body) > maxASRUpload || start.Model != "stepaudio-2.5-asr" ||
+			json.Unmarshal(start.Body, &shape) != nil || shape.Audio.Input.Transcription.Model != start.Model {
+			fail("go_worker_ipc_failure")
+			return
+		}
+	} else if json.Unmarshal(start.Body, &prepared) != nil || !modelAllowed ||
+		start.Model != prepared.Model || prepared.Stream == (nonstream || tts) {
 		fail("go_worker_ipc_failure")
 		return
 	}
@@ -179,7 +212,9 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	go func() {
 		defer cancel()
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(150 * time.Second))
+			if !tts && !asr {
+				_ = conn.SetReadDeadline(time.Now().Add(150 * time.Second))
+			}
 			k, _, err := readWire(conn, 0)
 			if err != nil || k != wireNext || nonstream {
 				return
@@ -192,9 +227,13 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		}
 	}()
 
-	write := func(k byte, data []byte) error {
-		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		return writeWire(conn, k, data)
+	if tts {
+		serveTTS(ctx, next, transport, start.Body, key, write, fail)
+		return
+	}
+	if asr {
+		serveASR(ctx, next, transport, start.Body, key, write, fail)
+		return
 	}
 	var header = struct {
 		Status      int    `json:"status"`

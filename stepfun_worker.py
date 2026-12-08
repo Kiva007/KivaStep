@@ -17,11 +17,18 @@ import struct
 from urllib.error import HTTPError
 
 
-START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE, HELLO, HELLO_ACK, JSON_RESULT, RAW_LINE = range(1, 12)
+START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE, HELLO, HELLO_ACK, JSON_RESULT, RAW_LINE, AUDIO, PROGRESS = range(1, 14)
 _PROD_HELLO = b"kivastep/step-plan/production/chat/v2"
 _PROD_NONSTREAM_HELLO = b"kivastep/step-plan/production/chat_nonstream/v3"
 _PROD_MESSAGES_STREAM_HELLO = b"kivastep/step-plan/production/messages_stream/v4"
 _PROD_MESSAGES_NONSTREAM_HELLO = b"kivastep/step-plan/production/messages_nonstream/v5"
+_PROD_TTS_HELLO = b"kivastep/step-plan/production/tts/v6"
+_PROD_ASR_HELLO = b"kivastep/step-plan/production/asr/v7"
+_TTS_IPC_SLACK = 10
+_ASR_IPC_SLACK = 10
+_MAX_AUDIO = 8 * 1024 * 1024
+_MAX_ASR_UPLOAD = 2_560_000 + 4096
+_MAX_ASR_LINE = 128 * 1024
 _PROD_SOCKET = "/run/kivastep-go/chat.sock"
 _PROD_MARKER = "/run/kivastep-go-switch/enabled"
 _MEMBER_ID = re.compile(r"[a-f0-9]{16}")
@@ -33,7 +40,7 @@ _MAX_FRAME = 64 * 1024
 _MAX_REPLY = 1024 * 1024
 _MAX_META = 1024
 _FAILURES = {"go_worker_ipc_failure", "upstream_timeout", "upstream_bad_response",
-             "upstream_unavailable", "connection_reset"}
+             "upstream_unavailable", "connection_reset", "tts_incomplete_audio"}
 _SAFE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 
 
@@ -105,6 +112,24 @@ class GoMessagesNonstreamCandidate(GoWorkerCanary):
                 and _operator_enabled(self.marker_path))
 
 
+@dataclass(frozen=True, slots=True)
+class GoTTSCandidate(GoWorkerCanary):
+    marker_path: str = "/run/kivastep-go-switch/tts-enabled"
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("model") == "stepaudio-2.5-tts"
+                and _operator_enabled(self.marker_path))
+
+
+@dataclass(frozen=True, slots=True)
+class GoASRCandidate(GoWorkerCanary):
+    marker_path: str = "/run/kivastep-go-switch/asr-enabled"
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("model") == "stepaudio-2.5-asr"
+                and _operator_enabled(self.marker_path))
+
+
 def _connect(path):
     if not os.path.isabs(path) or not hasattr(socket, "SO_PEERCRED"):
         raise GoWorkerFailure()
@@ -150,8 +175,12 @@ def _read_exact(conn, n):
     return bytes(data)
 
 
-def _receive(conn, allowed):
-    msg, n = _HEADER.unpack(_read_exact(conn, _HEADER.size))
+def _receive(conn, allowed, *, progress=False):
+    while True:
+        msg, n = _HEADER.unpack(_read_exact(conn, _HEADER.size))
+        if progress and msg == PROGRESS and n == 0:
+            continue
+        break
     if msg not in allowed or n > allowed[msg]:
         raise GoWorkerFailure()
     body = _read_exact(conn, n)
@@ -177,7 +206,10 @@ def _metadata(body):
     content_type = metadata.get("content_type")
     if content_type is not None and (not isinstance(content_type, str) or len(content_type) > 128):
         raise GoWorkerFailure()
-    return metadata["status"], request_id, content_type
+    content_length = metadata.get("content_length")
+    if content_length is not None and (not isinstance(content_length, str) or len(content_length) > 64):
+        raise GoWorkerFailure()
+    return metadata["status"], request_id, content_type, content_length
 
 
 def _operation_wire(operation):
@@ -185,7 +217,48 @@ def _operation_wire(operation):
         "chat_nonstream": (3, _PROD_NONSTREAM_HELLO),
         "messages_stream": (4, _PROD_MESSAGES_STREAM_HELLO),
         "messages_nonstream": (5, _PROD_MESSAGES_NONSTREAM_HELLO),
+        "tts": (6, _PROD_TTS_HELLO),
+        "asr": (7, _PROD_ASR_HELLO),
     }.get(operation)
+
+
+class _RemoteTTSAudio:
+    """Minimal response interface consumed by the existing Python read_mp3."""
+
+    def __init__(self, conn, status, content_type, content_length):
+        self._conn = conn
+        self.status = status
+        self.headers = Message()
+        if content_type is not None:
+            self.headers["content-type"] = content_type
+        if content_length is not None:
+            self.headers["content-length"] = content_length
+
+    def read(self, maximum):
+        _socket_send(self._conn, NEXT)
+        _, audio = _receive(self._conn, {AUDIO: min(_MAX_AUDIO, maximum), FAILURE: 64}, progress=True)
+        return audio
+
+
+class _RemoteASRLines(_RemoteTTSAudio):
+    """Minimal response/readline interface consumed by Python ASR events()."""
+
+    def __init__(self, conn, status, content_type, content_length):
+        super().__init__(conn, status, content_type, content_length)
+        self._ended = False
+
+    def readline(self, maximum):
+        if self._ended:
+            return b""
+        _socket_send(self._conn, NEXT)
+        kind, data = _receive(self._conn, {RAW_LINE: min(_MAX_ASR_LINE + 1, maximum),
+                                         END: 0, FAILURE: 64}, progress=True)
+        if kind == END:
+            self._ended = True
+            return b""
+        if not data:
+            raise GoWorkerFailure()
+        return data
 
 
 class _RemoteMessagesLines:
@@ -216,7 +289,13 @@ class _RemoteMessagesLines:
 def _start_wire(model, payload, credential, operation=None):
     operation_wire = _operation_wire(operation)
     version = operation_wire[0] if operation_wire is not None else 2 if credential is not None else 1
-    envelope = {"version": version, "model": model, "body": payload}
+    envelope = {"version": version, "model": model}
+    if operation in ("tts", "asr"):
+        maximum = _MAX_ASR_UPLOAD if operation == "asr" else 64 * 1024
+        if not isinstance(payload, bytes) or len(payload) > maximum or not payload.startswith(b"{"):
+            raise GoWorkerFailure()
+    else:
+        envelope["body"] = payload
     if operation is not None:
         envelope["operation"] = operation
     if credential is not None:
@@ -230,6 +309,10 @@ def _start_wire(model, payload, credential, operation=None):
                           separators=(",", ":")).encode("utf-8", "backslashreplace")
     except (UnicodeError, ValueError, RecursionError) as exc:
         raise GoWorkerFailure() from exc
+    if operation in ("tts", "asr"):
+        # Preserve Python prepare()'s already encoded JSON octets rather
+        # than parse/reserialize them into a different upstream body.
+        wire = wire[:-1] + b',"body":' + payload + b"}"
     if len(wire) > _MAX_START:
         raise GoWorkerFailure()
     return wire
@@ -260,21 +343,31 @@ def open_worker(path, model, payload, timeout, *, credential=None, operation=Non
         # Legacy Messages stream budgets headers *after* TCP/TLS, each
         # with up to 15s. Its IPC guard must not silently impose Chat's
         # tighter total clock before the worker reports the true outcome.
-        conn.settimeout(timeout + (40 if operation == "messages_stream" else 10))
+        audio = operation in ("tts", "asr")
+        slack = {"messages_stream": 40, "tts": _TTS_IPC_SLACK, "asr": _ASR_IPC_SLACK}.get(operation, 10)
+        conn.settimeout(timeout + slack)
         _socket_send(conn, START, _start_wire(model, payload, credential, operation))
         msg, head = _receive(conn, {HEADERS: _MAX_META, FAILURE: 64,
-                                    HTTP_FAILURE: _MAX_META + 1 + _MAX_REPLY})
+                                    HTTP_FAILURE: _MAX_META + 1 + _MAX_REPLY}, progress=audio)
         if msg == HTTP_FAILURE:
             raw, sep, body = head.partition(b"\n")
             if not sep or len(raw) > _MAX_META or len(body) > _MAX_REPLY:
                 raise GoWorkerFailure()
-            status, _, _ = _metadata(raw)
-            if not 300 <= status <= 599:
+            status, _, _, _ = _metadata(raw)
+            if not (300 <= status <= 599 or (audio and 100 <= status < 200)):
                 raise GoWorkerFailure()
             raise HTTPError("go-worker", status, "upstream HTTP error", {}, io.BytesIO(body))
-        status, request_id, content_type = _metadata(head)
+        status, request_id, content_type, content_length = _metadata(head)
         if not 200 <= status < 300:
             raise GoWorkerFailure()
+
+        if operation == "tts":
+            yield request_id, _RemoteTTSAudio(conn, status, content_type, content_length)
+            return
+
+        if operation == "asr":
+            yield request_id, _RemoteASRLines(conn, status, content_type, content_length)
+            return
 
         if operation == "messages_stream":
             yield request_id, _RemoteMessagesLines(conn, content_type)

@@ -965,10 +965,12 @@ class App(ThreadingHTTPServer):
                  upstream_key_file=UPSTREAM_KEY_FILE, *, output_limits=None,
                  key_encryption_file=KEY_ENCRYPTION_FILE, go_worker_demo=None,
                  go_worker_canary=None, go_worker_nonstream_candidate=None,
-                 go_worker_messages_stream_candidate=None, go_worker_messages_nonstream_candidate=None):
+                 go_worker_messages_stream_candidate=None, go_worker_messages_nonstream_candidate=None,
+                 go_worker_tts_candidate=None, go_worker_asr_candidate=None):
         if go_worker_demo is not None and any(c is not None for c in (
                 go_worker_canary, go_worker_nonstream_candidate, go_worker_messages_stream_candidate,
-                go_worker_messages_nonstream_candidate)):
+                go_worker_messages_nonstream_candidate, go_worker_tts_candidate,
+                go_worker_asr_candidate)):
             raise ValueError("demo and production worker cannot share a gateway")
         self.go_worker_demo = go_worker_demo
         self._go_worker_canary = go_worker_canary
@@ -976,6 +978,8 @@ class App(ThreadingHTTPServer):
         self._go_worker_nonstream_candidate = go_worker_nonstream_candidate
         self._go_worker_messages_stream_candidate = go_worker_messages_stream_candidate
         self._go_worker_messages_nonstream_candidate = go_worker_messages_nonstream_candidate
+        self._go_worker_tts_candidate = go_worker_tts_candidate
+        self._go_worker_asr_candidate = go_worker_asr_candidate
         self._go_worker_lock = threading.Lock()
         self._go_worker_selected_active = 0
         self.output_limits = MappingProxyType(dict(output_limits or {}))
@@ -988,9 +992,17 @@ class App(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
 
     @contextmanager
-    def go_worker_admission(self, member_id, payload, *, messages=False):
+    def go_worker_admission(self, member_id, payload, *, messages=False, tts=False, asr=False):
         streamed = payload.get("stream") is True
-        if messages:
+        if asr:
+            # Phase 3B isolation injection only. No production CLI/env hook.
+            canary = self._go_worker_asr_candidate
+            option = "go_worker_asr_candidate"
+        elif tts:
+            # Phase 3A isolation injection only. No production CLI/env hook.
+            canary = self._go_worker_tts_candidate
+            option = "go_worker_tts_candidate"
+        elif messages:
             # Phase 2B/C isolation injection only. No production CLI/env hook.
             canary = (self._go_worker_messages_stream_candidate if streamed
                       else self._go_worker_messages_nonstream_candidate)
@@ -1430,8 +1442,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.server.limiter.try_acquire(mid, limit):
                     raise Rejected(429, "concurrency_limit_exceeded")
                 try:
-                    rid = self.server.ledger.reserve(mid, token, ASR_MODEL, prepared.credits, client=self.client_ua())
-                    self.asr(prepared, mid, rid)
+                    with self.server.go_worker_admission(mid, {"model": ASR_MODEL}, asr=True) as worker_opt:
+                        rid = self.server.ledger.reserve(mid, token, ASR_MODEL, prepared.credits, client=self.client_ua())
+                        self.asr(prepared, mid, rid, **worker_opt)
                 finally:
                     self.server.limiter.release(mid)
             elif path == "/v1/audio/speech":
@@ -1458,8 +1471,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.server.limiter.try_acquire(mid, limit):
                     raise Rejected(429, "concurrency_limit_exceeded")
                 try:
-                    rid = self.server.ledger.reserve(mid, token, TTS_MODEL, prepared.credits, client=self.client_ua())
-                    self.tts(prepared, mid, rid)
+                    with self.server.go_worker_admission(mid, {"model": TTS_MODEL}, tts=True) as worker_opt:
+                        rid = self.server.ledger.reserve(mid, token, TTS_MODEL, prepared.credits, client=self.client_ua())
+                        self.tts(prepared, mid, rid, **worker_opt)
                 finally:
                     # Released on every exit path: success, upstream
                     # error, validation/reserve rejection.
@@ -2070,7 +2084,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
 
-    def asr(self, prepared, mid, rid):
+    def asr(self, prepared, mid, rid, *, go_worker_asr_candidate=None):
         """StepAudio 2.5 ASR via asr_adapter (first release, Dot 2026-12-06).
 
         - Settle exactly once, only on a valid transcript.text.done,
@@ -2120,7 +2134,8 @@ class Handler(BaseHTTPRequestHandler):
 
         headers_sent = False
         try:
-            with asr_open_stream(prepared, key) as stream:
+            worker_opt = {"go_worker_asr_candidate": go_worker_asr_candidate} if go_worker_asr_candidate else {}
+            with asr_open_stream(prepared, key, **worker_opt) as stream:
                 headers_sent = True
                 try:
                     self.begin(200, "text/event-stream", rid=rid, is_stream=True)
@@ -2163,7 +2178,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 settle_once("unknown", reason=f"upstream_http_{exc.code}_midstream")
         except (OSError, http.client.HTTPException, urllib.error.URLError) as exc:
-            if isinstance(exc, TimeoutError) or (
+            if isinstance(exc, GoWorkerFailure):
+                reason = exc.reason
+            elif isinstance(exc, TimeoutError) or (
                     isinstance(exc, urllib.error.URLError)
                     and isinstance(exc.reason, TimeoutError)):
                 reason = "upstream_timeout"
@@ -2176,7 +2193,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.error(502, "upstream_unavailable", rid=rid)
         finally:
             settle_once("unknown", reason="asr_incomplete_stream")
-    def tts(self, prepared, mid, rid):
+    def tts(self, prepared, mid, rid, *, go_worker_tts_candidate=None):
         """StepAudio 2.5 TTS via tts_adapter (first release: sync MP3 only).
 
         - Complete valid audio: settle exactly once (consumed = chars x
@@ -2215,7 +2232,8 @@ class Handler(BaseHTTPRequestHandler):
                 credits=credits, settle_reason=reason, timing_json=timing)
 
         try:
-            audio = tts_synthesize(prepared, key)
+            worker_opt = {"go_worker_tts_candidate": go_worker_tts_candidate} if go_worker_tts_candidate else {}
+            audio = tts_synthesize(prepared, key, **worker_opt)
         except urllib.error.HTTPError as exc:
             try:
                 exc.close()
@@ -2237,7 +2255,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.error(502, "upstream_unavailable", rid=rid)
             return
         except (OSError, http.client.HTTPException, urllib.error.URLError) as exc:
-            if isinstance(exc, TimeoutError) or (
+            if isinstance(exc, GoWorkerFailure):
+                reason = exc.reason
+            elif isinstance(exc, TimeoutError) or (
                     isinstance(exc, urllib.error.URLError)
                     and isinstance(exc.reason, TimeoutError)):
                 reason = "upstream_timeout"

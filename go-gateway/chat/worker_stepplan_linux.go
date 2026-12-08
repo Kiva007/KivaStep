@@ -17,6 +17,7 @@ type StepPlanWorker struct {
 func NewStepPlanWorker() *StepPlanWorker {
 	return &StepPlanWorker{transport: &chatTransport{
 		endpoint: stepPlanEndpoint, messagesEndpoint: stepPlanMessagesEndpoint,
+		ttsEndpoint: stepPlanTTSEndpoint, asrEndpoint: stepPlanASREndpoint, ttsTimeout: 15 * time.Second, asrTimeout: 15 * time.Second,
 		step5First: 100 * time.Second, nonstreamDeadline: 110 * time.Second, idle: 15 * time.Second, dialTimeout: 15 * time.Second,
 		tlsConfig: &tls.Config{ServerName: "api.stepfun.com", MinVersion: tls.VersionTLS12},
 	}}
@@ -29,8 +30,8 @@ func (w *StepPlanWorker) ServeUnix(conn *net.UnixConn) {
 		_ = conn.Close()
 		return
 	}
-	// The Messages operations are isolated candidates. The live binary
-	// must not negotiate v4/v5 until that separate rollout is reviewed.
+	// Messages/TTS/ASR remain isolated candidates. The live binary
+	// must not negotiate v4/v5/v6/v7 until separately reviewed.
 	serveWorker(conn, productionHello, w.transport, "", workerOperations{
 		chatNonstream: productionNonstreamHello,
 	})

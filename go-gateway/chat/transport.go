@@ -17,8 +17,12 @@ import (
 
 const upstreamChatPath = "/step_plan/v1/chat/completions"
 const upstreamMessagesPath = "/step_plan/v1/messages"
+const upstreamTTSPath = "/step_plan/v1/audio/speech"
+const upstreamASRPath = "/step_plan/v1/audio/asr/sse"
 const stepPlanEndpoint = "https://api.stepfun.com" + upstreamChatPath
 const stepPlanMessagesEndpoint = "https://api.stepfun.com" + upstreamMessagesPath
+const stepPlanTTSEndpoint = "https://api.stepfun.com" + upstreamTTSPath
+const stepPlanASREndpoint = "https://api.stepfun.com" + upstreamASRPath
 
 var errUpstreamTimeout = errors.New("upstream deadline exceeded")
 
@@ -32,6 +36,10 @@ type LocalTransport struct {
 type chatTransport struct {
 	endpoint          string
 	messagesEndpoint  string
+	ttsEndpoint       string
+	asrEndpoint       string
+	ttsTimeout        time.Duration
+	asrTimeout        time.Duration
 	step5First        time.Duration
 	nonstreamDeadline time.Duration
 	idle              time.Duration
@@ -75,6 +83,10 @@ func NewLocalTransport(cfg LocalTransportConfig) (*LocalTransport, error) {
 		transport: &chatTransport{
 			endpoint:         (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamChatPath}).String(),
 			messagesEndpoint: (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamMessagesPath}).String(),
+			ttsEndpoint:      (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamTTSPath}).String(),
+			asrEndpoint:      (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamASRPath}).String(),
+			ttsTimeout:       cfg.Idle,
+			asrTimeout:       cfg.Idle,
 			step5First:       cfg.FirstEvent, idle: cfg.Idle, dialTimeout: cfg.Connect, tlsConfig: tlsCfg,
 		},
 	}, nil

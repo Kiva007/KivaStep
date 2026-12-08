@@ -22,6 +22,8 @@ const fixtureV2Hello = "kivastep/step-plan/offline-test-only/chat/v2"
 const fixtureV3Hello = "kivastep/step-plan/offline-test-only/chat_nonstream/v3"
 const fixtureV4Hello = "kivastep/step-plan/offline-test-only/messages_stream/v4"
 const fixtureV5Hello = "kivastep/step-plan/offline-test-only/messages_nonstream/v5"
+const fixtureV6Hello = "kivastep/step-plan/offline-test-only/tts/v6"
+const fixtureV7Hello = "kivastep/step-plan/offline-test-only/asr/v7"
 
 func TestWireFixtureWorkerProcess(t *testing.T) {
 	runFixtureWorkerProcess(t, 1)
@@ -37,6 +39,14 @@ func TestWireFixtureV3WorkerProcess(t *testing.T) {
 
 func TestWireFixtureMessagesWorkerProcess(t *testing.T) {
 	runFixtureWorkerProcess(t, 4)
+}
+
+func TestWireFixtureTTSWorkerProcess(t *testing.T) {
+	runFixtureWorkerProcess(t, 6)
+}
+
+func TestWireFixtureASRWorkerProcess(t *testing.T) {
+	runFixtureWorkerProcess(t, 7)
 }
 
 func runFixtureWorkerProcess(t *testing.T, version int) {
@@ -65,6 +75,8 @@ func runFixtureWorkerProcess(t *testing.T, version int) {
 	if version == 4 {
 		tr.transport.step5First = 400 * time.Millisecond
 	}
+	tr.transport.ttsTimeout = 300 * time.Millisecond
+	tr.transport.asrTimeout = 300 * time.Millisecond
 	var l net.Listener
 	unixPath := os.Getenv("KIVASTEP_WIRE_TEST_UNIX")
 	if unixPath != "" {
@@ -104,6 +116,10 @@ func runFixtureWorkerProcess(t *testing.T, version int) {
 		// Distinct test handshake from production; an unmodified production
 		// client will never send credentials to this binary.
 		switch version {
+		case 7:
+			go serveWorker(c, fixtureV2Hello, tr.transport, "", workerOperations{asr: fixtureV7Hello})
+		case 6:
+			go serveWorker(c, fixtureV2Hello, tr.transport, "", workerOperations{tts: fixtureV6Hello})
 		case 4:
 			go serveWorker(c, fixtureV2Hello, tr.transport, "",
 				workerOperations{chatNonstream: fixtureV3Hello, messagesStream: fixtureV4Hello,

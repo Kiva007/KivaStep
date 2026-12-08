@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from stepfun_worker import open_worker
+
 MODEL = "stepaudio-2.5-tts"
 ROUTE = "https://api.stepfun.com/step_plan/v1/audio/speech"
 CREDITS_PER_CHAR = 580
@@ -76,10 +78,14 @@ def read_mp3(response):
     return Audio(audio)
 
 
-def synthesize(prepared, official_key, *, timeout=15, opener=None):
+def synthesize(prepared, official_key, *, timeout=15, opener=None, go_worker_tts_candidate=None):
     """Return binary audio after full read. Caller owns reservation/settlement."""
     if not isinstance(official_key, str) or not re.fullmatch(r"[A-Za-z0-9_.+=/-]{20,512}", official_key):
         raise TTSError("upstream_key_invalid")
+    if go_worker_tts_candidate is not None:
+        with open_worker(go_worker_tts_candidate, MODEL, prepared.wire, timeout,
+                         credential=official_key, operation="tts") as (_, response):
+            return read_mp3(response)
     req = Request(ROUTE, data=prepared.wire, method="POST",
                   headers={"Authorization": "Bearer " + official_key,
                            "Content-Type": "application/json", "Accept": "audio/mpeg"})

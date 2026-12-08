@@ -14,11 +14,13 @@ func TestProductionWorkerPinned(t *testing.T) {
 	tr := w.transport
 	if tr.endpoint != "https://api.stepfun.com/step_plan/v1/chat/completions" ||
 		tr.messagesEndpoint != "https://api.stepfun.com/step_plan/v1/messages" ||
+		tr.ttsEndpoint != "https://api.stepfun.com/step_plan/v1/audio/speech" ||
+		tr.asrEndpoint != "https://api.stepfun.com/step_plan/v1/audio/asr/sse" || tr.asrTimeout != 15*time.Second || tr.ttsTimeout != 15*time.Second ||
 		tr.tlsConfig.InsecureSkipVerify || tr.tlsConfig.ServerName != "api.stepfun.com" ||
 		tr.tlsConfig.RootCAs != nil || tr.step5First != 100*time.Second || tr.idle != 15*time.Second ||
 		tr.nonstreamDeadline != 110*time.Second || productionHello == fixtureV2Hello ||
 		productionNonstreamHello == fixtureV3Hello || productionMessagesStreamHello == fixtureV4Hello ||
-		productionMessagesNonstreamHello == fixtureV5Hello {
+		productionMessagesNonstreamHello == fixtureV5Hello || productionTTSHello == fixtureV6Hello || productionASRHello == fixtureV7Hello {
 		t.Fatal("official endpoint, system trust and production handshake must be fixed")
 	}
 }

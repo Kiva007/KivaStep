@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from stepfun_worker import open_worker
+
 MODEL = "stepaudio-2.5-asr"
 ROUTE = "https://api.stepfun.com/step_plan/v1/audio/asr/sse"
 RATE, MAX_SECONDS, CREDITS_PER_SECOND = 16000, 60, 125
@@ -135,10 +137,15 @@ def events(response):
 
 
 @contextmanager
-def open_stream(prepared, official_key, *, timeout=15, opener=None):
+def open_stream(prepared, official_key, *, timeout=15, opener=None, go_worker_asr_candidate=None):
     """One outbound HTTPS POST; the caller owns reservation and settlement."""
     if not isinstance(official_key, str) or not re.fullmatch(r"[A-Za-z0-9_.+=/-]{20,512}", official_key):
         raise ASRError("upstream_key_invalid")
+    if go_worker_asr_candidate is not None:
+        with open_worker(go_worker_asr_candidate, MODEL, prepared.wire, timeout,
+                         credential=official_key, operation="asr") as (_, response):
+            yield events(response)
+        return
     request = Request(ROUTE, data=prepared.wire, method="POST",
                       headers={"Authorization": "Bearer " + official_key,
                                "Content-Type": "application/json",
