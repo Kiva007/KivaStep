@@ -40,6 +40,7 @@ from messages_usage import MessagesObservation
 from model_catalog_view import render_model_catalog
 from panel_analytics import overview_metrics, render_model_analytics
 from realtime_route import handle_realtime
+from stepfun_worker import GoWorkerFailure
 from stepfun_adapter import PLAN_PRICES, Observation, StepPlan, bucket_delta, quota_snapshot, quote, tokens
 
 MODELS = tuple(PLAN_PRICES)
@@ -960,7 +961,10 @@ def validated_messages(raw, output_limits=None):
 class App(ThreadingHTTPServer):
     def __init__(self, port, state, admin_password,
                  upstream_key_file=UPSTREAM_KEY_FILE, *, output_limits=None,
-                 key_encryption_file=KEY_ENCRYPTION_FILE):
+                 key_encryption_file=KEY_ENCRYPTION_FILE, go_worker_demo=None):
+        # Isolated integration runner only. Public CLI never sets this.
+        # Value is (private AF_UNIX socket, one allowed fixture member id).
+        self.go_worker_demo = go_worker_demo
         self.output_limits = MappingProxyType(dict(output_limits or {}))
         self.upstream_key_file = upstream_key_file
         self.ledger = Ledger(state, key_encryption_file)
@@ -1627,11 +1631,15 @@ class Handler(BaseHTTPRequestHandler):
                 settle_reason=reason)
 
         headers_sent = False
+        worker_socket = (self.server.go_worker_demo[0]
+                         if self.server.go_worker_demo and streamed and first_event_timeout
+                         and self.server.go_worker_demo[1] == mid else None)
         # Inbound ends here: the upstream send is the `with` below.
         upstream_start = time.monotonic()
         inbound_ms = int((upstream_start - inbound_start) * 1000)
         try:
-            with adapter.chat(req, obs) as payload:
+            worker_opt = {"go_worker_demo": worker_socket} if worker_socket else {}
+            with adapter.chat(req, obs, **worker_opt) as payload:
                 # Non-streaming: the full response arrived with the
                 # `with` entry. Streaming: the stream is ready; the
                 # first byte arrives with the first frame below.
@@ -1695,7 +1703,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 finish_once(False, reason=f"upstream_http_{exc.code}_midstream")
         except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as exc:
-            if isinstance(exc, TimeoutError) or (
+            if isinstance(exc, GoWorkerFailure):
+                reason = exc.reason
+            elif isinstance(exc, TimeoutError) or (
                     isinstance(exc, urllib.error.URLError)
                     and isinstance(exc.reason, TimeoutError)):
                 reason = "upstream_timeout"
