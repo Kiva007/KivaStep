@@ -2798,6 +2798,16 @@ th a.ks-sort:hover { text-decoration:underline; }
 .ks-request-detail dd button { vertical-align:middle; }
 .ks-overview-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(245px,28%); gap:16px; align-items:start; }
 .ks-overview-aside { min-width:0; }
+.ks-overview-aside .ks-api-endpoint + .ks-api-endpoint { margin-top:10px; }
+@container panel (min-width:851px) {
+  .ks-admin-overview-grid { align-items:stretch; margin-bottom:16px; }
+  .ks-admin-overview-grid > .ks-analytics,
+  .ks-admin-overview-grid > .ks-overview-aside > section { margin-bottom:0; }
+  .ks-admin-overview-grid > .ks-overview-aside {
+    display:flex; flex-direction:column; justify-content:space-between; gap:16px;
+  }
+  .ks-admin-overview-grid > .ks-overview-aside > section { flex:none; }
+}
 .ks-upstream-card { min-width:0; }
 .ks-upstream-card .ks-section-head { flex-wrap:wrap; }
 .ks-upstream-card .ks-upstream-label { margin:0; font-weight:650; }
@@ -3256,11 +3266,14 @@ def panel_url(address):
     return f'<div class="ks-api-url"><code>{url}</code><button type="button" data-copy-url="{url}" hidden>复制</button></div>'
 
 
-def panel_api_preview(path):
+def panel_api_preview(path, *, anthropic=False):
+    anthropic_address = (f'<div class="ks-api-endpoint"><h3>Anthropic SDK Base URL</h3>'
+                         f'{panel_url(PUBLIC_STEP_PLAN)}</div>') if anthropic else ""
     return f"""<section class="ks-api-preview"><div class="ks-section-head"><h2>{panel_icon("key")}API 信息</h2></div>
-<p>Step Plan · 消耗套餐 Credits</p><h3>OpenAI SDK Base URL</h3>
-{panel_url(PUBLIC_STEP_PLAN + "/v1")}
-<a class="ks-button" href="{path}?view=connection">查看接入地址和模型</a></section>"""
+<p>Step Plan · 消耗套餐 Credits</p>
+<div class="ks-api-endpoint"><h3>OpenAI SDK Base URL</h3>
+{panel_url(PUBLIC_STEP_PLAN + "/v1")}</div>
+{anthropic_address}<a class="ks-button" href="{path}?view=connection">查看接入地址和模型</a></section>"""
 
 
 def panel_connection():
@@ -3971,9 +3984,9 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
 {panel_metric(panel_icon("clock"), "待核对 / 在途", f"{held_total:,} / {inflight_reserved:,}", "Credits", tone="blue")}
 {panel_metric(panel_icon("layers"), "全局在途", f"{global_live} / 8")}
 </div>
-<div class="ks-overview-grid">
+<div class="ks-overview-grid ks-admin-overview-grid">
 {render_model_analytics(data.get("model_usage"))}
-<aside class="ks-overview-aside" aria-label="接入与上游">{panel_api_preview(panel_path)}
+<aside class="ks-overview-aside" aria-label="接入与上游">{panel_api_preview(panel_path, anthropic=True)}
 {panel_upstream_card(quota, stale_quota, panel_path)}</aside>
 </div>{key_html}"""
     refresh_script = panel_refresh_script(nonce) if view in ("logs", "overview") else ""

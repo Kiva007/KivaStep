@@ -83,6 +83,9 @@ with tempfile.TemporaryDirectory() as tmp:
             assert markup.index("模型数据分析")<markup.index("<h2",markup.index('class="ks-overview-aside"'))
             side=markup.split('class="ks-overview-aside"',1)[1]
             assert side.index("API 信息")<side.index("上游额度")
+            assert 'data-copy-url="https://api.kivaspace.com/step_plan/v1"' in side
+            assert 'data-copy-url="https://api.kivaspace.com/step_plan"' in side
+            assert side.index("OpenAI SDK Base URL") < side.index("Anthropic SDK Base URL") < side.index("上游额度")
             assert ">上游设置</a>" not in markup and "94.2%" in markup
             assert "总额 8,000,000,000 Credits" in markup
             old,url=request("/admin?view=upstream")
