@@ -138,43 +138,66 @@ jobs:
           umask 077
           evidence="$RUNNER_TEMP/kiva-fixture-evidence"
           worker="$evidence/kivastep-stepplan-worker"
+          drain_log="$evidence/production-binary-drain.log"
+          printf 'GATE staged-artifact-preflight\n' | tee "$drain_log"
+          fail() { printf 'FAIL %s\n' "$1" | tee -a "$drain_log" >&2; exit 1; }
           expected="$(/usr/bin/python3 -I -B -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"]["kivastep-stepplan-worker"])' \
-            "$evidence/report.json")"
-          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
-          [[ -f "$worker" && ! -L "$worker" ]]
-          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status
+            "$evidence/report.json")" || fail report-digest-read
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail report-digest-format
+          [[ -f "$worker" && ! -L "$worker" ]] || fail staged-artifact-not-regular
+          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status \
+            || fail staged-artifact-pre-digest
+          printf 'PASS staged-artifact-pre-digest\n' | tee -a "$drain_log"
 
           # New namespaces first; only this private tmpfs receives the hardcoded /run path.
           # The immutable copy is byte-for-byte from THIS run, not an independent rebuild.
           sudo -n /usr/bin/unshare --mount --propagation private --net -- /bin/bash -euo pipefail -c '
-            test "$(stat -Lc %i /proc/self/ns/mnt)" != "$1"
-            test "$(stat -Lc %i /proc/self/ns/net)" != "$2"
-            test "$(/usr/sbin/ip -o link show | wc -l)" -eq 1
-            test -z "$(/usr/sbin/ip route show default)"
-            test -z "$(/usr/sbin/ip -6 route show default)"
-            /usr/bin/mount -t tmpfs -o mode=0755,nodev,nosuid,size=32m tmpfs /run
-            test "$(/usr/bin/findmnt -n --mountpoint /run -o FSTYPE)" = tmpfs
-            /usr/bin/install -d -m 0700 -o "$3" -g "$4" /run/kivastep-go
-            printf "%s\n" fixture > /run/kivastep-go/.kivastep-acceptance-sentinel
-            /usr/bin/chmod 0444 /run/kivastep-go/.kivastep-acceptance-sentinel
-            /usr/bin/install -m 0555 -- "$5" /run/fixture-worker
-            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status
+            fail() { printf "FAIL %s\n" "$1" >&2; exit 1; }
+            current_mnt="$(stat -Lc %i /proc/self/ns/mnt)" || fail mount-namespace-stat
+            current_net="$(stat -Lc %i /proc/self/ns/net)" || fail network-namespace-stat
+            test "$current_mnt" != "$1" || fail mount-namespace-not-private
+            test "$current_net" != "$2" || fail network-namespace-not-private
+            printf "PASS distinct-mount-and-network-namespaces\n"
+            links="$(/usr/sbin/ip -o link show | wc -l)" || fail interface-list
+            test "$links" -eq 1 || fail non-isolated-interface-count
+            routes4="$(/usr/sbin/ip route show default)" || fail ipv4-route-list
+            routes6="$(/usr/sbin/ip -6 route show default)" || fail ipv6-route-list
+            test -z "$routes4" || fail ipv4-default-route-present
+            test -z "$routes6" || fail ipv6-default-route-present
+            printf "PASS isolated-network-preflight\n"
+            old_device="$(stat -c %d /run)" || fail original-run-device-stat
+            /usr/bin/mount -t tmpfs -o mode=0755,nodev,nosuid,size=32m tmpfs /run || fail private-run-mount
+            # Query the visible filesystem, not all mount table records for /run.
+            run_type="$(stat -f -c %T /run)" || fail visible-run-filesystem-stat
+            run_device="$(stat -c %d /run)" || fail visible-run-device-stat
+            test "$run_type" = tmpfs || fail visible-run-filesystem-not-tmpfs
+            test "$run_device" != "$old_device" || fail run-device-did-not-change
+            printf "PASS distinct-private-run-tmpfs\n"
+            /usr/bin/install -d -m 0700 -o "$3" -g "$4" /run/kivastep-go || fail private-runtime-directory
+            printf "%s\n" fixture > /run/kivastep-go/.kivastep-acceptance-sentinel || fail private-runtime-sentinel
+            /usr/bin/chmod 0444 /run/kivastep-go/.kivastep-acceptance-sentinel || fail private-runtime-sentinel-mode
+            /usr/bin/install -m 0555 -- "$5" /run/fixture-worker || fail immutable-copy
+            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status \
+              || fail private-copy-pre-digest
+            printf "PASS private-artifact-pre-digest; starting credential-free drain helper\n"
             /usr/bin/setpriv --reuid "$3" --regid "$4" --clear-groups \
               --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
               /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC \
               /usr/bin/timeout --kill-after=5s 30s \
-              /usr/bin/python3 -I -B "$7" /run/fixture-worker "$2"
-            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status
+              /usr/bin/python3 -I -B "$7" /run/fixture-worker "$2" || fail credential-free-drain-helper
+            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status \
+              || fail private-copy-post-digest
           ' kiva-drain "$(stat -Lc %i /proc/self/ns/mnt)" "$(stat -Lc %i /proc/self/ns/net)" \
             "$(id -u)" "$(id -g)" "$worker" "$expected" \
             "$GITHUB_WORKSPACE/harness/go-gateway/deploy/acceptance_worker_drain.py" \
-            2>&1 | tee "$evidence/production-binary-drain.log"
+            2>&1 | tee -a "$drain_log" || fail private-namespace-worker-drain
 
           grep -Fx 'PASS binary private socket/peer, SIGUSR1 1→0→0, SIGTERM drained; no Start sent' \
-            "$evidence/production-binary-drain.log"
-          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status
-          printf 'worker_digest_before_and_after=%s\n' "$expected" >> "$evidence/production-binary-drain.log"
+            "$drain_log" || fail credential-free-drain-evidence-missing
+          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status \
+            || fail staged-artifact-post-digest
+          printf 'worker_digest_before_and_after=%s\n' "$expected" >> "$drain_log"
           printf 'Staged Go worker: credential-free drain passed (same-invocation SHA256 %s).\n' \
             "$expected" >> "$GITHUB_STEP_SUMMARY"
           printf 'Not tested: target service/systemd, Nginx, public domain, or live upstream.\n' >> "$GITHUB_STEP_SUMMARY"
