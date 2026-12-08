@@ -2650,6 +2650,9 @@ h2 { font-size:1.23rem; }
 p { margin:.45rem 0 .8rem; color:var(--muted); overflow-wrap:anywhere; }
 a { color:var(--accent-dark); text-underline-offset:.2em; }
 .ks-page-head p { max-width:84ch; margin-bottom:0; }
+.ks-main.ks-main-overview { padding-block-start:clamp(10px,1vw,16px); }
+.ks-overview-head { align-items:center; gap:6px 12px; margin-bottom:12px; }
+.ks-overview-head h1 { font-size:clamp(1.3rem,1.55vw,1.65rem); line-height:1.2; }
 .ks-head-actions { display:flex; align-items:flex-start; gap:12px; }
 .ks-identity { min-width:0; text-align:right; }
 .ks-identity small { display:block; margin-top:4px; color:var(--muted); overflow-wrap:anywhere; }
@@ -4107,7 +4110,7 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
         title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
         content = panel_connection()
     else:
-        title, description = "数据看板", "KivaStep · 正式网关"
+        title, description = "数据看板", ""
         header_status = quota_badge
         metrics = data.get("overview_metrics", {})
         content = f"""{panel_overview_cards(metrics, settled_total, held_total, inflight_reserved, global_live)}
@@ -4118,10 +4121,13 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
 {panel_upstream_card(quota, stale_quota, panel_path)}</aside>
 </div>{key_html}"""
     refresh_script = panel_refresh_script(nonce) if view in ("logs", "overview") else ""
+    main_variant = " ks-main-overview" if view == "overview" else ""
+    head_variant = " ks-overview-head" if view == "overview" else ""
+    subtitle = f"<p>{description}</p>" if description else ""
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} · KivaStep</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
-<div class="ks-shell">{sidebar}<main class="ks-main" id="top">
-<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
+<div class="ks-shell">{sidebar}<main class="ks-main{main_variant}" id="top">
+<header class="ks-page-head{head_variant}"><div><h1>{title}</h1>{subtitle}</div>
 <div class="ks-head-actions">{header_status}</div></header>
 {token_box}{content}</main></div>{bfcache_script(nonce)}{refresh_script}{panel_upstream_script(nonce) if view == "overview" else ""}</html>"""
 
