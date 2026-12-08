@@ -27,6 +27,7 @@ const (
 	wireHTTP     byte = 7
 	wireHello    byte = 8
 	wireHelloAck byte = 9
+	wireJSON     byte = 10
 	wireStartCap      = maxBody + 64*1024
 )
 
@@ -35,6 +36,7 @@ type workerStart struct {
 	Model      string          `json:"model"`
 	Body       json.RawMessage `json:"body"`
 	Credential string          `json:"credential,omitempty"`
+	Operation  string          `json:"operation,omitempty"`
 }
 
 func readWire(r io.Reader, cap int) (byte, []byte, error) {
@@ -67,7 +69,7 @@ func workerFailure(err error) string {
 		return "upstream_timeout"
 	case errors.Is(err, syscall.ECONNRESET):
 		return "connection_reset"
-	case errors.Is(err, errInvalidSSE):
+	case errors.Is(err, errInvalidSSE), errors.Is(err, errInvalidJSONWire):
 		return "upstream_bad_response"
 	default:
 		return "upstream_unavailable"
@@ -82,10 +84,11 @@ func (t *LocalTransport) ServeDemoWorker(conn net.Conn) {
 }
 
 const productionHello = "kivastep/step-plan/production/chat/v2"
+const productionNonstreamHello = "kivastep/step-plan/production/chat_nonstream/v3"
 
 var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.+=/-]{20,512}$`)
 
-func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureKey string) {
+func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureKey string, allowNonstream ...string) {
 	defer conn.Close()
 	fail := func(reason string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -95,15 +98,20 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if hello != "" {
 		kind, got, err := readWire(conn, 128)
-		if err != nil || kind != wireHello || string(got) != hello {
+		version = 2
+		approved := hello
+		if len(allowNonstream) == 1 && string(got) == allowNonstream[0] &&
+			transport != nil && transport.nonstreamDeadline > 0 {
+			approved, version = allowNonstream[0], 3
+		}
+		if err != nil || kind != wireHello || string(got) != approved {
 			fail("go_worker_ipc_failure")
 			return
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		if err := writeWire(conn, wireHelloAck, []byte(hello)); err != nil {
+		if err := writeWire(conn, wireHelloAck, []byte(approved)); err != nil {
 			return
 		}
-		version = 2
 	}
 	kind, raw, err := readWire(conn, wireStartCap)
 	_ = conn.SetReadDeadline(time.Time{})
@@ -117,11 +125,13 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	valid := json.Valid(raw) && dec.Decode(&start) == nil && start.Version == version
 	clear(raw)
 	if !valid || (version == 1 && start.Credential != "") ||
-		(version == 2 && !credentialPattern.MatchString(start.Credential)) {
+		(version >= 2 && !credentialPattern.MatchString(start.Credential)) ||
+		(version < 3 && start.Operation != "") ||
+		(version == 3 && start.Operation != "chat_nonstream") {
 		fail("go_worker_ipc_failure")
 		return
 	}
-	if version == 2 {
+	if version >= 2 {
 		key = start.Credential
 		start.Credential = ""
 	}
@@ -133,7 +143,7 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	}
 	if json.Unmarshal(start.Body, &prepared) != nil ||
 		(start.Model != "step-5" && start.Model != "step-5-preview") ||
-		start.Model != prepared.Model || !prepared.Stream {
+		start.Model != prepared.Model || prepared.Stream == (version == 3) {
 		fail("go_worker_ipc_failure")
 		return
 	}
@@ -148,7 +158,7 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(150 * time.Second))
 			k, _, err := readWire(conn, 0)
-			if err != nil || k != wireNext {
+			if err != nil || k != wireNext || version == 3 {
 				return
 			}
 			select {
@@ -167,7 +177,12 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		Status    int    `json:"status"`
 		RequestID string `json:"request_id,omitempty"`
 	}{}
-	s, err := transport.open(ctx, start.Body, true, key)
+	var s *session
+	if version == 3 {
+		s, err = transport.openNonstream(ctx, start.Body, key)
+	} else {
+		s, err = transport.open(ctx, start.Body, true, key)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			fail(workerFailure(err))
@@ -176,15 +191,25 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	}
 	defer s.close()
 	header.Status = s.resp.StatusCode
-	if got := s.resp.Header.Get("X-Request-Id"); safeID.MatchString(got) && (version != 2 || !strings.Contains(got, key)) {
+	if got := s.resp.Header.Get("X-Request-Id"); safeID.MatchString(got) && (version < 2 || !strings.Contains(got, key)) {
 		header.RequestID = got
 	}
 	metadata, _ := json.Marshal(header)
 	if header.Status >= 300 {
 		// Header block and original body are separate; the original
 		// application error bytes need not be valid UTF-8 or JSON.
-		body := s.errorBody(maxReply)
-		if version == 2 {
+		var body []byte
+		if version == 3 {
+			// Python releases on an explicit HTTP error; body read
+			// failures do not turn a known status into a model debit.
+			body, err = io.ReadAll(io.LimitReader(sessionReader{s}, maxReply))
+			if err != nil {
+				body = nil
+			}
+		} else {
+			body = s.errorBody(maxReply)
+		}
+		if version >= 2 {
 			// Preserve normal upstream error bodies, but do not return an
 			// Authorization token if an upstream error happened to echo it.
 			body = bytes.ReplaceAll(body, []byte(key), []byte("[redacted]"))
@@ -195,6 +220,23 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		}
 		data := append(append(metadata, '\n'), body...)
 		_ = write(wireHTTP, data)
+		return
+	}
+	if version == 3 {
+		// Headers are private observation data only. Python will not
+		// start its public response before validating the whole body
+		// and settling according to its existing durable ledger policy.
+		if write(wireHeaders, metadata) != nil {
+			return
+		}
+		body, err := s.nonstreamBody(maxReply)
+		if err != nil {
+			if ctx.Err() == nil {
+				fail(workerFailure(err))
+			}
+			return
+		}
+		_ = write(wireJSON, body)
 		return
 	}
 	if !s.sse() {

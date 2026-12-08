@@ -26,10 +26,12 @@ import stepfun_worker
 
 WORKER = os.getenv("KIVASTEP_TEST_GO_WORKER")
 V2_WORKER = os.getenv("KIVASTEP_TEST_GO_V2_FIXTURE")
+V3_WORKER = os.getenv("KIVASTEP_TEST_GO_V3_FIXTURE")
 TCP_FIXTURE = os.getenv("KIVASTEP_TEST_GO_IPC") == "tcp-fixture"
 KEY = "synthetic-provider-fixture-not-a-secret"
 ROTATED_KEY = "rotated-provider-fixture-not-a-secret"
 FIXTURE_V2_HELLO = b"kivastep/step-plan/offline-test-only/chat/v2"
+FIXTURE_V3_HELLO = b"kivastep/step-plan/offline-test-only/chat_nonstream/v3"
 AUTH_FOR_WORKER = "kiva-mock-upstream-token"
 ORIGIN_PATH = "/step_plan/v1/chat/completions"
 TEXT = {"id": "chatcmpl-fixture", "model": "step-5", "choices": [{"delta": {"content": "fixture"}}]}

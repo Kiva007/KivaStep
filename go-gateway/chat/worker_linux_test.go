@@ -19,16 +19,21 @@ import (
 // Launch with go test -c when AF_UNIX itself is restricted by a test
 // sandbox. This binary cannot access production and is never shipped.
 const fixtureV2Hello = "kivastep/step-plan/offline-test-only/chat/v2"
+const fixtureV3Hello = "kivastep/step-plan/offline-test-only/chat_nonstream/v3"
 
 func TestWireFixtureWorkerProcess(t *testing.T) {
-	runFixtureWorkerProcess(t, false)
+	runFixtureWorkerProcess(t, 1)
 }
 
 func TestWireFixtureV2WorkerProcess(t *testing.T) {
-	runFixtureWorkerProcess(t, true)
+	runFixtureWorkerProcess(t, 2)
 }
 
-func runFixtureWorkerProcess(t *testing.T, v2 bool) {
+func TestWireFixtureV3WorkerProcess(t *testing.T) {
+	runFixtureWorkerProcess(t, 3)
+}
+
+func runFixtureWorkerProcess(t *testing.T, version int) {
 	t.Helper()
 	ready := os.Getenv("KIVASTEP_WIRE_TEST_READY")
 	if ready == "" {
@@ -50,6 +55,7 @@ func runFixtureWorkerProcess(t *testing.T, v2 bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tr.transport.nonstreamDeadline = 350 * time.Millisecond
 	var l net.Listener
 	unixPath := os.Getenv("KIVASTEP_WIRE_TEST_UNIX")
 	if unixPath != "" {
@@ -86,11 +92,14 @@ func runFixtureWorkerProcess(t *testing.T, v2 bool) {
 				continue
 			}
 		}
-		if v2 {
-			// Distinct test handshake from production; unmodified production
-			// clients will not send credentials to this binary.
+		// Distinct test handshake from production; an unmodified production
+		// client will never send credentials to this binary.
+		switch version {
+		case 3:
+			go serveWorker(c, fixtureV2Hello, tr.transport, "", fixtureV3Hello)
+		case 2:
 			go serveWorker(c, fixtureV2Hello, tr.transport, "")
-		} else {
+		default:
 			go tr.ServeDemoWorker(c)
 		}
 	}

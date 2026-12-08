@@ -15,7 +15,8 @@ func TestProductionWorkerPinned(t *testing.T) {
 	if tr.endpoint != "https://api.stepfun.com/step_plan/v1/chat/completions" ||
 		tr.tlsConfig.InsecureSkipVerify || tr.tlsConfig.ServerName != "api.stepfun.com" ||
 		tr.tlsConfig.RootCAs != nil || tr.step5First != 100*time.Second || tr.idle != 15*time.Second ||
-		productionHello == fixtureV2Hello {
+		tr.nonstreamDeadline != 110*time.Second || productionHello == fixtureV2Hello ||
+		productionNonstreamHello == fixtureV3Hello {
 		t.Fatal("official endpoint, system trust and production handshake must be fixed")
 	}
 }

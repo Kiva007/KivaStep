@@ -16,8 +16,9 @@ import struct
 from urllib.error import HTTPError
 
 
-START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE, HELLO, HELLO_ACK = range(1, 10)
+START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE, HELLO, HELLO_ACK, JSON_RESULT = range(1, 11)
 _PROD_HELLO = b"kivastep/step-plan/production/chat/v2"
+_PROD_NONSTREAM_HELLO = b"kivastep/step-plan/production/chat_nonstream/v3"
 _PROD_SOCKET = "/run/kivastep-go/chat.sock"
 _PROD_MARKER = "/run/kivastep-go-switch/enabled"
 _MEMBER_ID = re.compile(r"[a-f0-9]{16}")
@@ -67,6 +68,16 @@ class GoWorkerCanary:
 
     def choose(self, member_id, payload):
         return (member_id == self.member_id and payload.get("stream") is True
+                and payload.get("model") in ("step-5", "step-5-preview")
+                and _operator_enabled(self.marker_path))
+
+
+@dataclass(frozen=True, slots=True)
+class GoNonstreamCanary(GoWorkerCanary):
+    marker_path: str = "/run/kivastep-go-switch/nonstream-enabled"
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("stream", False) is False
                 and payload.get("model") in ("step-5", "step-5-preview")
                 and _operator_enabled(self.marker_path))
 
@@ -143,8 +154,11 @@ def _metadata(body):
     return metadata["status"], request_id
 
 
-def _start_wire(model, payload, credential):
-    envelope = {"version": 2 if credential is not None else 1, "model": model, "body": payload}
+def _start_wire(model, payload, credential, operation=None):
+    version = 3 if operation is not None else 2 if credential is not None else 1
+    envelope = {"version": version, "model": model, "body": payload}
+    if operation is not None:
+        envelope["operation"] = operation
     if credential is not None:
         if not isinstance(credential, str) or not _CREDENTIAL.fullmatch(credential):
             raise GoWorkerFailure()
@@ -162,8 +176,10 @@ def _start_wire(model, payload, credential):
 
 
 @contextmanager
-def open_worker(path, model, payload, timeout, *, credential=None):
+def open_worker(path, model, payload, timeout, *, credential=None, operation=None):
     """One private socket per admission. No replay after possible dispatch."""
+    if operation is not None and (operation != "chat_nonstream" or credential is None):
+        raise GoWorkerFailure()
     try:
         conn = _connect(path)
     except (OSError, ValueError) as exc:
@@ -173,14 +189,15 @@ def open_worker(path, model, payload, timeout, *, credential=None):
             # The initial message contains no prompt, member Key, or provider
             # credential. An old demo/misconfigured listener cannot expose it.
             conn.settimeout(3)
-            _socket_send(conn, HELLO, _PROD_HELLO)
+            hello = _PROD_NONSTREAM_HELLO if operation == "chat_nonstream" else _PROD_HELLO
+            _socket_send(conn, HELLO, hello)
             _, ack = _receive(conn, {HELLO_ACK: 128})
-            if ack != _PROD_HELLO:
+            if ack != hello:
                 raise GoWorkerFailure()
         # The worker owns upstream deadlines. IPC timeout/EOF is distinctly
         # not provider timeout and not proof of downstream cancellation.
         conn.settimeout(timeout + 10)
-        _socket_send(conn, START, _start_wire(model, payload, credential))
+        _socket_send(conn, START, _start_wire(model, payload, credential, operation))
         msg, head = _receive(conn, {HEADERS: _MAX_META, FAILURE: 64,
                                     HTTP_FAILURE: _MAX_META + 1 + _MAX_REPLY})
         if msg == HTTP_FAILURE:
@@ -194,6 +211,13 @@ def open_worker(path, model, payload, timeout, *, credential=None):
         status, request_id = _metadata(head)
         if not 200 <= status < 300:
             raise GoWorkerFailure()
+
+        if operation == "chat_nonstream":
+            def complete_body():
+                _, body = _receive(conn, {JSON_RESULT: _MAX_REPLY, FAILURE: 64})
+                return body
+            yield request_id, complete_body
+            return
 
         def frames():
             while True:

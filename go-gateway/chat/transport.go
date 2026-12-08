@@ -26,11 +26,12 @@ type LocalTransport struct {
 }
 
 type chatTransport struct {
-	endpoint    string
-	step5First  time.Duration
-	idle        time.Duration
-	dialTimeout time.Duration
-	tlsConfig   *tls.Config
+	endpoint          string
+	step5First        time.Duration
+	nonstreamDeadline time.Duration
+	idle              time.Duration
+	dialTimeout       time.Duration
+	tlsConfig         *tls.Config
 }
 
 type LocalTransportConfig struct {
@@ -87,18 +88,33 @@ func (t *LocalTransport) open(parent context.Context, body []byte, step5 bool) (
 }
 
 func (t *chatTransport) open(parent context.Context, body []byte, step5 bool, key string) (*session, error) {
+	var absolute time.Duration
+	if step5 {
+		absolute = t.step5First
+	}
+	return t.openWithBudget(parent, body, key, absolute, t.dialTimeout)
+}
+
+func (t *chatTransport) openNonstream(parent context.Context, body []byte, key string) (*session, error) {
+	// Match Python nonstream's dial/read backstop, with an absolute
+	// context deadline armed once for the entire upstream operation.
+	return t.openWithBudget(parent, body, key, t.nonstreamDeadline, t.nonstreamDeadline)
+}
+
+func (t *chatTransport) openWithBudget(parent context.Context, body []byte, key string,
+	absolute, connect time.Duration) (*session, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	s := &session{ctx: ctx, cancel: cancel, idle: t.idle}
 	timeout := t.idle
-	if step5 {
-		timeout = t.step5First
-		s.deadline = time.Now().Add(timeout)
-		s.first = time.AfterFunc(timeout, func() { cancel(errUpstreamTimeout) })
+	if absolute > 0 {
+		timeout = absolute
+		s.deadline = time.Now().Add(absolute)
+		s.first = time.AfterFunc(absolute, func() { cancel(errUpstreamTimeout) })
 	}
-	dial := (&net.Dialer{Timeout: t.dialTimeout}).DialContext
+	dial := (&net.Dialer{Timeout: connect}).DialContext
 	transport := &http.Transport{
 		Proxy: nil, DialContext: dial, TLSClientConfig: t.tlsConfig,
-		TLSHandshakeTimeout: t.dialTimeout, ResponseHeaderTimeout: timeout,
+		TLSHandshakeTimeout: connect, ResponseHeaderTimeout: timeout,
 		DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 1 << 20,
 		// One HTTP/1 connection per request is explicit in this parity slice.
 		// The prototype must not replay a model POST on a reused connection.
@@ -188,4 +204,30 @@ func (s *session) errorBody(max int64) []byte {
 	// the client as a redirect (nor do we copy Location).
 	data, _ := io.ReadAll(io.LimitReader(sessionReader{s}, max))
 	return data
+}
+
+var errInvalidJSONWire = errors.New("invalid or oversized complete HTTP JSON response")
+
+func (s *session) nonstreamBody(max int64) ([]byte, error) {
+	if s.resp.ContentLength > max {
+		return nil, errInvalidJSONWire
+	}
+	data, err := io.ReadAll(io.LimitReader(sessionReader{s}, max+1))
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		// Known incomplete entity framing (short Content-Length or
+		// missing chunk terminator) must not yield a billable
+		// success even if the partial body happens to look like JSON.
+		return nil, errInvalidJSONWire
+	}
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, errInvalidJSONWire
+	}
+	// Only after reading the full entity may the absolute timer be stopped.
+	if err := s.firstEvent(); err != nil {
+		return nil, err
+	}
+	return data, nil
 }

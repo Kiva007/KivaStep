@@ -964,11 +964,13 @@ class App(ThreadingHTTPServer):
     def __init__(self, port, state, admin_password,
                  upstream_key_file=UPSTREAM_KEY_FILE, *, output_limits=None,
                  key_encryption_file=KEY_ENCRYPTION_FILE, go_worker_demo=None,
-                 go_worker_canary=None):
-        if go_worker_demo is not None and go_worker_canary is not None:
+                 go_worker_canary=None, go_worker_nonstream_candidate=None):
+        if go_worker_demo is not None and (go_worker_canary is not None or go_worker_nonstream_candidate is not None):
             raise ValueError("demo and production worker cannot share a gateway")
         self.go_worker_demo = go_worker_demo
         self._go_worker_canary = go_worker_canary
+        # Phase 2A integration injection only, not reachable from CLI/env.
+        self._go_worker_nonstream_candidate = go_worker_nonstream_candidate
         self._go_worker_lock = threading.Lock()
         self._go_worker_selected_active = 0
         self.output_limits = MappingProxyType(dict(output_limits or {}))
@@ -982,15 +984,17 @@ class App(ThreadingHTTPServer):
 
     @contextmanager
     def go_worker_admission(self, member_id, payload):
-        canary = self._go_worker_canary
-        selected = None
+        streamed = payload.get("stream") is True
+        canary = self._go_worker_canary if streamed else self._go_worker_nonstream_candidate
+        selected = {}
         if canary is not None:
             # Count also requests that have selected Go but have not yet
             # reached IPC (reserve, upstream Key read, quota probe).
             with self._go_worker_lock:
                 if canary.choose(member_id, payload):
                     self._go_worker_selected_active += 1
-                    selected = canary.socket_path
+                    option = "go_worker_production" if streamed else "go_worker_nonstream_candidate"
+                    selected[option] = canary.socket_path
         try:
             yield selected
         finally:
@@ -1365,11 +1369,10 @@ class Handler(BaseHTTPRequestHandler):
                     # never reaches the upstream and leaves no ledger row.
                     if req["model"] == AUDIO_MODEL and mid not in AUDIO_CHAT_MEMBER_IDS:
                         raise Rejected(403, "audio_member_not_enabled")
-                    with self.server.go_worker_admission(mid, req) as worker_socket:
+                    with self.server.go_worker_admission(mid, req) as worker_opt:
                         rid = self.server.ledger.reserve(mid, token, req["model"], bound, client=self.client_ua(),
                                                          reasoning_effort=chat_reasoning_effort(req))
-                        self.chat(req, mid, rid, include_usage, received_at,
-                                  go_worker_production=worker_socket)
+                        self.chat(req, mid, rid, include_usage, received_at, **worker_opt)
                 finally:
                     # Released on every exit path: success, stream break,
                     # upstream error, validation/reserve rejection.
@@ -1464,7 +1467,8 @@ class Handler(BaseHTTPRequestHandler):
         except Rejected as exc:
             self.error(exc.code, exc.error, ask_admin=(exc.error == "admin_login_required"))
 
-    def chat(self, req, mid, rid, include_usage, received_at=None, *, go_worker_production=None):
+    def chat(self, req, mid, rid, include_usage, received_at=None, *, go_worker_production=None,
+             go_worker_nonstream_candidate=None):
         """Real upstream via B2 StepPlan. settle exactly once per request.
 
         - Non-stream: complete only when the full JSON object arrived with a
@@ -1595,7 +1599,8 @@ class Handler(BaseHTTPRequestHandler):
                                     else UPSTREAM_TIMEOUT * 1000)),
                 "msg_hashes": prompt_msg_hashes(req.get("messages")),
                 "msg_count": len(req.get("messages") or []),
-                **({"chat_transport": "go_stepplan_v2"} if go_worker_production else {}),
+                **({"chat_transport": "go_stepplan_nonstream_v3"} if go_worker_nonstream_candidate
+                   else {"chat_transport": "go_stepplan_v2"} if go_worker_production else {}),
             }, separators=(",", ":"))
             counts = row["usage_tokens"]
             # Prefer the protocol-level response id (chatcmpl-...), fall
@@ -1685,7 +1690,9 @@ class Handler(BaseHTTPRequestHandler):
         upstream_start = time.monotonic()
         inbound_ms = int((upstream_start - inbound_start) * 1000)
         try:
-            worker_opt = ({"go_worker_production": go_worker_production} if go_worker_production
+            worker_opt = ({"go_worker_nonstream_candidate": go_worker_nonstream_candidate}
+                          if go_worker_nonstream_candidate
+                          else {"go_worker_production": go_worker_production} if go_worker_production
                           else {"go_worker_demo": worker_socket} if worker_socket else {})
             with adapter.chat(req, obs, **worker_opt) as payload:
                 # Non-streaming: the full response arrived with the

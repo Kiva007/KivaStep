@@ -715,7 +715,8 @@ class StepPlan:
             return quota_snapshot(self._json(response))
 
     @contextmanager
-    def chat(self, body, observation, *, go_worker_demo=None, go_worker_production=None):
+    def chat(self, body, observation, *, go_worker_demo=None, go_worker_production=None,
+             go_worker_nonstream_candidate=None):
         # The caller must already have persisted a unique Credit reservation.
         # No automatic model fallback, redirects or application-level retries.
         payload = dict(body)
@@ -746,6 +747,22 @@ class StepPlan:
         if streamed:
             observation.is_stream = True
             payload["stream_options"] = dict(payload.get("stream_options") or {}, include_usage=True)
+        if go_worker_nonstream_candidate is not None:
+            if streamed or ns_deadline is None or payload.get("model") not in PEAK_MODELS:
+                raise ValueError("isolated nonstream worker requires Step-5/Preview JSON")
+            with open_worker(go_worker_nonstream_candidate, payload["model"], payload,
+                             self.nonstream_deadline, credential=self._credential,
+                             operation="chat_nonstream") as (request_id, complete_body):
+                observation.timing["headers_at"] = time.monotonic()
+                observation.request_header_id = request_id
+                # Same raw-byte parsing and object check as _json, no
+                # second parser or interpretation of usage in Go.
+                value = json.loads(complete_body())
+                if not isinstance(value, dict):
+                    raise ValueError("invalid upstream object")
+                observation.event(value)
+                yield value
+            return
         worker = go_worker_production or go_worker_demo
         if worker is not None:
             if not streamed or first_event is None or payload.get("model") not in PEAK_MODELS:
