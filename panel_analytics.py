@@ -132,5 +132,5 @@ def render_model_analytics(usage):
                        for key, title, stat, content in panels)
     return f"""<section class="ks-analytics" id="analytics">
 <div class="ks-analytics-grid" role="group" aria-labelledby="ks-analytics-title">
-<div class="ks-analytics-title"><h2 id="ks-analytics-title">模型数据分析</h2><p>最近 7 天 · UTC</p></div>
+<div class="ks-analytics-title"><h2 id="ks-analytics-title">模型数据分析</h2><p>最近 7 天</p></div>
 {inputs}<div class="ks-chart-switch">{labels}</div>{sections}</div></section>"""
