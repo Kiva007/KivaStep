@@ -86,3 +86,35 @@ SHA from the runner; report these findings separately (pass/fail/pending):
 3. Production manifest, rollback procedure and quiet window, isolation from
    the auto-disposition job, and any separately authorized natural upstream
    sample are beyond this harness. Report pending, not inferred from fixtures.
+
+## Optional real-clock Nginx slow-first-SSE check
+
+This is distinct from faster CI and the no-Key smoke. Before enabling Step-5
+canary, verify the effective target location's proxy read/send settings,
+buffering, whether X-Accel-Buffering is ignored and the public edge/client
+idle limits. A historical deployment reported 300 seconds for Nginx; do
+not assume it still applies. Nginx's documented 60-second default is the
+gap between reads, not the whole request lifetime. If the effective path
+differs from the simple fixture below (including ignored headers, additional
+proxies or different client deadlines), check the matching isolated entry
+separately. Never overwrite or reload the real configuration for this test.
+
+On the separate non-root Linux isolation VM, with Nginx preinstalled and
+trusted Go in PATH, run the harness against the clean pinned candidate:
+
+    python3 -I -B /path/to/harness/acceptance_edge_nginx.py \
+      --checkout /path/to/clean-fc2cf29-worktree \
+      --proxy-read-seconds <reviewed-seconds> --proxy-send-seconds <reviewed-seconds> \
+      --proxy-buffering <on-or-off> --proxy-request-buffering <on-or-off>
+
+The script creates its own temporary TLS listeners, Nginx config, Unix
+socket, synthetic Keys and temporary SQLite ledger; it neither starts
+the system Nginx nor sends a request to StepFun. An overlay only adjusts
+the fake Go fixture timers to match the real 100-second first-event and
+15-second idle settings. For each Python and Go path the mock sends headers
+immediately, then withholds its first complete SSE for 75 seconds, sends
+a second visible event and finally usage plus [DONE]. Each first and
+second frame must reach the local HTTPS client before the next origin
+write, with one mock POST and one settled row. If it fails, compare both
+paths and actual edge settings before changing any production timeout.
+This check has not yet been executed on a Linux host with Nginx.
