@@ -5,6 +5,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
+import socket
 from pathlib import Path
 import tempfile
 import threading
@@ -34,6 +35,14 @@ class BudgetTests(unittest.TestCase):
         self.prompts = 13
         self.cached = 0
         parent = self
+        connect = socket.socket.connect
+
+        def loopback_only(sock, address):
+            if not isinstance(address, tuple) or address[0] != "127.0.0.1":
+                raise AssertionError("non-loopback connection in an offline test")
+            return connect(sock, address)
+
+        self.enterContext(patch.object(socket.socket, "connect", loopback_only))
 
         class Upstream(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -64,10 +73,14 @@ class BudgetTests(unittest.TestCase):
         # Admin rendering does not use the chat adapter's ROOT for quota.
         # Stub it explicitly so this suite never attempts external access.
         self.enterContext(patch.object(gateway, "test_upstream", return_value=None))
+        self.enterContext(patch.object(gateway, "_probe_active", return_value=False))
+        self.encryption_key = Path(tmp.name) / "encryption.key"
+        self.encryption_key.write_bytes(b"\x01" * 32)
         key = Path(tmp.name) / "fake.key"
         key.write_text("offline-fixture-only-no-real-credentials")
         self.app = gateway.App(0, str(Path(tmp.name) / "ledger.sqlite"),
-                               "placeholder-admin-password", key)
+                               "placeholder-admin-password", key,
+                               key_encryption_file=self.encryption_key)
         self.listen(self.app)
 
     def listen(self, server):
@@ -101,13 +114,19 @@ class BudgetTests(unittest.TestCase):
     def estimate(self, request):
         return gateway.validated(json.dumps(request).encode())[1]
 
-    def test_default_on_wire_matches_reservation(self):
+    def test_output_default_is_estimated_without_injecting_an_unconfigured_limit(self):
         member, key = self.app.ledger.create("default", 100_000)
         self.assertEqual(self.post(key, payload())[0], 200)
-        self.assertEqual(self.arrivals[0]["max_tokens"], gateway.DEFAULT_OUTPUT)
-        self.assertGreater(gateway.DEFAULT_OUTPUT, 64)
+        self.assertNotIn("max_tokens", self.arrivals[0])
         self.assertEqual(self.app.ledger.summary(member)["recent"][0]["reserved"],
-                         self.estimate(payload()))
+                         gateway.reserve_credits("step-3.5-flash", payload(),
+                                                 gateway.DEFAULT_OUTPUT_LIMIT))
+        limits = {"step-3.5-flash": 256}
+        with patch.object(self.app, "output_limits", limits):
+            self.assertEqual(self.post(key, payload())[0], 200)
+        self.assertEqual(self.arrivals[1]["max_tokens"], 256)
+        self.assertEqual(self.app.ledger.summary(member)["recent"][0]["reserved"],
+                         gateway.validated(json.dumps(payload()).encode(), limits)[1])
 
     def test_output_alias_normalized_on_wire(self):
         _, key = self.app.ledger.create("alias", 100_000)
@@ -136,11 +155,12 @@ class BudgetTests(unittest.TestCase):
                            [{"type": kind, kind: {"url": url}}]}])
 
         image = media("image_url", "https://example.invalid/frame.png")
-        inline = media("image_url", "data:image/png;base64," + "AAAA" * 1024)
+        inline = media("image_url", "data:image/png;base64," +
+                       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==")
         video = media("video_url", "https://example.invalid/video.mp4")
         self.assertEqual(self.estimate(image), self.estimate(inline))
         self.assertEqual(self.estimate(image), self.estimate(video))
-        self.assertEqual(self.estimate(image), (1_048_576 * 7 + 32 * 20) * 2)
+        self.assertEqual(self.estimate(image), gateway.MAX_HOLD_CREDITS)
         _, key = self.app.ledger.create("media", 60_000_000)
         for request in (image, inline, video):
             self.assertEqual(self.post(key, request)[0], 200)
@@ -148,7 +168,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(self.post(key, dict(image, model="step-3.5-flash"))[0], 400)
         self.assertEqual(len(self.arrivals), 3)
 
-    def test_overrun_is_recorded_and_blocks_next_request(self):
+    def test_overrun_charges_full_usage_and_blocks_next_request_without_audit_noise(self):
         member, key = self.app.ledger.create("overrun", 1_000)
         ledger = self.app.ledger
         old = ledger.reserve(member, key, "step-3.5-flash", 420)
@@ -165,7 +185,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(ledger.summary(member)["members"][0]["consumed"], 1_120)
         with ledger.connection() as db:
             self.assertEqual(db.execute(
-                "SELECT COUNT(*) FROM audit WHERE action='reservation_overrun'").fetchone()[0], 1)
+                "SELECT COUNT(*) FROM audit WHERE action='reservation_overrun'").fetchone()[0], 0)
         self.assertEqual(self.post(key, request)[0], 429)
         self.assertEqual(len(self.arrivals), 1)
 
@@ -191,8 +211,8 @@ class BudgetTests(unittest.TestCase):
         other_id = ledger.summary(other)["recent"][0]["id"]
         self.assertIn(other_id, admin)
         self.assertNotIn(other_id, user)
-        for page, cell_count in ((admin, 13), (user, 11)):
-            self.assertIn("<th>输入</th><th>缓存命中</th><th>输出</th>", page)
+        for page, cell_count in ((admin, 16), (user, 15)):
+            self.assertIn("<th>输入</th><th>缓存</th><th>输出</th>", page)
             rows = re.findall(r"<tr>.*?</tr>", page, flags=re.S)
             for call, displayed in zip(calls, ("—", "0", "640"), strict=True):
                 row = next(r for r in rows if call["id"] in r)
@@ -208,13 +228,13 @@ class BudgetTests(unittest.TestCase):
                                  payload(stream=True, max_tokens=32))
         self.assertEqual(status, 200)
         self.assertIn(b"data: [DONE]", body)
-        reopened = gateway.Ledger(self.app.ledger.path)
+        reopened = gateway.Ledger(self.app.ledger.path, self.encryption_key)
         row = reopened.summary(member)["recent"][0]
         self.assertEqual((row["cached_input_tokens"], row["status"]), (640, "settled"))
         reopened.finish(row["id"], "settled", 1, prompt_tokens=900, cached_input_tokens=0)
         self.assertEqual(reopened.summary(member)["recent"][0]["cached_input_tokens"], 640)
 
-    def test_model_analytics_counts_the_full_utc_window_and_scopes_members(self):
+    def test_model_analytics_counts_the_full_beijing_window_and_scopes_members(self):
         ledger = self.app.ledger
         member, key = ledger.create("analytics-a", 100_000, "analytics-a", "password-a")
         other, other_key = ledger.create("analytics-b", 100_000, "analytics-b", "password-b")
@@ -231,8 +251,8 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(len(days), 7)
         before_window = date.fromisoformat(days[0]) - timedelta(days=1)
         with ledger.connection(write=True) as db:
-            db.execute("UPDATE requests SET at=? WHERE id=?", (days[0] + "T00:00:00+00:00", settled))
-            db.execute("UPDATE requests SET at=? WHERE id=?", (f"{before_window}T23:59:59+00:00", previous))
+            db.execute("UPDATE requests SET at=? WHERE id=?", (f"{before_window}T16:00:00+00:00", settled))
+            db.execute("UPDATE requests SET at=? WHERE id=?", (f"{before_window}T15:59:59+00:00", previous))
         usage = ledger.model_usage(member)
         self.assertEqual(usage["rows"][0]["day"], days[0])
         self.assertEqual(sum(row["calls"] for row in usage["rows"]), 32)
@@ -263,7 +283,7 @@ class BudgetTests(unittest.TestCase):
         ledger.finish(legacy, "settled", 43, prompt_tokens=13, completion_tokens=16)
         with ledger.connection(write=True) as db:
             db.execute("DROP TABLE request_cache")
-        migrated = gateway.Ledger(ledger.path)
+        migrated = gateway.Ledger(ledger.path, self.encryption_key)
         migrated.reserve(member, key, "step-3.5-flash", 80)
         old = next(r for r in migrated.summary(member)["recent"] if r["id"] == legacy)
         self.assertEqual((old["cached_input_tokens"], old["consumed"]), (None, 43))
@@ -271,10 +291,10 @@ class BudgetTests(unittest.TestCase):
 
     def test_empty_cache_table_headers_match_colspan(self):
         self.app.ledger.create("empty", 100_000, "empty", "password-x")
-        for login, password, columns in (("empty", "password-x", 11),
-                                          ("admin", "placeholder-admin-password", 13)):
+        for login, password, columns in (("empty", "password-x", 15),
+                                          ("admin", "placeholder-admin-password", 16)):
             page = self.panel(login, password, "logs")
-            self.assertIn("<th>缓存命中</th>", page)
+            self.assertIn("<th>缓存</th>", page)
             self.assertIn(f'<td colspan="{columns}">没有调用</td>', page)
             self.assertIn("最近 7 天暂无调用记录。", self.panel(login, password))
 
@@ -284,9 +304,9 @@ class BudgetTests(unittest.TestCase):
         for path in ("/step_plan/v1", "/step_plan", "/step_plan/v1/chat/completions", "/step_plan/v1/messages"):
             self.assertIn(f'<code>https://api.kivaspace.com{path}</code>', user)
         self.assertIn("ANTHROPIC_BASE_URL", user)
-        for model, _ in gateway.MODEL_CATALOG:
+        for model, *_ in gateway.MODEL_CATALOG:
             self.assertIn(f"<code>{model}</code>", user)
-        self.assertEqual(user.count('class="ks-status pending">线上路由待核验'), 5)
+        self.assertEqual(user.count('class="ks-status pending">网关未接入'), 1)
         forbidden = self.panel("sidebar-user", "password-x", "upstream")
         self.assertIn("我的月度预算", forbidden)
         self.assertNotIn('name="upstream_key"', forbidden)
