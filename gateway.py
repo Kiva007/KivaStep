@@ -285,11 +285,11 @@ GLOBAL_MAX_CONCURRENCY = 8
 PUBLIC_HOST = "api.kivaspace.com"
 PUBLIC_ORIGIN = "https://" + PUBLIC_HOST
 PUBLIC_STEP_PLAN = PUBLIC_ORIGIN + "/step_plan"
-PANEL_SHARED_LINKS = (("keys", "key", "API Key"), ("logs", "list", "使用日志"),
-                      ("connection", "layers", "接入与模型"))
+PANEL_SHARED_LINKS = (("keys", "key", "API Key"), ("connection", "layers", "接入与模型"),
+                      ("logs", "list", "使用日志"))
 PANEL_MEMBER_LINKS = (("overview", "home", "数据看板"), *PANEL_SHARED_LINKS)
 PANEL_ADMIN_LINKS = (PANEL_MEMBER_LINKS[0], ("members", "users", "成员与预算"),
-                     *PANEL_SHARED_LINKS, ("upstream", "database", "上游设置"))
+                     *PANEL_SHARED_LINKS)
 MODEL_CATALOG = (
     ("step-3.7-flash", "对话",
      "输入 1.35 / 缓存 0.27 / 输出 8.1 元/百万 tokens<br>≈ 1.35 / 0.27 / 8.1 Credits/token",
@@ -967,6 +967,7 @@ class App(ThreadingHTTPServer):
         self.limiter = ConcurrencyLimiter()
         self.admin_hash = hashlib.sha256(("admin:" + admin_password).encode()).digest()
         self.csrf_secret = secrets.token_bytes(32)
+        self._panel_quota_cache = None
         super().__init__(("127.0.0.1", port), Handler)
 
     def issue_csrf(self, principal):
@@ -1047,9 +1048,9 @@ class Handler(BaseHTTPRequestHandler):
     def panel_path(self):
         return "/dashboard" if self.headers.get("X-Forwarded-Host") == PUBLIC_HOST else "/admin"
 
-    def redirect_admin(self, view):
+    def redirect_admin(self, view, *, upstream=False):
         self.send_response(303)
-        self.send_header("Location", f"{self.panel_path()}?view={view}")
+        self.send_header("Location", self.panel_path() + "?" + urlencode({"view": view, **({"upstream": "1"} if upstream else {})}))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1228,6 +1229,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise Rejected(400, "invalid_panel_query")
                 view = query.get("view", ["overview"])[0]
+                if role == "admin" and view == "upstream":
+                    self.redirect_admin("overview", upstream=True)
+                    return
                 links = PANEL_ADMIN_LINKS if role == "admin" else PANEL_MEMBER_LINKS
                 if view not in {item[0] for item in links}:
                     view = "overview"
@@ -2370,11 +2374,13 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= len(key) <= 512 or any(ord(c) <= 32 or ord(c) == 127 for c in key):
                 raise Rejected(400, "invalid_upstream_key")
             write_upstream_key(self.server.upstream_key_file, key)
-            self.redirect_admin("upstream")
+            self.server._panel_quota_cache = None
+            self.redirect_admin("overview", upstream=True)
             return
         if action == "clear_upstream_key":
             clear_upstream_key(self.server.upstream_key_file)
-            self.redirect_admin("upstream")
+            self.server._panel_quota_cache = None
+            self.redirect_admin("overview", upstream=True)
             return
         if action == "test_upstream":
             # Connectivity test only: GET the official usage endpoint.
@@ -2386,7 +2392,7 @@ class Handler(BaseHTTPRequestHandler):
                           "latency_ms": 0}
             else:
                 result = test_upstream(key)
-            self.admin_page(upstream_result=result, view="upstream")
+            self.admin_page(upstream_result=result, query={"upstream": ["1"]})
             return
         if action == "set_login":
             login = field("login").strip()
@@ -2585,12 +2591,23 @@ class Handler(BaseHTTPRequestHandler):
             quota = None
         else:
             quota = test_upstream(key)
+        stale_quota = None
+        if key is not None and quota is not None:
+            key_id = hashlib.sha256(key.encode()).digest()
+            if quota["ok"]:
+                quota = {**quota, "checked_at": datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S")}
+                self.server._panel_quota_cache = key_id, quota
+            else:
+                last = self.server._panel_quota_cache
+                if last is not None and last[0] == key_id:
+                    stale_quota = last[1]
         data = self.panel_data(view, query)
         counts = self.server.limiter.counts()
         nonce = secrets.token_urlsafe(16)
         page = render(data, quota, self.server.issue_csrf("admin"), new_token,
                       key_tail=upstream_key_tail(key), test_result=upstream_result,
-                      inflight=counts, nonce=nonce, view=view, panel_path=self.panel_path())
+                      inflight=counts, nonce=nonce, view=view, panel_path=self.panel_path(),
+                      stale_quota=stale_quota, open_upstream=(query or {}).get("upstream") == ["1"])
         self.raw(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
 
 
@@ -2780,6 +2797,20 @@ th a.ks-sort:hover { text-decoration:underline; }
 .ks-request-detail dd code { overflow-wrap:anywhere; }
 .ks-request-detail dd button { vertical-align:middle; }
 .ks-overview-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(245px,28%); gap:16px; align-items:start; }
+.ks-overview-aside { min-width:0; }
+.ks-upstream-card { min-width:0; }
+.ks-upstream-card .ks-section-head { flex-wrap:wrap; }
+.ks-upstream-card .ks-upstream-label { margin:0; font-weight:650; }
+.ks-upstream-balance { font-size:clamp(1.55rem, 2vw, 2rem); font-weight:780; line-height:1.2; }
+.ks-upstream-balance small { font-size:.8rem; font-weight:600; color:var(--muted); }
+.ks-upstream-actions { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
+.ks-upstream-detail { font-size:.87rem; margin-top:10px; }
+.ks-upstream-detail summary { cursor:pointer; color:var(--muted); }
+.ks-upstream-stale { color:#815313; font-weight:650; }
+.ks-upstream-key-form { display:grid; gap:8px; margin-top:10px; }
+.ks-upstream-key-form input { width:100%; }
+.ks-upstream-drawer .ks-member-group p { margin:.45rem 0; }
+.ks-upstream-danger button { color:#982b43; }
 .ks-api-preview h3,.ks-connection-grid h3 { margin:0; font-size:1rem; }
 .ks-api-preview .ks-button { margin-top:8px; }
 .ks-api-url { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin:7px 0; }
@@ -3771,7 +3802,69 @@ def panel_members(data, hidden, inflight, path="/admin"):
 <tbody>{''.join(rows) or '<tr><td class="ks-empty" colspan="9">没有成员</td></tr>'}</tbody></table></div></section>{''.join(drawers)}{''.join(key_dialogs)}"""
 
 
-def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflight=None, nonce="", *, view="overview", panel_path="/admin"):
+def panel_upstream_card(quota, stale, path):
+    q = quota if quota and quota["ok"] else stale
+    marked_stale = q is not None and quota is not q
+    quote_time = html.escape(q.get("checked_at", "—")) if q else "—"
+    expire = html.escape(q.get("expires") or "—") if q else "—"
+    bucket = next((b for b in q["buckets"] if b["name"] == "subscription"), None) if q else None
+    if bucket is None and q and len(q["buckets"]) == 1:
+        bucket = q["buckets"][0]
+    def num(v):
+        return f"{v:,}" if type(v) is int else "—"
+    percentage, remaining, total, used = "—", "—", "—", "—"
+    if bucket:
+        limit, left = bucket["limit"], bucket["remaining"]
+        remaining, total, used = num(left), num(limit), num(bucket["used"])
+        if type(limit) is int and limit > 0 and type(left) is int:
+            percentage = f"{left / limit:.1%}"
+    caution = ""
+    if marked_stale:
+        caution = '<p class="ks-upstream-stale" role="status">刷新失败 · 上次成功快照（非实时）</p>'
+    elif quota and not quota["ok"]:
+        caution = '<p class="ks-upstream-stale" role="status">额度读取失败，暂无成功快照。</p>'
+    elif quota is None:
+        caution = "<p>设置上游密钥后可查看套餐额度。</p>"
+    elif bucket is None:
+        caution = "<p>官方未返回可显示的套餐额度桶。</p>"
+    return f"""<section class="ks-upstream-card" id="quota">
+<div class="ks-section-head"><h2>{panel_icon("database")}上游额度</h2></div>
+<p class="ks-upstream-label">{html.escape(panel_bucket_name(bucket["name"])) if bucket else "Step Plan"}</p>
+<div class="ks-upstream-balance">{percentage} <small>剩余</small></div>
+<p><strong>{remaining}</strong> Credits<br>重置时间：{expire}</p>{caution}
+<div class="ks-upstream-actions">
+<a class="ks-button" href="{path}?view=overview#quota">{panel_icon("reload")}刷新</a>
+<button type="button" aria-haspopup="dialog" aria-controls="ks-manage-upstream" data-upstream-open>管理上游</button></div>
+<details class="ks-upstream-detail"><summary>额度明细</summary>
+<p>总额 {total} Credits<br>已用 {used} Credits<br>最近成功检查：{quote_time}<br>查询耗时：{num(q.get("latency_ms") if q else None)} ms</p></details></section>"""
+
+
+def panel_upstream_script(nonce):
+    return """<script nonce="%s">
+(() => {
+  const dialog = document.getElementById('ks-manage-upstream');
+  if (!dialog) return;
+  document.querySelectorAll('[data-upstream-open]').forEach(button =>
+    button.addEventListener('click', () => dialog.showModal()));
+  if (dialog.dataset.autoOpen === '1') dialog.showModal();
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => {
+    const url = new URL(location.href);
+    if (url.searchParams.has('upstream')) {
+      url.searchParams.delete('upstream');
+      try { history.replaceState(null, '', url.href); } catch (_) {}
+    }
+    document.querySelector('[data-upstream-open]')?.focus({preventScroll:true});
+  });
+  dialog.querySelector('[data-clear-upstream]').addEventListener('submit', event => {
+    if (!confirm('清除后，依赖此密钥的成员请求会失败。确定清除上游密钥？')) event.preventDefault();
+  });
+})();
+</script>""" % nonce
+
+
+def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflight=None, nonce="", *,
+           view="overview", panel_path="/admin", stale_quota=None, open_upstream=False):
     esc = lambda v: html.escape(str(v), quote=True)
     hidden = f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
     token_box = f'<aside class="ks-once">Key 仅显示一次： <code>{esc(new_token)}</code> <button type="button" data-copy-key>复制</button><br>请勿发群聊。<a href="{panel_path}?view=members">返回成员管理</a></aside>' if new_token else ""
@@ -3793,24 +3886,6 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
 <td>{panel_credits_cell(row)}</td>
 <td><button type="button" data-request-dialog="req-{esc(row['id'])}">查看详情</button></td></tr>""")
     request_drawers = "".join(panel_request_drawer(row, hidden, admin=True) for row in data["recent"])
-    if quota is None:
-        quota_html = "<p>保存上游官方密钥后可查看额度。</p>"
-    elif not quota["ok"]:
-        code = f"状态码 {quota['status']}" if quota["status"] else "无状态码"
-        quota_html = (f"<p><strong>官方额度读取失败：</strong>{esc(code)} · {esc(quota['reason'])}"
-                      f" · 耗时 {quota['latency_ms']:,} ms。未沿用旧值。</p>")
-    else:
-        num = lambda v: f"{v:,}" if type(v) is int else "—"
-        reset_text = quota["expires"]
-        bucket_rows = "".join(f"""<tr><th scope="row">{esc(panel_bucket_name(b['name']))}</th><td>{num(b['limit'])}</td>"""
-                             f"""<td>{num(b['used'])}</td><td>{panel_remaining_cell(b['limit'], b['remaining'])}</td>"""
-                             f"""<td>{esc(reset_text)}</td></tr>""" for b in quota["buckets"])
-        buckets_html = (f"""<div class="ks-table-scroll" tabindex="0" role="region" aria-label="上游官方额度（可横向滚动）"><table><thead><tr><th>额度桶</th><th>总额</th><th>已用</th><th>剩余</th>"""
-                        f"""<th>重置时间</th></tr></thead><tbody>{bucket_rows}</tbody></table></div>"""
-                        if bucket_rows else "<p>官方未返回额度桶。</p>")
-        checked_at = datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
-        quota_html = (f"<p>检测时间：{checked_at}"
-                      f" · 耗时 {quota['latency_ms']:,} ms</p>{buckets_html}")
     key_status = f"已设置（尾号 …{esc(key_tail)}）" if key_tail else "未设置"
     if test_result is None:
         test_html = "<p>尚未测试。测试只调用官方额度接口，不发聊天请求、不消耗调用额度。</p>"
@@ -3842,15 +3917,24 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
         quota_badge = f'<span class="ks-status ks-upstream-state">{panel_icon("check")}额度查询正常</span>'
     else:
         quota_badge = '<span class="ks-status ks-upstream-state off">额度查询失败</span>'
-    key_html = f"""<section id="upstream"><div class="ks-section-head">
-<h2>{panel_icon("key")}上游官方密钥</h2><span class="ks-status{' released' if not key_tail else ''}">{key_status}</span></div>
-<p>成员请求共用这枚 StepFun 凭据和官方额度。密钥只存服务器文件。</p>
-<form method="post" action="/admin/members" class="ks-key-settings">{hidden}
-<label>官方密钥 <input name="upstream_key" type="password" autocomplete="new-password" maxlength="512" placeholder="粘贴 StepFun 官方 key" required></label>
-<button class="ks-primary" name="action" value="save_upstream_key">保存密钥</button>
-<button name="action" value="clear_upstream_key" formnovalidate>清除密钥</button></form>
+    key_html = f"""<dialog class="ks-member-drawer ks-upstream-drawer" id="ks-manage-upstream"
+aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}">
+<header class="ks-member-drawer-head"><div><h2 id="ks-manage-upstream-title">管理上游</h2>
+<small>StepFun Step Plan · 管理员设置</small></div><form method="dialog"><button autofocus>关闭</button></form></header>
+<div class="ks-member-drawer-body">
+<div class="ks-member-group"><h3>上游官方密钥</h3><p>{key_status}</p>
+<details><summary>{"更换密钥" if key_tail else "设置密钥"}</summary>
+<form method="post" action="/admin/members" class="ks-upstream-key-form">{hidden}
+<label>官方密钥 <input name="upstream_key" type="password" autocomplete="new-password" maxlength="512" required></label>
+<div><button class="ks-primary" name="action" value="save_upstream_key">保存密钥</button></div></form></details></div>
+<div class="ks-member-group"><h3>连通性</h3>
 <form method="post" action="/admin/members">{hidden}<button name="action" value="test_upstream">测试连通性</button></form>
-{test_html}</section>"""
+{test_html}</div>
+<div class="ks-member-group ks-member-danger ks-upstream-danger"><h3>清除密钥</h3>
+<p>清除后将暂停使用此密钥的请求，直到设置新密钥。</p>
+<form method="post" action="/admin/members" data-clear-upstream>{hidden}
+<button name="action" value="clear_upstream_key"{"" if key_tail else " disabled"}>清除密钥</button></form></div>
+</div></dialog>"""
     header_status = ""
     if view == "members":
         title, description = "成员与预算", "分配预算、并发和成员登录权限。"
@@ -3878,12 +3962,6 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
     elif view == "connection":
         title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
         content = panel_connection()
-    elif view == "upstream":
-        title, description = "上游设置", "配置官方凭据并查看 Step Plan 额度。"
-        header_status = quota_badge
-        content = f"""<div class="ks-two-col">{key_html}
-<section id="quota"><div class="ks-section-head"><h2>{panel_icon("database")}上游官方额度（Credits）</h2>
-<a class="ks-button" href="{panel_path}?view=upstream">{panel_icon("reload")}刷新</a></div>{quota_html}</section></div>"""
     else:
         title, description = "KivaStep 正式网关管理台", "查看成员预算、模型调用和 API 接入信息。"
         header_status = quota_badge
@@ -3895,15 +3973,16 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
 </div>
 <div class="ks-overview-grid">
 {render_model_analytics(data.get("model_usage"))}
-{panel_api_preview(panel_path)}
-</div>"""
+<aside class="ks-overview-aside" aria-label="接入与上游">{panel_api_preview(panel_path)}
+{panel_upstream_card(quota, stale_quota, panel_path)}</aside>
+</div>{key_html}"""
     refresh_script = panel_refresh_script(nonce) if view in ("logs", "overview") else ""
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} · KivaStep</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
 <div class="ks-shell">{sidebar}<main class="ks-main" id="top">
 <header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
 <div class="ks-head-actions">{header_status}{panel_account("管理员", path=panel_path)}</div></header>
-{token_box}{content}</main></div>{bfcache_script(nonce)}{refresh_script}</html>"""
+{token_box}{content}</main></div>{bfcache_script(nonce)}{refresh_script}{panel_upstream_script(nonce) if view == "overview" else ""}</html>"""
 
 
 def main():
