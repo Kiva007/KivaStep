@@ -57,7 +57,10 @@ with tempfile.TemporaryDirectory() as tmp:
             for ix,(model,cost) in enumerate(series):
                 mid, token = mids[ix % len(mids)]
                 rid = app.ledger.reserve(mid, token, model, 200000)
-                app.ledger.finish(rid, "settled", cost)
+                app.ledger.finish(rid, "settled", cost, prompt_tokens=52000, completion_tokens=830,
+                                  cached_input_tokens=18200, ttft_ms=2700, latency_ms=11400,
+                                  settle_reason="stream_done_usage")
+                app.ledger.record_io_timing(rid, inbound_ms=94, outbound_ms=38)
                 with app.ledger.connection(write=True) as db:
                     db.execute("UPDATE requests SET at=? WHERE id=?", ((now-timedelta(days=days)).isoformat(timespec="seconds"),rid))
         server = threading.Thread(target=app.serve_forever,daemon=True)
@@ -87,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'data-copy-url="https://api.kivaspace.com/step_plan"' in side
             assert side.index("OpenAI SDK Base URL") < side.index("Anthropic SDK Base URL") < side.index("上游额度")
             assert ">上游设置</a>" not in markup and "94.2%" in markup
-            assert "总额 8,000,000,000 Credits" in markup
+            assert "<dt>总额</dt><dd>8,000,000,000 Credits</dd>" in markup
             old,url=request("/admin?view=upstream")
             assert "view=overview&upstream=1" in url and 'data-auto-open="1"' in old
             csrf=app.issue_csrf("admin")
@@ -120,7 +123,12 @@ with tempfile.TemporaryDirectory() as tmp:
             markup = re.sub(r'<script nonce="[^"]+">\(function\(\)\{var box=document.getElementById\(\x27ks-logs\x27\);.*?</script>', '', markup, flags=re.S)
             markup = markup.replace('<link rel="icon" href="/favicon.ico">','')
             markup = markup.replace('<div class="ks-head-actions">','<div class="ks-head-actions"><span class="ks-status released">本地预览 · 模拟数据</span>',1)
+            markup = re.sub(r'data-logout-url="[^"]+"', 'data-demo-logout', markup)
+            markup = markup.replace('class="ks-logout"', 'class="ks-demo-logout"')
             demo = """<script>
+document.querySelectorAll("[data-demo-logout]").forEach(button => {
+  button.addEventListener("click", () => alert("模拟退出，不会变更登录状态。"));
+});
 document.addEventListener('submit', event => {
   if (event.target.getAttribute('method') === 'dialog') return;
   event.preventDefault();

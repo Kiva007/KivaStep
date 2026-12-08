@@ -38,7 +38,7 @@ from ledger import INT_MAX_BUDGET, Ledger, Rejected
 from media_validation import MediaError, validate_media
 from messages_usage import MessagesObservation
 from model_catalog_view import render_model_catalog
-from panel_analytics import render_model_analytics
+from panel_analytics import overview_metrics, render_model_analytics
 from realtime_route import handle_realtime
 from stepfun_adapter import PLAN_PRICES, Observation, StepPlan, bucket_delta, quota_snapshot, quote, tokens
 
@@ -2498,6 +2498,9 @@ class Handler(BaseHTTPRequestHandler):
         query = query or {}
         if view == "overview":
             data["model_usage"] = ledger.model_usage(member_id)
+            if member_id is None:
+                with ledger.connection() as db:
+                    data["overview_metrics"] = overview_metrics(db)
         elif view == "members" and member_id is None:
             msort = query.get("msort", ["name"])[0]
             mdir = query.get("mdir", ["asc"])[0]
@@ -2821,7 +2824,7 @@ th a.ks-sort:hover { text-decoration:underline; }
   .ks-admin-overview-grid > .ks-analytics,
   .ks-admin-overview-grid > .ks-overview-aside > section { margin-bottom:0; }
   .ks-admin-overview-grid > .ks-overview-aside {
-    display:flex; flex-direction:column; justify-content:space-between; gap:16px;
+    align-self:start; display:flex; flex-direction:column; gap:16px;
   }
   .ks-admin-overview-grid > .ks-overview-aside > section { flex:none; }
 }
@@ -2830,9 +2833,13 @@ th a.ks-sort:hover { text-decoration:underline; }
 .ks-upstream-card .ks-upstream-label { margin:0; font-weight:650; }
 .ks-upstream-balance { font-size:clamp(1.55rem, 2vw, 2rem); font-weight:780; line-height:1.2; }
 .ks-upstream-balance small { font-size:.8rem; font-weight:600; color:var(--muted); }
-.ks-upstream-actions { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
-.ks-upstream-detail { font-size:.87rem; margin-top:10px; }
-.ks-upstream-detail summary { cursor:pointer; color:var(--muted); }
+.ks-upstream-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; margin-left:auto; }
+.ks-upstream-actions > * { white-space:nowrap; }
+.ks-upstream-facts { display:grid; grid-template-columns:auto minmax(0,1fr); gap:5px 10px;
+  margin:12px 0 0; padding-top:11px; border-top:1px solid var(--line); font-size:.87rem; }
+.ks-upstream-facts dt { color:var(--muted); }
+.ks-upstream-facts dd { margin:0; min-width:0; text-align:right; overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums; }
 .ks-upstream-stale { color:#815313; font-weight:650; }
 .ks-upstream-key-form { display:grid; gap:8px; margin-top:10px; }
 .ks-upstream-key-form input { width:100%; }
@@ -2881,20 +2888,58 @@ th a.ks-sort:hover { text-decoration:underline; }
 }
 .ks-chart-axis { display:flex; flex-direction:column; justify-content:space-between; text-align:right; line-height:1; }
 .ks-chart-plot { display:block; width:100%; height:100%; overflow:visible; }
+
+.ks-design-shell { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
+.ks-design-shell .ks-kpi { align-items:flex-start; min-width:0; }
+.ks-design-shell .ks-kpi > div:last-child { min-width:0; }
+.ks-design-shell .ks-kpi-value { overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.ks-design-shell .ks-kpi-note { display:block; margin-top:4px; }
+.ks-design-left { min-width:0; }
+.ks-design-left > section { margin-bottom:0; }
+.ks-design-left > section + section { margin-top:16px; }
+.ks-design-insight .ks-section-head { margin-bottom:10px; }
+.ks-design-insight .ks-section-head small { color:var(--muted); }
+.ks-design-insight table { min-width:28rem; font-variant-numeric:tabular-nums; }
+.ks-design-insight td:not(:first-child),.ks-design-insight th:not(:first-child) { text-align:right; white-space:nowrap; }
+.ks-design-insight .ks-table-scroll { margin:0; }
+.ks-design-insight > p { color:var(--muted); font-size:.82rem; margin:9px 0 0; }
+.ks-design-eyebrow { display:block; color:var(--accent-dark); font-size:.78rem; font-weight:750; letter-spacing:.09em; margin-bottom:3px; }
+@container panel (max-width:850px) {
+  .ks-design-left > section:last-child { margin-bottom:16px; }
+}
+/* Keep the same icon, padding, type and background as the other KPI cards. */
+.ks-throughput-values { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:4px; }
+.ks-throughput-values span { display:block; color:var(--muted); font-size:.76rem; font-weight:600; }
+.ks-throughput-values strong { display:block; color:var(--ink); font-size:clamp(1rem,1.42vw,1.38rem); white-space:nowrap; }
+.ks-design-shell .ks-kpi > .ks-throughput-body { flex:1; }
+@container panel (max-width:1010px) {
+  .ks-design-shell { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+}
+@container panel (max-width:520px) {
+  .ks-design-shell { grid-template-columns:minmax(0,1fr); gap:8px; }
+}
+
 .ks-chart-gridline { stroke:var(--line); vector-effect:non-scaling-stroke; }
 .ks-chart-area { fill:var(--tint); }
 .ks-chart-line { stroke:var(--accent); stroke-width:2.5; stroke-linejoin:round; stroke-linecap:round; fill:none; vector-effect:non-scaling-stroke; }
 .ks-chart-dates { grid-column:2; display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); text-align:center; }
-.ks-chart-legend,.ks-chart-values ul,.ks-chart-ranking { display:grid; gap:6px; list-style:none; padding:0; margin:8px 0 0; }
+.ks-chart-legend,.ks-chart-ranking { display:grid; gap:6px; list-style:none; padding:0; margin:8px 0 0; }
 .ks-chart-spend .ks-chart-legend { grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr)); }
 .ks-chart-legend li { display:grid; grid-template-columns:12px minmax(0,1fr) auto auto; align-items:center; gap:7px; padding:6px 8px; border-radius:7px; background:#f4f7fa; font-size:.86rem; overflow-wrap:anywhere; }
 .ks-chart-dot { width:12px; height:12px; }
 .ks-chart-percent { color:var(--muted); font-variant-numeric:tabular-nums; }
-.ks-chart-values { display:block; margin-top:10px; color:var(--muted); font-size:.86rem; }
-.ks-chart-values summary { cursor:pointer; }
-.ks-chart-values ul { grid-template-columns:repeat(auto-fit,minmax(min(100%,123px),1fr)); }
-.ks-chart-values li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 8px; padding:6px 8px; border-radius:7px; background:#f4f7fa; }
-.ks-chart-values small { flex-basis:100%; overflow-wrap:anywhere; }
+
+.ks-chart-time { padding-top:21px; }
+.ks-day-total { font-size:13px; font-weight:700; fill:var(--text,#13243b);
+  stroke:var(--surface,#fff); stroke-width:2.5px; paint-order:stroke; }
+.ks-chart-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.ks-chart-mobile-totals { display:none; }
+@container analysis (max-width:475px) {
+  .ks-chart-time { padding-top:9px; grid-template-rows:clamp(150px,15vw,245px) auto auto; }
+  .ks-day-total { display:none; }
+  .ks-chart-mobile-totals { grid-column:2; display:grid; grid-template-columns:repeat(7,minmax(0,1fr));
+    text-align:center; font-size:.64rem; font-weight:700; color:#13243b; }
+}
 .ks-chart-split { display:grid; grid-template-columns:minmax(140px,215px) minmax(0,1fr); align-items:center; gap:15px 24px; max-width:760px; }
 .ks-chart-donut { width:100%; max-width:215px; height:auto; justify-self:center; }
 .ks-chart-ranking { max-width:900px; }
@@ -3156,10 +3201,10 @@ def panel_credits_cell(row):
     credits = row.get("credits")
     if credits is None:
         return "—"
-    # :.10g (not :g): :g turns a large float into scientific notation
-    # (1200000.0 -> "1.2e+06"); :.10g keeps the plain number for every
-    # realistic per-row Credits value and matches :g below 1,000,000.
-    text = f"{credits:.10g}"
+    # Preserve fractional Credits and do not abbreviate actionable values.
+    text = f"{Decimal(str(credits)):,f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
     budget = row.get("key_budget")
     if budget is None or budget <= 0:
         return text
@@ -3834,6 +3879,68 @@ def panel_members(data, hidden, inflight, path="/admin"):
 <tbody>{''.join(rows) or '<tr><td class="ks-empty" colspan="9">没有成员</td></tr>'}</tbody></table></div></section>{''.join(drawers)}{''.join(key_dialogs)}"""
 
 
+def panel_overview_cards(metrics, settled, held, inflight, live):
+    def token(value):
+        if value is None:
+            return "—"
+        if value >= 1_000_000:
+            return f"{value / 1_000_000:,.1f}".removesuffix(".0") + "M"
+        if value >= 1_000:
+            return f"{value / 1_000:,.1f}".removesuffix(".0") + "k"
+        return f"{value:,.1f}".removesuffix(".0")
+
+    def seconds(value):
+        return f"{value / 1000:.2f} s" if value is not None else "—"
+
+    tokens = (metrics.get("input"), metrics.get("output"))
+    known_tokens = sum(n for n in tokens if n is not None) if any(n is not None for n in tokens) else None
+    spend = panel_metric(panel_icon("database"), "本月已结算",
+                         panel_overview_credits(metrics.get("credits", settled)),
+                         f"Credits · 待核对 / 在途预留 {held:,} / {inflight:,}")
+    usage = panel_metric(panel_icon("layers"), "本月 Tokens", token(known_tokens),
+                         f'输入 {token(tokens[0])}（其中缓存 {token(metrics.get("cached"))}）<br>输出 {token(tokens[1])}',
+                         tone="blue")
+    health = panel_metric(panel_icon("clock"), "中转健康 · 近 24 小时",
+                          f"{live} / 8<small> 并发</small>",
+                          f'入站 P90 {seconds(metrics.get("input_p90"))} · 出站 P90 {seconds(metrics.get("output_p90"))}'
+                          f'<br>近 24 小时仍待核对 {metrics.get("unknown", 0):,} 笔', tone="blue")
+    rpm = metrics.get("rpm")
+    rpm_label = "—" if rpm is None else ("&lt;0.01" if 0 < rpm < 0.01 else f"{rpm:,.2f}")
+    tpm = metrics.get("tpm")
+    tpm_label = "&lt;0.1" if tpm is not None and 0 < tpm < 0.1 else token(tpm)
+    throughput = f"""<div class="ks-kpi"><div class="ks-kpi-icon blue">{panel_icon("activity")}</div>
+<div class="ks-throughput-body"><span class="ks-kpi-label">吞吐量 · 近 24 小时</span>
+<div class="ks-throughput-values">
+<div><span>平均 RPM</span><strong>{rpm_label}</strong></div>
+<div><span>平均 TPM</span><strong>{tpm_label}</strong></div></div>
+<span class="ks-kpi-note">已结算请求 · TPM 按已记录 Tokens</span></div></div>"""
+    return '<div class="ks-design-shell" id="ks-kpis" aria-label="网关概览">' + spend + usage + health + throughput + '</div>'
+
+
+def panel_model_performance(rows):
+    records = "".join(
+        f'<tr><th scope="row">{html.escape(model)}</th><td>{ttft / 1000:.2f} s</td>'
+        f'<td>{speed:,.1f}</td><td>{count:,}</td></tr>' for model, ttft, speed, count in rows)
+    if not records:
+        records = '<tr><td colspan="4">暂无可计算的流式样本</td></tr>'
+    return f"""<section class="ks-design-insight" aria-labelledby="ks-performance">
+<div class="ks-section-head"><h2 id="ks-performance">模型性能</h2><small>近 24 小时 · 已结算流式调用</small></div>
+<div class="ks-table-scroll" role="region" aria-label="模型性能（可横向滚动）" tabindex="0"><table><thead>
+<tr><th scope="col">模型</th><th scope="col" title="首帧耗时第 90 百分位">TTFT P90</th>
+<th scope="col" title="每秒输出 Tokens 的中位数">TPS 中位数</th><th scope="col">样本数</th></tr>
+</thead><tbody>{records}</tbody></table></div></section>"""
+
+
+def panel_overview_credits(value):
+    if value is None:
+        return "—"
+    exact = f"{value:,}"
+    if value < 1_000_000:
+        return exact
+    compact = f"{value / 1_000_000:,.1f}".removesuffix(".0") + "M"
+    return f'<span title="{exact} Credits" aria-label="{exact} Credits">{compact}</span>'
+
+
 def panel_upstream_card(quota, stale, path):
     q = quota if quota and quota["ok"] else stale
     marked_stale = q is not None and quota is not q
@@ -3847,7 +3954,7 @@ def panel_upstream_card(quota, stale, path):
     percentage, remaining, total, used = "—", "—", "—", "—"
     if bucket:
         limit, left = bucket["limit"], bucket["remaining"]
-        remaining, total, used = num(left), num(limit), num(bucket["used"])
+        remaining, total, used = panel_overview_credits(left), num(limit), num(bucket["used"])
         if type(limit) is int and limit > 0 and type(left) is int:
             percentage = f"{left / limit:.1%}"
     caution = ""
@@ -3860,15 +3967,20 @@ def panel_upstream_card(quota, stale, path):
     elif bucket is None:
         caution = "<p>官方未返回可显示的套餐额度桶。</p>"
     return f"""<section class="ks-upstream-card" id="quota">
-<div class="ks-section-head"><h2>{panel_icon("database")}上游额度</h2></div>
+<div class="ks-section-head"><h2>{panel_icon("database")}上游额度</h2>
+<div class="ks-upstream-actions">
+<a class="ks-button" href="{path}?view=overview#quota">{panel_icon("reload")}刷新</a>
+<button type="button" aria-haspopup="dialog" aria-controls="ks-manage-upstream" data-upstream-open>管理上游</button></div></div>
 <p class="ks-upstream-label">{html.escape(panel_bucket_name(bucket["name"])) if bucket else "Step Plan"}</p>
 <div class="ks-upstream-balance">{percentage} <small>剩余</small></div>
 <p><strong>{remaining}</strong> Credits<br>重置时间：{expire}</p>{caution}
-<div class="ks-upstream-actions">
-<a class="ks-button" href="{path}?view=overview#quota">{panel_icon("reload")}刷新</a>
-<button type="button" aria-haspopup="dialog" aria-controls="ks-manage-upstream" data-upstream-open>管理上游</button></div>
-<details class="ks-upstream-detail"><summary>额度明细</summary>
-<p>总额 {total} Credits<br>已用 {used} Credits<br>最近成功检查：{quote_time}<br>查询耗时：{num(q.get("latency_ms") if q else None)} ms</p></details></section>"""
+<dl class="ks-upstream-facts">
+<dt>剩余额度</dt><dd>{num(bucket["remaining"]) if bucket else "—"} Credits</dd>
+<dt>总额</dt><dd>{total} Credits</dd>
+<dt>已用</dt><dd>{used} Credits</dd>
+<dt>最近成功检查</dt><dd>{quote_time}</dd>
+<dt>查询耗时</dt><dd>{num(q.get("latency_ms") if q else None)} ms</dd>
+</dl></section>"""
 
 
 def panel_upstream_script(nonce):
@@ -3937,7 +4049,6 @@ def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflig
         checked_at = datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
         test_html = (f"<p><strong>连通成功</strong> · 检测时间：{checked_at}"
                      f" · 耗时 {test_result['latency_ms']:,} ms</p>{buckets_html}")
-    member_count = len(data["members"])
     settled_total = sum(m["consumed"] for m in data["members"])
     held_total = sum(m["held_unknown"] for m in data["members"])
     inflight_reserved = sum(m["inflight"] for m in data["members"])
@@ -3996,16 +4107,13 @@ aria-labelledby="ks-manage-upstream-title" data-auto-open="{int(open_upstream)}"
         title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
         content = panel_connection()
     else:
-        title, description = "KivaStep 正式网关管理台", "查看成员预算、模型调用和 API 接入信息。"
+        title, description = "数据看板", "KivaStep · 正式网关"
         header_status = quota_badge
-        content = f"""<div class="ks-kpis" id="ks-kpis">
-{panel_metric(panel_icon("users"), "成员总数", member_count)}
-{panel_metric(panel_icon("database"), "本月已结算", f"{settled_total:,}", "Credits")}
-{panel_metric(panel_icon("clock"), "待核对 / 在途", f"{held_total:,} / {inflight_reserved:,}", "Credits", tone="blue")}
-{panel_metric(panel_icon("layers"), "全局在途", f"{global_live} / 8")}
-</div>
+        metrics = data.get("overview_metrics", {})
+        content = f"""{panel_overview_cards(metrics, settled_total, held_total, inflight_reserved, global_live)}
 <div class="ks-overview-grid ks-admin-overview-grid">
-{render_model_analytics(data.get("model_usage"))}
+<div class="ks-design-left">{render_model_analytics(data.get("model_usage"))}
+{panel_model_performance(metrics.get("performance", ()))}</div>
 <aside class="ks-overview-aside" aria-label="接入与上游">{panel_api_preview(panel_path, anthropic=True)}
 {panel_upstream_card(quota, stale_quota, panel_path)}</aside>
 </div>{key_html}"""

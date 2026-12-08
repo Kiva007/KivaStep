@@ -27,4 +27,4 @@ jobs:
       - name: Run repository-root tests (mock upstream)
         run: |
           git rev-parse HEAD
-          python -m unittest -v test_messages_terminal_usage test_stepfun_adapter test_budget_reservation
+          python -m unittest -v test_panel_dashboard test_messages_terminal_usage test_stepfun_adapter test_budget_reservation
