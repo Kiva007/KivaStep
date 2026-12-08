@@ -1,0 +1,748 @@
+"""B1 local ledger. A debit is never inferred from missing or partial usage.
+
+Account model (2026-12-04): a member logs into the panel with a registered
+login + password (pbkdf2-hashed, salted). API Keys are separate: one member
+may hold many Keys, each stored only as its SHA-256 hash, shown in plaintext
+exactly once at creation. Budget and concurrency limit are shared across
+all Keys of one member.
+"""
+import hashlib
+import hmac
+import re
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# Monthly budget periods and daily chart days are Beijing time
+# (Asia/Shanghai, UTC+8): the budget resets at Beijing midnight.
+# requests.at stays UTC in storage; only the period/day derivation converts.
+BEIJING = ZoneInfo("Asia/Shanghai")
+
+INT_MAX_BUDGET = 10**12
+MAX_CONCURRENCY = 8
+DEFAULT_CONCURRENCY = 8
+PBKDF2_ITERATIONS = 200_000
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def month():
+    return datetime.now(BEIJING).strftime("%Y-%m")
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password, stored):
+    try:
+        algo, iters, salt_hex, hash_hex = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                 bytes.fromhex(salt_hex), int(iters))
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+class Rejected(Exception):
+    def __init__(self, code, error):
+        self.code, self.error = code, error
+
+
+class Ledger:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self.connection(write=True) as db:
+            # Resolving startup holds is deliberately conservative. Use only one
+            # gateway process per database (an OS lock is acquired before init).
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS members (
+              id TEXT PRIMARY KEY, name TEXT NOT NULL, budget INT NOT NULL CHECK(budget >= 0),
+              enabled INT NOT NULL CHECK(enabled IN (0,1)), key_hash TEXT NOT NULL UNIQUE,
+              deleted INT NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS member_keys (
+              id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id),
+              key_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL DEFAULT '',
+              enabled INT NOT NULL CHECK(enabled IN (0,1)), created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS requests (
+              id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id),
+              period TEXT NOT NULL, model TEXT NOT NULL, reserved INT NOT NULL,
+              consumed INT, status TEXT NOT NULL CHECK(status IN ('inflight','settled','unknown','released')),
+              at TEXT NOT NULL,
+              prompt_tokens INT, completion_tokens INT, latency_ms INT, credits REAL);
+            -- Optional metadata kept separately so older gateway versions
+            -- can still write to requests when rolling back the application.
+            CREATE TABLE IF NOT EXISTS request_cache (
+              request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+              cached_input_tokens INTEGER NOT NULL CHECK(cached_input_tokens >= 0));
+            CREATE INDEX IF NOT EXISTS requests_member_period ON requests(member_id, period);
+            CREATE TABLE IF NOT EXISTS audit (at TEXT NOT NULL, action TEXT NOT NULL, member_id TEXT NOT NULL);
+            -- Desensitized SSE frame observation (Dot 2026-12-05): one row
+            -- per frame of an observed stream (me + step-5 chat only), plus
+            -- a summary row (frame_no 0, kind 'summary') carrying the
+            -- totals: usage_total = logical frames, usage_input = text
+            -- frames, usage_output = usage frames, usage_cached = 1 when
+            -- [DONE] arrived, prev_input = text frames dropped by the
+            -- cap, conflict_code = distinct codes seen. Frame numbers,
+            -- event kinds, usage numbers and conflict codes only — never
+            -- prompt/output text or Keys.
+            CREATE TABLE IF NOT EXISTS frame_observations (
+              request_id TEXT NOT NULL REFERENCES requests(id),
+              frame_no INTEGER NOT NULL,
+              kind TEXT NOT NULL,
+              usage_input INTEGER, usage_output INTEGER, usage_total INTEGER,
+              usage_cached INTEGER, prev_input INTEGER, prev_output INTEGER,
+              prev_cached INTEGER, conflict_code TEXT, resp_id TEXT, model TEXT,
+              observed_at_ms INTEGER NOT NULL,
+              PRIMARY KEY (request_id, frame_no));
+            CREATE INDEX IF NOT EXISTS frame_obs_request ON frame_observations(request_id);
+            """)
+            # Migration for databases created before the per-request breakdown
+            # columns existed: add them without touching existing rows.
+            have = {r[1] for r in db.execute("PRAGMA table_info(requests)")}
+            for col, ddl in (("prompt_tokens", "INT"), ("completion_tokens", "INT"),
+                             ("latency_ms", "INT"), ("credits", "REAL"),
+                             ("key_mask", "TEXT"), ("ttft_ms", "INT"),
+                             ("cache_creation_tokens", "INT"),
+                             ("settle_reason", "TEXT"),
+                             ("upstream_request_id", "TEXT"),
+                             # Cut-stream billing probe (2026-12-05, temporary):
+                             # per-request bucket snapshots around one upstream
+                             # call. Observability only; never feeds admission
+                             # or settlement.
+                             ("probe_pre_remaining", "INT"),
+                             ("probe_post_remaining", "INT"),
+                             ("probe_pre_observed_at_ms", "INT"),
+                             ("probe_post_observed_at_ms", "INT"),
+                             ("probe_delta", "INT"),
+                             ("probe_other_credits", "REAL"),
+                             ("probe_status", "TEXT")):
+                if col not in have:
+                    db.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
+            # Account-model migration (2026-12-04): login + salted password
+            # hash + per-member concurrency limit on members; one row per
+            # member in member_keys for the pre-existing single Key, so old
+            # Keys keep working with unchanged ownership.
+            mhave = {r[1] for r in db.execute("PRAGMA table_info(members)")}
+            if "login" not in mhave:
+                # SQLite cannot ADD COLUMN with UNIQUE; use a plain column
+                # plus a unique index (NULL logins stay allowed, and a
+                # UNIQUE index permits multiple NULLs).
+                db.execute("ALTER TABLE members ADD COLUMN login TEXT")
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS members_login_unique ON members(login)")
+            if "password_hash" not in mhave:
+                db.execute("ALTER TABLE members ADD COLUMN password_hash TEXT")
+            if "concurrency_limit" not in mhave:
+                db.execute("ALTER TABLE members ADD COLUMN concurrency_limit INT NOT NULL DEFAULT 8 "
+                           "CHECK(concurrency_limit >= 1 AND concurrency_limit <= 8)")
+            # Tombstone migration (2026-12-05): deleting a member keeps
+            # the row (deleted=1) so past call records keep their
+            # original name; only the tag '已删除成员' marks them.
+            if "deleted" not in mhave:
+                db.execute("ALTER TABLE members ADD COLUMN deleted INT NOT NULL DEFAULT 0")
+            # Initial-Key deletion marker (2026-12-05): a member that
+            # deleted its initial Key must never get it back. members
+            # .key_hash is NOT NULL, so it cannot be cleared on delete;
+            # instead delete_key() sets this flag, and the backfill below
+            # skips flagged members. A member that never had its initial
+            # Key backfilled and one that deleted it look identical
+            # (key_hash present, no row for it) — the flag is what tells
+            # them apart.
+            if "initial_key_deleted" not in mhave:
+                db.execute("ALTER TABLE members ADD COLUMN initial_key_deleted INT NOT NULL DEFAULT 0")
+            # One-time migration (2026-12-05, Dot): clean up rows the old
+            # backfill already resurrected, and flag members whose initial
+            # Key is already gone. Runs exactly once, guarded by a marker
+            # row; a second start is a no-op. Deleted members are left
+            # alone: their legacy rows are disabled, cannot authenticate,
+            # and deleting them would drop the key-name source of their
+            # old call records.
+            db.execute("""CREATE TABLE IF NOT EXISTS applied_migrations (
+                          name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)""")
+            if not db.execute("SELECT 1 FROM applied_migrations WHERE name=?",
+                              ("initial_key_resurrection_cleanup_20261205",)).fetchone():
+                # (i) Resurrected legacy rows of live members: a legacy-id
+                # row can only be created by the backfill, so one created
+                # after a delete_key audit for the same member is a row
+                # that came back after being deleted. The legacy-id filter
+                # keeps rotated live Keys (random ids) out of this.
+                resurrected = db.execute("""SELECT k.member_id FROM member_keys k
+                    JOIN members m ON m.id = k.member_id
+                    WHERE m.deleted=0 AND k.id='legacy-' || k.member_id
+                    AND k.key_hash=m.key_hash
+                    AND EXISTS (SELECT 1 FROM audit a WHERE a.member_id=k.member_id
+                                AND a.action='delete_key' AND a.at < k.created_at)""").fetchall()
+                for (mid,) in resurrected:
+                    db.execute("DELETE FROM member_keys WHERE id='legacy-' || ?", (mid,))
+                    db.execute("UPDATE members SET initial_key_deleted=1 WHERE id=?", (mid,))
+                # (ii) Live members with no row for their key_hash and a
+                # delete_key audit: the initial Key is already gone, so
+                # the backfill below must not bring it back.
+                gone = db.execute("""SELECT m.id FROM members m WHERE m.deleted=0
+                    AND NOT EXISTS (SELECT 1 FROM member_keys k WHERE k.member_id=m.id
+                                    AND k.key_hash=m.key_hash)
+                    AND EXISTS (SELECT 1 FROM audit a WHERE a.member_id=m.id
+                                AND a.action='delete_key')""").fetchall()
+                for (mid,) in gone:
+                    db.execute("UPDATE members SET initial_key_deleted=1 WHERE id=?", (mid,))
+                db.execute("INSERT INTO applied_migrations VALUES (?,?)",
+                           ("initial_key_resurrection_cleanup_20261205", now()))
+            # Legacy-Key backfill (account model, 2026-12-04): one row per
+            # member for the pre-existing single Key, so old Keys keep
+            # working. Soft-deleted members (deleted=1) are excluded, so a
+            # deleted initial Key is not resurrected on restart (2026-12-05
+            # legacy fix); members flagged initial_key_deleted=1 are
+            # excluded too, so a live member that deleted its initial Key
+            # never gets it back (2026-12-05 live-member fix).
+            db.execute("""INSERT OR IGNORE INTO member_keys (id, member_id, key_hash, label, enabled, created_at)
+                          SELECT 'legacy-' || id, id, key_hash, '初始 Key', enabled, ? FROM members WHERE deleted=0 AND initial_key_deleted=0""",
+                       (now(),))
+            db.execute("UPDATE requests SET status='unknown' WHERE status='inflight'")
+
+    @contextmanager
+    def connection(self, write=False):
+        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+            if db.in_transaction:
+                db.commit()
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def authenticate(self, token):
+        """API-Key auth: token must be a live Key of an enabled member.
+        Only the hash is ever compared; plaintext is never stored."""
+        if not token.startswith("ksm_") or len(token) > 80:
+            raise Rejected(401, "invalid_member_key")
+        with self.connection() as db:
+            member = db.execute("""SELECT m.id FROM members m JOIN member_keys k
+                ON k.member_id = m.id WHERE k.key_hash=? AND k.enabled=1 AND m.enabled=1
+                AND m.deleted=0""",
+                (digest(token),)).fetchone()
+        if not member:
+            raise Rejected(401, "invalid_member_key")
+        return member["id"]
+
+    def authenticate_member(self, login, password):
+        """Panel login: registered login + member password. A Key can never
+        log into the panel. Returns the member id, else raises 401."""
+        if not login or not password or len(login) > 64 or len(password) > 128:
+            raise Rejected(401, "member_login_required")
+        with self.connection() as db:
+            row = db.execute("SELECT id, enabled, deleted, password_hash FROM members WHERE login=?",
+                             (login,)).fetchone()
+        if not row or row["enabled"] != 1 or row["deleted"] or not row["password_hash"]:
+            raise Rejected(401, "member_login_required")
+        if not verify_password(password, row["password_hash"]):
+            raise Rejected(401, "member_login_required")
+        return row["id"]
+
+    def get_member(self, member_id):
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM members WHERE id=?", (member_id,)).fetchone()
+        return dict(row) if row else None
+
+    def _new_key(self, db, member_id, label):
+        token = "ksm_" + secrets.token_urlsafe(32)
+        db.execute("INSERT INTO member_keys VALUES (?,?,?,?,?,?)",
+                   (secrets.token_hex(8), member_id, digest(token), label, 1, now()))
+        return token
+
+    def create(self, name, budget, login=None, password=None, concurrency_limit=DEFAULT_CONCURRENCY):
+        if concurrency_limit is None:
+            concurrency_limit = DEFAULT_CONCURRENCY
+        if type(concurrency_limit) is not int or not 1 <= concurrency_limit <= MAX_CONCURRENCY:
+            raise Rejected(400, "invalid_concurrency_limit")
+        if login is not None and (login.lower() == "admin" or not login):
+            raise Rejected(400, "invalid_login")
+        if (login is None) != (password is None):
+            raise Rejected(400, "login_and_password_required")
+        if password is not None and not 8 <= len(password) <= 128:
+            raise Rejected(400, "invalid_password")
+        member_id = secrets.token_hex(8)
+        with self.connection(write=True) as db:
+            if login is not None:
+                clash = db.execute("SELECT id FROM members WHERE login=?", (login,)).fetchone()
+                if clash:
+                    raise Rejected(400, "login_taken")
+            token = "ksm_" + secrets.token_urlsafe(32)
+            db.execute("""INSERT INTO members
+                (id,name,budget,enabled,key_hash,login,password_hash,concurrency_limit,deleted)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                       (member_id, name, budget, 1, digest(token), login,
+                        hash_password(password) if password else None, concurrency_limit, 0))
+            db.execute("INSERT INTO member_keys VALUES (?,?,?,?,?,?)",
+                       (secrets.token_hex(8), member_id, digest(token), "初始 Key", 1, now()))
+            db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "create", member_id))
+        return member_id, token
+
+    def set_login(self, member_id, login, password):
+        """Admin fills in (or resets) a member's panel login + password.
+        Used for pre-existing members created before the account model."""
+        if not login or login.lower() == "admin" or len(login) > 64:
+            raise Rejected(400, "invalid_login")
+        if not password or not 8 <= len(password) <= 128:
+            raise Rejected(400, "invalid_password")
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT id, deleted FROM members WHERE id=?", (member_id,)).fetchone()
+            if not row or row["deleted"]:
+                raise Rejected(404, "member_not_found")
+            clash = db.execute("SELECT id FROM members WHERE login=? AND id!=?",
+                               (login, member_id)).fetchone()
+            if clash:
+                raise Rejected(400, "login_taken")
+            db.execute("UPDATE members SET login=?, password_hash=? WHERE id=?",
+                       (login, hash_password(password), member_id))
+            db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "set_login", member_id))
+
+    def create_key(self, member_id, label=""):
+        """Member (self-service) or admin creates one more Key for a member.
+        A name is required (1-64 chars after trimming). Plaintext is
+        returned exactly once, only here; only the hash is stored."""
+        label = (label or "").strip()
+        if not 1 <= len(label) <= 64:
+            raise Rejected(400, "invalid_key_name")
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT id, enabled, deleted FROM members WHERE id=?", (member_id,)).fetchone()
+            if not row:
+                raise Rejected(404, "member_not_found")
+            if row["deleted"]:
+                raise Rejected(404, "member_not_found")
+            if row["enabled"] != 1:
+                raise Rejected(403, "member_disabled")
+            token = self._new_key(db, member_id, label)
+            db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "create_key", member_id))
+        return token
+
+    def list_keys(self, member_id=None, sort="created", direction="asc"):
+        """Keys, sortable. sort in {member, created, status}; direction
+        in {asc, desc}. Defaults keep the historical order (created ASC)."""
+        d = "DESC" if direction == "desc" else "ASC"
+        order = {
+            "member": f"m.name {d}, k.created_at, k.id",
+            "created": f"k.created_at {d}, k.id",
+            "status": f"k.enabled {d}, k.created_at, k.id",
+        }.get(sort, "k.created_at ASC, k.id")
+        with self.connection() as db:
+            rows = db.execute(f"""SELECT k.id, k.member_id, m.name AS member_name,
+                k.label, k.enabled, k.created_at, substr(k.key_hash, 1, 8) AS key_prefix
+                FROM member_keys k JOIN members m ON m.id = k.member_id
+                WHERE (? IS NULL OR k.member_id=?) ORDER BY {order}""",
+                (member_id, member_id)).fetchall()
+        return [dict(r) for r in rows]
+
+    def revoke_key(self, key_id, member_id=None):
+        """Disable one Key (admin: any member's; member: only their own).
+        The Key stops working for API calls immediately."""
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT member_id, enabled FROM member_keys WHERE id=?",
+                             (key_id,)).fetchone()
+            if not row:
+                raise Rejected(404, "key_not_found")
+            if member_id is not None and row["member_id"] != member_id:
+                raise Rejected(403, "key_not_owned")
+            if row["enabled"] == 1:
+                db.execute("UPDATE member_keys SET enabled=0 WHERE id=?", (key_id,))
+                db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "revoke_key", row["member_id"]))
+        return True
+
+    def delete_key(self, key_id, member_id=None):
+        """Hard-delete one Key row (admin: any member's; member: only
+        their own). The Key stops working for API calls immediately and
+        disappears from the Key tables. Call history is untouched: it is
+        booked per member, not per Key, and requests carry no reference
+        to member_keys. Revoked Keys can be deleted, live ones too
+        (delete implies revoke). Deleting the initial Key also sets
+        members.initial_key_deleted, so the startup backfill never
+        resurrects it."""
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT member_id, key_hash FROM member_keys WHERE id=?",
+                             (key_id,)).fetchone()
+            if not row:
+                raise Rejected(404, "key_not_found")
+            if member_id is not None and row["member_id"] != member_id:
+                raise Rejected(403, "key_not_owned")
+            db.execute("DELETE FROM member_keys WHERE id=?", (key_id,))
+            # Deleting the member's initial Key (the row carrying
+            # members.key_hash) must survive restarts: the startup
+            # backfill keys off key_hash and would otherwise insert the
+            # row back. Mark the member so the backfill skips it.
+            mrow = db.execute("SELECT key_hash FROM members WHERE id=?",
+                              (row["member_id"],)).fetchone()
+            if mrow and mrow["key_hash"] == row["key_hash"]:
+                db.execute("UPDATE members SET initial_key_deleted=1 WHERE id=?",
+                           (row["member_id"],))
+            db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "delete_key", row["member_id"]))
+        return True
+
+    def update(self, member_id, *, budget=None, enabled=None, rotate=False, concurrency_limit=None):
+        token = None
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT * FROM members WHERE id=?", (member_id,)).fetchone()
+            if not row or row["deleted"]:
+                raise Rejected(404, "member_not_found")
+            if concurrency_limit is not None and (
+                    type(concurrency_limit) is not int
+                    or not 1 <= concurrency_limit <= MAX_CONCURRENCY):
+                raise Rejected(400, "invalid_concurrency_limit")
+            if rotate:
+                # Rotation revokes every live Key of the member and issues
+                # one fresh Key; old Keys stop working immediately.
+                db.execute("UPDATE member_keys SET enabled=0 WHERE member_id=? AND enabled=1",
+                           (member_id,))
+                token = self._new_key(db, member_id, "轮换 Key")
+            db.execute("UPDATE members SET budget=?,enabled=?,key_hash=?,concurrency_limit=? WHERE id=?", (
+                row["budget"] if budget is None else budget, row["enabled"] if enabled is None else enabled,
+                row["key_hash"] if token is None else digest(token),
+                row["concurrency_limit"] if concurrency_limit is None else concurrency_limit,
+                member_id))
+            db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "rotate" if rotate else "update", member_id))
+        return token
+
+    def delete_member(self, member_id):
+        """Soft-delete (tombstone) a member. The member row STAYS so past
+        call records keep their original name; summary() marks those
+        rows with a '已删除成员' tag instead of replacing the name.
+        All of the member's Keys are disabled at once, and the member
+        itself is disabled, so API calls 401 and panel login is refused.
+        The member no longer appears in the management list (summary
+        filters deleted rows). Deleting an already-deleted member is a
+        404. The row stays, so no foreign-key juggling is needed and
+        the audit row keeps the deleted member's id."""
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT id, deleted FROM members WHERE id=?", (member_id,)).fetchone()
+            if not row or row["deleted"]:
+                raise Rejected(404, "member_not_found")
+            db.execute("UPDATE member_keys SET enabled=0 WHERE member_id=?", (member_id,))
+            db.execute("UPDATE members SET deleted=1, enabled=0 WHERE id=?", (member_id,))
+            db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "delete_member", member_id))
+
+    def reserve(self, member_id, token, model, amount):
+        request_id, period = secrets.token_hex(16), month()
+        with self.connection(write=True) as db:
+            member = db.execute("""SELECT m.* FROM members m JOIN member_keys k
+                ON k.member_id = m.id WHERE m.id=? AND k.key_hash=? AND k.enabled=1 AND m.enabled=1
+                AND m.deleted=0""",
+                (member_id, digest(token))).fetchone()
+            if not member:
+                raise Rejected(401, "invalid_member_key")
+            occupied = db.execute("""SELECT COALESCE(SUM(CASE
+                WHEN status='settled' THEN consumed WHEN status IN ('inflight','unknown') THEN reserved
+                ELSE 0 END),0) FROM requests WHERE member_id=? AND period=?""", (member_id, period)).fetchone()[0]
+            if occupied + amount > member["budget"]:
+                raise Rejected(429, "member_budget_exhausted")
+            db.execute("""INSERT INTO requests
+                (id,member_id,period,model,reserved,consumed,status,at,
+                 prompt_tokens,completion_tokens,latency_ms,credits,key_mask)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (request_id, member_id, period, model, amount, None, "inflight", now(),
+                        None, None, None, None, digest(token)[:8]))
+        return request_id
+
+    def finish(self, request_id, status, consumed=None, *, prompt_tokens=None,
+               completion_tokens=None, latency_ms=None, credits=None,
+               cached_input_tokens=None, ttft_ms=None, cache_creation_tokens=None,
+               usage_observed=False, settle_reason=None, upstream_request_id=None):
+        if status not in {"settled", "unknown", "released"}:
+            raise ValueError("invalid status")
+        # Desensitized settlement reason: a short fixed code only, never a
+        # prompt, body or Key. Upstream request id is the provider's own
+        # identifier (chatcmpl-... / msg_... / x-request-id), not our Key.
+        if not (isinstance(settle_reason, str)
+                and re.fullmatch(r"[a-z0-9_]{1,64}", settle_reason)):
+            settle_reason = None
+        if not (isinstance(upstream_request_id, str)
+                and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", upstream_request_id)):
+            upstream_request_id = None
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT member_id,reserved,status FROM requests WHERE id=?", (request_id,)).fetchone()
+            if not row or row["status"] != "inflight":
+                return
+            if status == "settled" and (type(consumed) is not int or not 0 <= consumed <= INT_MAX_BUDGET):
+                status, consumed = "unknown", None
+            if status != "settled":
+                # No usage breakdown without a complete upstream usage report,
+                # but the elapsed time is still worth keeping. The one
+                # exception is a fully observed usage that cannot be priced
+                # yet (Messages cache creation): record the numbers, stay
+                # unknown, charge nothing (usage_observed=True).
+                if not usage_observed:
+                    prompt_tokens = completion_tokens = credits = None
+                    cached_input_tokens = None
+                if status == "released":
+                    consumed = None
+            db.execute("""UPDATE requests SET status=?, consumed=?, prompt_tokens=?,
+                completion_tokens=?, latency_ms=?, ttft_ms=?, credits=?,
+                cache_creation_tokens=?, settle_reason=?, upstream_request_id=?
+                WHERE id=? AND status='inflight'""",
+                (status, consumed, prompt_tokens, completion_tokens, latency_ms, ttft_ms,
+                 credits, cache_creation_tokens, settle_reason, upstream_request_id, request_id))
+            if (type(cached_input_tokens) is int
+                    and type(prompt_tokens) is int and 0 <= cached_input_tokens <= prompt_tokens
+                    and (status == "settled" or (status == "unknown" and usage_observed))):
+                db.execute("INSERT INTO request_cache VALUES (?,?)",
+                           (request_id, cached_input_tokens))
+            # The provider has already run the request. Keep the full measured
+            # debit even if it exceeds the hold so future admission sees it.
+            if status == "settled" and consumed > row["reserved"]:
+                db.execute("INSERT INTO audit VALUES (?,?,?)",
+                           (now(), "reservation_overrun", row["member_id"]))
+
+    def record_probe(self, request_id, *, pre_remaining=None, post_remaining=None,
+                     pre_observed_at_ms=None, post_observed_at_ms=None,
+                     delta=None, other_credits=None, status=None):
+        """Cut-stream billing probe: bucket snapshots bracketed around one
+        upstream call. Observability only; never feeds admission or
+        settlement. Only fixed codes and numbers are stored, never a
+        prompt, body or Key."""
+        def _int(v):
+            return v if type(v) is int else None
+        if not (isinstance(other_credits, (int, float)) and other_credits == other_credits):
+            other_credits = None
+        if not (isinstance(status, str) and re.fullmatch(r"[a-z0-9_]{1,64}", status)):
+            status = None
+        with self.connection(write=True) as db:
+            db.execute("""UPDATE requests SET probe_pre_remaining=?, probe_post_remaining=?,
+                probe_pre_observed_at_ms=?, probe_post_observed_at_ms=?, probe_delta=?,
+                probe_other_credits=?, probe_status=? WHERE id=?""",
+                (_int(pre_remaining), _int(post_remaining), _int(pre_observed_at_ms),
+                 _int(post_observed_at_ms), _int(delta), other_credits, status, request_id))
+
+    def record_frame_observations(self, request_id, frames, summary):
+        """Desensitized SSE frame observation for one streaming request
+        (Dot 2026-12-05). Stores frame numbers, event kinds, usage
+        numbers and conflict codes only — never prompt/output text or
+        Keys. Appends one summary row (frame_no 0). Raises on bad
+        input; the gateway swallows failures so observation never
+        breaks settlement."""
+        kinds = {"text", "usage", "done", "error", "invalid"}
+        codes = {"error_event", "invalid_frame", "id_change", "model_change",
+                 "invalid_usage", "usage_rollback", "cached_rollback", "usage_change"}
+        def _int(v):
+            return v if type(v) is int and v >= 0 else None
+        def _code(v):
+            if v is None:
+                return None
+            if not isinstance(v, str):
+                raise ValueError("invalid conflict code")
+            parts = v.split(",")
+            if not parts or any(p not in codes for p in parts):
+                raise ValueError("invalid conflict code")
+            return v
+        def _ident(v):
+            if v is None:
+                return None
+            if not (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", v)):
+                raise ValueError("invalid frame identifier")
+            return v
+        rows = []
+        for f in frames:
+            if f.get("kind") not in kinds:
+                raise ValueError("invalid frame kind")
+            rows.append((request_id, f["frame_no"], f["kind"],
+                         _int(f.get("usage_input")), _int(f.get("usage_output")),
+                         _int(f.get("usage_total")), _int(f.get("usage_cached")),
+                         _int(f.get("prev_input")), _int(f.get("prev_output")),
+                         _int(f.get("prev_cached")), _code(f.get("conflict_code")),
+                         _ident(f.get("resp_id")), _ident(f.get("model")),
+                         _int(f.get("observed_at_ms"))))
+        rows.append((request_id, 0, "summary",
+                     _int(summary.get("text")), _int(summary.get("usage")),
+                     _int(summary.get("frames")), 1 if summary.get("done") else 0,
+                     _int(summary.get("text_skipped")), None, None,
+                     _code(summary.get("conflict")), None, None,
+                     int(datetime.now(timezone.utc).timestamp() * 1000)))
+        with self.connection(write=True) as db:
+            db.executemany("""INSERT INTO frame_observations
+                (request_id, frame_no, kind, usage_input, usage_output, usage_total,
+                 usage_cached, prev_input, prev_output, prev_cached, conflict_code,
+                 resp_id, model, observed_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                rows)
+
+    def settled_credits_in_window(self, start_iso, end_iso, exclude_id):
+        """Sum of settled credits of other requests charged inside the probe
+        window. A request counts only if it started after this request was
+        reserved (rowid bound) and inside [start_iso, end_iso]: the stored
+        `at` has only second precision, so the time window alone would also
+        catch requests that settled before the pre snapshot was taken.
+        Traffic outside the gateway cannot be corrected this way."""
+        with self.connection() as db:
+            row = db.execute("""SELECT COALESCE(SUM(credits),0) FROM requests
+                WHERE status='settled' AND credits IS NOT NULL
+                AND at>=? AND at<=? AND id!=?
+                AND rowid > COALESCE((SELECT rowid FROM requests WHERE id=?), 0)""",
+                (start_iso, end_iso, exclude_id, exclude_id)).fetchone()
+        return float(row[0]) if row else 0.0
+
+    def release(self, request_id):
+        """Release a held 'unknown' request: its reservation stops occupying budget.
+
+        Only unknown requests can be released; settled/released ones are untouched.
+        Returns True when a request was released, False otherwise."""
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT member_id,status FROM requests WHERE id=?", (request_id,)).fetchone()
+            if not row or row["status"] != "unknown":
+                return False
+            db.execute("UPDATE requests SET status='released', consumed=NULL WHERE id=? AND status='unknown'",
+                       (request_id,))
+            db.execute("INSERT INTO audit VALUES (?,?,?)", (now(), "release", row["member_id"]))
+        return True
+
+    def model_usage(self, member_id=None):
+        """Daily usage for the panel, including today and the previous six
+        Beijing days. Grouping is by the Beijing date of requests.at
+        (stored UTC, shifted +8h in SQL); naive at values are UTC."""
+        today = datetime.now(BEIJING).date()
+        days = [(today - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
+        end = (today + timedelta(days=1)).isoformat()
+        member_filter = ""
+        params = (days[0], end)
+        if member_id is not None:
+            member_filter = " AND member_id=?"
+            params += (member_id,)
+        with self.connection() as db:
+            rows = db.execute(f"""SELECT substr(datetime(at, '+8 hours'),1,10) AS day, model, COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN status='settled' THEN consumed END), 0) AS credits
+                FROM requests WHERE datetime(at, '+8 hours')>=? AND datetime(at, '+8 hours')<?{member_filter}
+                GROUP BY substr(datetime(at, '+8 hours'),1,10), model ORDER BY day, model""", params).fetchall()
+        return {"days": days, "rows": [dict(row) for row in rows]}
+
+    def _request_rows(self, db, where, params, limit, offset=0, order="r.rowid DESC"):
+        return [dict(row) for row in db.execute(f"""SELECT r.id,r.member_id,
+            COALESCE(m.name,'已删除成员') AS name,
+            CASE WHEN m.id IS NULL THEN 1 ELSE m.deleted END AS deleted,
+            r.model,r.period,r.reserved,r.consumed,r.status,r.at,r.prompt_tokens,
+            r.completion_tokens,r.latency_ms,r.ttft_ms,r.credits,r.key_mask,c.cached_input_tokens,
+            (SELECT k.label FROM member_keys k WHERE substr(k.key_hash,1,8)=r.key_mask LIMIT 1) AS key_name,
+            r.cache_creation_tokens,r.settle_reason,r.upstream_request_id,
+            CASE WHEN r.status='settled' AND r.consumed > r.reserved THEN 1 ELSE 0 END AS overrun
+            FROM requests r LEFT JOIN members m ON m.id=r.member_id
+            LEFT JOIN request_cache c ON c.request_id=r.id
+            {where} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, limit, offset))]
+
+    def request_history(self, member_id=None, *, model="", page=1, page_size=30,
+                        key=None, sort="time", direction="desc"):
+        """Call history with filters and sorting. key filters by the Key
+        mask prefix (first hex chars of the Key hash, as shown in the
+        panel, e.g. '859ddfea'); sort in {time, latency, credits, ttft,
+        tps}. TPS is derived, not stored: streaming divides output
+        tokens by the post-first-frame seconds, non-streaming (or rows
+        without a first-frame time) by the total seconds.
+        Rows written before key_mask existed have NULL and never match
+        a non-empty key filter."""
+        d = "DESC" if direction == "desc" else "ASC"
+        tps_expr = ("(CASE WHEN r.completion_tokens IS NULL OR r.completion_tokens <= 0 "
+                    "OR r.latency_ms IS NULL OR r.latency_ms <= 0 THEN NULL "
+                    "WHEN r.ttft_ms IS NOT NULL AND r.ttft_ms < r.latency_ms "
+                    "THEN r.completion_tokens * 1000.0 / (r.latency_ms - r.ttft_ms) "
+                    "ELSE r.completion_tokens * 1000.0 / r.latency_ms END)")
+        order = {
+            "time": f"r.at {d}, r.rowid {d}",
+            "latency": f"r.latency_ms {d} NULLS LAST, r.rowid DESC",
+            "credits": f"r.credits {d} NULLS LAST, r.rowid DESC",
+            "ttft": f"r.ttft_ms {d} NULLS LAST, r.rowid DESC",
+            "tps": f"{tps_expr} {d} NULLS LAST, r.rowid DESC",
+        }.get(sort, "r.at DESC, r.rowid DESC")
+        conditions, params = [], []
+        if member_id is not None:
+            conditions.append("r.member_id=?")
+            params.append(member_id)
+        if model:
+            conditions.append("r.model=?")
+            params.append(model)
+        if key:
+            conditions.append("r.key_mask LIKE ?")
+            params.append(key + "%")
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
+        with self.connection() as db:
+            db.execute("BEGIN")
+            total = db.execute(f"SELECT COUNT(*) FROM requests r {where}", params).fetchone()[0]
+            pages = max(1, (total + page_size - 1) // page_size)
+            page = max(1, min(page, pages))
+            offset = (page - 1) * page_size
+            rows = self._request_rows(db, where, params, page_size, offset, order)
+        return {"rows": rows, "total": total, "page": page, "pages": pages,
+                "offset": offset, "model": model, "key": key or "",
+                "sort": sort if sort in {"time", "latency", "credits", "ttft", "tps"} else "time",
+                "dir": "desc" if direction == "desc" else "asc"}
+
+    def member_filter_options(self):
+        """All members (including tombstones) for the logs member filter,
+        so past calls of a deleted member can still be found."""
+        with self.connection() as db:
+            rows = db.execute("SELECT id, name, deleted FROM members ORDER BY name, id").fetchall()
+        return [dict(r) for r in rows]
+
+    def members_sorted(self, sort="name", direction="asc"):
+        """Non-deleted members for the admin table, sortable. sort in
+        {name, budget, consumed, remaining, created}; created is the
+        insertion order (members have no created_at column). Defaults
+        keep the historical order (name ASC)."""
+        d = "DESC" if direction == "desc" else "ASC"
+        period = month()
+        order = {
+            "name": f"m.name {d}, m.id",
+            "budget": f"m.budget {d}, m.name, m.id",
+            "consumed": f"consumed {d}, m.name, m.id",
+            "remaining": f"remaining {d}, m.name, m.id",
+            "created": f"m.rowid {d}, m.name, m.id",
+        }.get(sort, "m.name ASC, m.id")
+        with self.connection() as db:
+            rows = db.execute(f"""SELECT m.id,m.name,m.enabled,m.budget,m.login,
+                CASE WHEN m.password_hash IS NULL THEN 0 ELSE 1 END AS has_login,
+                m.concurrency_limit,
+                COALESCE(SUM(CASE WHEN r.status='settled' THEN r.consumed ELSE 0 END),0) consumed,
+                COALESCE(SUM(CASE WHEN r.status='unknown' THEN r.reserved ELSE 0 END),0) held_unknown,
+                COALESCE(SUM(CASE WHEN r.status='inflight' THEN r.reserved ELSE 0 END),0) inflight,
+                COALESCE(SUM(CASE WHEN r.status='settled' THEN r.credits ELSE 0 END),0) credits_consumed,
+                SUM(CASE WHEN r.status='settled' THEN 1 ELSE 0 END) settled_count,
+                SUM(CASE WHEN r.status='unknown' THEN 1 ELSE 0 END) unknown_count,
+                MAX(0, m.budget - COALESCE(SUM(CASE WHEN r.status='settled' THEN r.consumed ELSE 0 END),0)
+                    - COALESCE(SUM(CASE WHEN r.status='unknown' THEN r.reserved ELSE 0 END),0)
+                    - COALESCE(SUM(CASE WHEN r.status='inflight' THEN r.reserved ELSE 0 END),0)) AS remaining
+              FROM members m LEFT JOIN requests r ON m.id=r.member_id AND r.period=?
+                WHERE m.deleted=0 GROUP BY m.id ORDER BY {order}""", (period,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def summary(self, member_id=None, *, include_recent=True):
+        period = month()
+        with self.connection() as db:
+            members = [dict(r) for r in db.execute("""SELECT m.id,m.name,m.enabled,m.budget,m.login,
+                CASE WHEN m.password_hash IS NULL THEN 0 ELSE 1 END AS has_login,
+                m.concurrency_limit,
+                COALESCE(SUM(CASE WHEN r.status='settled' THEN r.consumed ELSE 0 END),0) consumed,
+                COALESCE(SUM(CASE WHEN r.status='unknown' THEN r.reserved ELSE 0 END),0) held_unknown,
+                COALESCE(SUM(CASE WHEN r.status='inflight' THEN r.reserved ELSE 0 END),0) inflight,
+                COALESCE(SUM(CASE WHEN r.status='settled' THEN r.credits ELSE 0 END),0) credits_consumed,
+                SUM(CASE WHEN r.status='settled' THEN 1 ELSE 0 END) settled_count,
+                SUM(CASE WHEN r.status='unknown' THEN 1 ELSE 0 END) unknown_count
+              FROM members m LEFT JOIN requests r ON m.id=r.member_id AND r.period=?
+                WHERE m.deleted=0 AND (? IS NULL OR m.id=?) GROUP BY m.id ORDER BY m.name, m.id""",
+                (period, member_id, member_id))]
+            requests = self._request_rows(db, "WHERE (? IS NULL OR r.member_id=?)",
+                                          (member_id, member_id), 30) if include_recent else []
+            keys = self.list_keys(member_id)
+        return {"period": period, "unit": "credits", "members": members,
+                "recent": requests, "keys": keys}

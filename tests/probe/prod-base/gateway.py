@@ -1,0 +1,2627 @@
+"""KivaStep 正式网关：真实 StepFun 上游 + 成员预算账本 + 管理面板。
+
+B1 的壳 + B2 r3 真实上游适配器。成员请求走官方 Step Plan 聊天接口，
+按官方价目精算 Credits；断流、缺 usage 或 usage 冲突时留待核对，不猜扣费。
+与生产中转、B1 模拟网关并行，不共用状态库，不改 B1 的任何文件。
+"""
+import argparse
+import base64
+import binascii
+import fcntl
+import hashlib
+import hmac
+import html
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+from types import MappingProxyType
+
+from ledger import INT_MAX_BUDGET, Ledger, Rejected
+from messages_usage import MessagesObservation
+from model_catalog_view import render_model_catalog
+from panel_analytics import render_model_analytics
+from stepfun_adapter import PLAN_PRICES, PEAK_MODELS, Observation, StepPlan, bucket_delta, quota_snapshot, quote, tokens
+
+MODELS = tuple(PLAN_PRICES)
+# Messages (native Anthropic protocol, Step Plan only): first batch.
+MESSAGES_MODELS = ("step-5", "step-3.7-flash")
+BUDGET_UNITS = {"K": 1_000, "M": 1_000_000}
+MAX_BODY = 65536
+MAX_CHAT_BODY = 16 * 1024 * 1024
+STOP = "[DONE]"
+
+
+class _DownstreamWriteError(Exception):
+    """Socket error while writing to the client; never an upstream failure.
+    Lets the handlers tell a client disconnect apart from an upstream
+    read failure, which otherwise raise the same OSError types."""
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+# Credits 按 B2 r3 的官方价目精算（stepfun_adapter.PLAN_PRICES）。
+# quote() 在横跨峰谷边界或超长调用时返回 None，此时用 2 倍上限按同一价目表
+# 手工精算，不猜价格。返回 Decimal 字符串（Credits），或 None（无法计价）。
+def credits_for(model, counts, start, end):
+    if counts is None:
+        return None
+    value = quote(model, counts, start, end, "standard")
+    if value is not None:
+        return value
+    price = PLAN_PRICES.get(model)
+    if price is None:
+        return None
+    uncached, cached, output = (Decimal(p) for p in price)
+    hit = counts["cached_input"] or 0
+    with localcontext() as ctx:
+        ctx.prec = 64
+        total = 2 * ((counts["input"] - hit) * uncached + hit * cached
+                     + counts["output"] * output)
+    return format(total, "f")
+
+
+# For media, use the model's full context as a conservative input hold.
+# Unlike text, neither the URL length nor the Base64 length bounds visual tokens.
+MEDIA_CONTEXT = {
+    "step-5": 1_048_576,
+    "step-5-preview": 1_048_576,
+    "step-3.7-flash": 262_144,
+}
+MEDIA_TYPES = {"image_url", "video_url"}
+
+# Per-request admission hold cap (owner decision 2026-12-05): the hold is
+# capped at 100,000 Credits however large the worst-case estimate is.
+# Forwarding (max_tokens) and settlement (actual usage, full booking with a
+# reservation_overrun audit entry when it exceeds the hold) are unchanged.
+MAX_HOLD_CREDITS = 100_000
+
+
+def reserve_credits(model, req, limit):
+    """Conservative admission estimate, not a provider token count."""
+    if limit != req.get("max_tokens"):
+        raise ValueError("reservation must use the forwarded output cap")
+    messages = req["messages"]
+    has_media = False
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    raise Rejected(400, "invalid_content_part")
+                kind = part["type"]
+                if kind in MEDIA_TYPES:
+                    has_media = True
+                elif kind != "text":
+                    raise Rejected(400, "unpriced_content_type")
+
+    if has_media:
+        if model not in MEDIA_CONTEXT:
+            raise Rejected(400, "media_budget_unsupported")
+        input_est = MEDIA_CONTEXT[model]
+    else:
+        # Count tool schemas, response format and other fields in addition to
+        # messages. Use the adapter's JSON encoding plus a templating margin.
+        wire_bytes = len(json.dumps(req, allow_nan=False, separators=(",", ":")).encode())
+        input_est = wire_bytes + 64 + 16 * (len(messages) + len(req.get("tools", [])))
+    uncached, _, output = (Decimal(p) for p in PLAN_PRICES[model])
+    with localcontext() as ctx:
+        ctx.prec = 64
+        estimate = (input_est * uncached + limit * output) * (2 if model in PEAK_MODELS else 1)
+    return max(1, min(math.ceil(estimate), MAX_HOLD_CREDITS))
+
+
+def reserve_messages_credits(model, req, limit):
+    """Conservative admission estimate for Messages, same math as chat.
+
+    Content blocks are Anthropic-shaped: image/video blocks reserve the
+    model's full context (neither URL nor Base64 length bounds visual
+    tokens); every other block type (text, tool_use, tool_result, ...) is
+    priced in through the whole-package byte count, so unknown future
+    block types are accepted rather than falsely rejected — the byte
+    proxy already covers their cost. Both first-batch models are in
+    MEDIA_CONTEXT; the media check stays for safety."""
+    if limit != req.get("max_tokens"):
+        raise ValueError("reservation must use the forwarded output cap")
+    messages = req["messages"]
+    has_media = False
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    raise Rejected(400, "invalid_content_part")
+                if part["type"] in {"image", "video"}:
+                    has_media = True
+    if has_media:
+        if model not in MEDIA_CONTEXT:
+            raise Rejected(400, "media_budget_unsupported")
+        input_est = MEDIA_CONTEXT[model]
+    else:
+        wire_bytes = len(json.dumps(req, allow_nan=False, separators=(",", ":")).encode())
+        input_est = wire_bytes + 64 + 16 * (len(messages) + len(req.get("tools", [])))
+    uncached, _, output = (Decimal(p) for p in PLAN_PRICES[model])
+    with localcontext() as ctx:
+        ctx.prec = 64
+        estimate = (input_est * uncached + limit * output) * (2 if model in PEAK_MODELS else 1)
+    return max(1, min(math.ceil(estimate), MAX_HOLD_CREDITS))
+
+
+MAX_REPLY = 1024 * 1024
+MAX_EVENT = 65536
+MAX_STREAM = 4 * MAX_REPLY
+# Only populate with confirmed limits for the official Step Plan endpoint.
+# Self-hosted checkpoint limits and context lengths are not API output caps.
+def parse_output_limits(raw):
+    value = json.loads(raw)
+    if not isinstance(value, dict) or any(
+        model not in MODELS or type(cap) is not int or not 1 <= cap <= INT_MAX_BUDGET
+        for model, cap in value.items()
+    ):
+        raise ValueError("expected a JSON object of Step Plan models and positive output caps")
+    return value
+
+# Global concurrency cap: the official account holds a single Pro
+# subscription, so the whole gateway may never have more than 8 requests
+# in flight at once, whatever the per-member limits say.
+GLOBAL_MAX_CONCURRENCY = 8
+
+# Public panel origin (Dot 02:22): on the public path Nginx forwards the
+# browser's Origin untouched and overwrites X-Forwarded-Host with the
+# public host, so only this exact origin is accepted there.
+PUBLIC_HOST = "api.kivaspace.com"
+PUBLIC_ORIGIN = "https://" + PUBLIC_HOST
+PUBLIC_STEP_PLAN = PUBLIC_ORIGIN + "/step_plan"
+PANEL_SHARED_LINKS = (("keys", "key", "API Key"), ("logs", "list", "使用日志"),
+                      ("connection", "layers", "接入与模型"))
+PANEL_MEMBER_LINKS = (("overview", "home", "数据看板"), *PANEL_SHARED_LINKS)
+PANEL_ADMIN_LINKS = (PANEL_MEMBER_LINKS[0], ("members", "users", "成员与预算"),
+                     *PANEL_SHARED_LINKS, ("upstream", "database", "上游设置"))
+MODEL_CATALOG = (
+    ("step-3.7-flash", "对话",
+     "输入 1.35 / 缓存 0.27 / 输出 8.1 元/百万 tokens<br>≈ 1.35 / 0.27 / 8.1 Credits/token",
+     "上下文 256K · 文本/图片/视频"),
+    ("step-router-v1", "模型路由", "按命中引擎计费（无独立定价）",
+     "上下文 1M / 256K（随命中引擎）· 智能路由：Preview 决策 / 3.7 执行，仅 Step Plan 通道"),
+    ("stepaudio-2.5-chat", "语音对话",
+     "输入 13.00 / 缓存 3.00 / 输出 32.00 元/百万 tokens<br>≈ 13 / 3 / 32 Credits/token",
+     "语音对话"),
+    ("stepaudio-2.5-tts", "语音合成", "580 元/百万字符<br>≈ 580 Credits/字符", "语音合成"),
+    ("stepaudio-2.5-asr", "语音识别", "0.45 元/小时<br>≈ 450,000 Credits/小时", "语音识别"),
+    ("stepaudio-2.5-realtime", "实时语音",
+     "输入 13.00 / 缓存 3.00 / 输出 90.00 元/百万 tokens<br>≈ 13 / 3 / 90 Credits/token",
+     "实时语音"),
+    ("step-3.5-flash-2603", "对话",
+     "输入 0.7 / 缓存 0.14 / 输出 2.1 元/百万 tokens<br>≈ 0.7 / 0.14 / 2.1 Credits/token",
+     "上下文 256K · 纯文本"),
+    ("step-3.5-flash", "对话",
+     "输入 0.7 / 缓存 0.14 / 输出 2.1 元/百万 tokens<br>≈ 0.7 / 0.14 / 2.1 Credits/token",
+     "上下文 256K · 纯文本"),
+    ("step-5", "对话",
+     "输入 7 / 缓存 0.70 / 输出 20 元/百万 tokens<br>≈ 7 / 0.70 / 20 Credits/token；峰时 ×2：14 / 1.4 / 40",
+     "上下文 1M · 最大输出 64K · 文本/图片/视频"),
+    ("step-5-preview", "对话",
+     "输入 7 / 缓存 0.70 / 输出 20 元/百万 tokens<br>≈ 7 / 0.70 / 20 Credits/token；峰时 ×2：14 / 1.4 / 40",
+     "上下文 1M · 最大输出 64K · 文本/图片/视频"),
+)
+
+
+class ConcurrencyLimiter:
+    """In-memory in-flight counters, per member and gateway-wide.
+
+    try_acquire() is checked BEFORE any budget reservation, so a rejected
+    request never touches the ledger or the upstream. Every successful
+    acquire must be paired with exactly one release() in a finally block;
+    release() is defensive against double-release and unknown members."""
+
+    def __init__(self, global_max=GLOBAL_MAX_CONCURRENCY):
+        self.global_max = global_max
+        self._lock = threading.Lock()
+        self._per_member = {}
+        self._global = 0
+
+    def try_acquire(self, member_id, member_limit):
+        with self._lock:
+            if self._global >= self.global_max:
+                return False
+            if self._per_member.get(member_id, 0) >= member_limit:
+                return False
+            self._per_member[member_id] = self._per_member.get(member_id, 0) + 1
+            self._global += 1
+            return True
+
+    def release(self, member_id):
+        with self._lock:
+            cur = self._per_member.get(member_id, 0)
+            if cur > 0:
+                if cur == 1:
+                    del self._per_member[member_id]
+                else:
+                    self._per_member[member_id] = cur - 1
+                if self._global > 0:
+                    self._global -= 1
+            # Unknown member or double release: no-op, never drive the
+            # global counter negative.
+
+    def counts(self):
+        with self._lock:
+            return {"global": self._global, "per_member": dict(self._per_member)}
+
+    def counts_for(self, member_id):
+        with self._lock:
+            return self._per_member.get(member_id, 0)
+
+# Official upstream key: stored ONLY in this file (0600), never in SQLite,
+# never logged, never returned whole in any response. It is used for real
+# member chat traffic to StepFun and for the connectivity test below.
+UPSTREAM_KEY_FILE = Path("/etc/kivastep-prod/stepfun.key")
+UPSTREAM_USAGE_URL = "https://api.stepfun.com/step_plan/v1/usage"
+UPSTREAM_TIMEOUT = 15
+# Cut-stream billing probe (temporary, 2026-12-05): when this is set to a
+# member id, that member's chat/Messages requests are bracketed by two
+# upstream usage snapshots (pre-forward, post-stream) so the bucket delta
+# of one request can be measured. Observability only: it never feeds
+# admission or settlement, and other members are unaffected. Unset the
+# variable (and restart) to turn the probe off.
+PROBE_MEMBER_ID = os.environ.get("KIVASTEP_PROBE_MEMBER_ID", "").strip()
+PROBE_USAGE_TIMEOUT = 5
+# The upstream front-end rejects Python's default UA; use a browser UA.
+UPSTREAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+
+def read_upstream_key(path):
+    try:
+        key = path.read_text(encoding="utf-8", errors="strict").strip()
+    except (OSError, UnicodeError):
+        return None
+    return key or None
+
+
+def upstream_key_tail(key):
+    return key[-4:] if key else None
+
+
+def write_upstream_key(path, key):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(key, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def clear_upstream_key(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _stamp(ms):
+    if type(ms) is int:
+        from datetime import datetime, timezone
+        return str(datetime.fromtimestamp(ms / 1000, timezone.utc))
+    return "未提供"
+
+
+def _upstream_plan(payload):
+    plan = payload.get("plan")
+    if isinstance(plan, dict) and isinstance(plan.get("name"), str):
+        return plan["name"]
+    return "未提供"
+
+
+def _upstream_expires(payload):
+    """Subscription expiry as 'YYYY-MM-DD HH:MM:SS' (UTC, no tz suffix); '未提供' when absent."""
+    plan = payload.get("plan")
+    if isinstance(plan, dict):
+        sub = plan.get("subscription")
+        if isinstance(sub, dict):
+            ms = sub.get("expires_at_ms")
+            if type(ms) is int:
+                from datetime import datetime, timezone
+                return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return "未提供"
+
+
+def _upstream_buckets(payload):
+    out = []
+    # Dot 规则：quota.credit_buckets 字段存在（哪怕是 [] 或 null）就按新结构
+    # 处理，绝不回落显示旧值；只有该嵌套字段本身缺失时，才读顶层旧结构。
+    # remaining "0" 是真实零剩余额度，不是没数据（num("0") == 0）。
+    quota = payload.get("quota")
+    if isinstance(quota, dict) and "credit_buckets" in quota:
+        buckets = quota.get("credit_buckets")
+    else:
+        buckets = payload.get("credit_buckets")
+    if isinstance(buckets, list):
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            # New shape: total/remaining arrive as digit strings, the bucket
+            # is named by "type" (e.g. subscription), no "used" field.
+            # Old shape: int limit/used/remaining + "name". Accept both.
+            num = lambda v: v if type(v) is int else (int(v) if isinstance(v, str) and v.isdigit() else None)
+            total = num(b.get("limit"))
+            if total is None:
+                total = num(b.get("total"))
+            remaining = num(b.get("remaining"))
+            used = num(b.get("used"))
+            if used is None and total is not None and remaining is not None:
+                used = total - remaining
+            name = b.get("name") if isinstance(b.get("name"), str) else None
+            if name is None:
+                name = b.get("type") if isinstance(b.get("type"), str) else "未命名"
+            out.append({"name": name,
+                        "limit": total, "used": used,
+                        "remaining": remaining,
+                        "reset": _stamp(b.get("reset_at_ms"))})
+    return out
+
+
+def _http_reason(status):
+    return {401: "密钥不对（401）", 403: "被拒绝（403）", 404: "接口不存在（404）",
+            429: "请求过于频繁（429）"}.get(status, f"上游返回 {status}")
+
+
+def test_upstream(key):
+    """GET the real upstream usage endpoint only. No chat request, no credits used."""
+    started = time.monotonic()
+    req = urllib.request.Request(UPSTREAM_USAGE_URL, headers={
+        "Authorization": "Bearer " + key,
+        "User-Agent": UPSTREAM_UA,
+        "Accept": "application/json",
+    }, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+            raw = resp.read(MAX_REPLY + 1)
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read()
+        except Exception:
+            pass
+        return {"ok": False, "status": exc.code, "reason": _http_reason(exc.code),
+                "latency_ms": int((time.monotonic() - started) * 1000)}
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        text = "连接超时（15 秒）" if isinstance(reason, TimeoutError) or "timed out" in str(reason) else "网络错误"
+        return {"ok": False, "status": None, "reason": text,
+                "latency_ms": int((time.monotonic() - started) * 1000)}
+    except (TimeoutError, OSError):
+        return {"ok": False, "status": None, "reason": "连接超时（15 秒）",
+                "latency_ms": int((time.monotonic() - started) * 1000)}
+    latency_ms = int((time.monotonic() - started) * 1000)
+    if status != 200 or len(raw) > MAX_REPLY:
+        return {"ok": False, "status": status, "reason": _http_reason(status),
+                "latency_ms": latency_ms}
+    try:
+        payload = json.loads(raw)
+    except (UnicodeError, ValueError):
+        return {"ok": False, "status": status, "reason": "响应无法解析",
+                "latency_ms": latency_ms}
+    if not isinstance(payload, dict):
+        return {"ok": False, "status": status, "reason": "响应无法解析",
+                "latency_ms": latency_ms}
+    return {"ok": True, "status": 200, "reason": "", "latency_ms": latency_ms,
+            "plan": _upstream_plan(payload), "buckets": _upstream_buckets(payload),
+            "expires": _upstream_expires(payload)}
+
+
+def _probe_quota_snapshot(key):
+    """Raw upstream usage snapshot for the billing probe, validated by
+    quota_snapshot(). Short timeout; None on any failure (the probe never
+    blocks forwarding or the client response)."""
+    req = urllib.request.Request(UPSTREAM_USAGE_URL, headers={
+        "Authorization": "Bearer " + key,
+        "User-Agent": UPSTREAM_UA,
+        "Accept": "application/json",
+    }, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=PROBE_USAGE_TIMEOUT) as resp:
+            raw = resp.read(MAX_REPLY + 1)
+            status = resp.status
+    except Exception:
+        return None
+    if status != 200 or len(raw) > MAX_REPLY:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (UnicodeError, ValueError):
+        return None
+    try:
+        return quota_snapshot(payload)
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _probe_remaining(snapshot):
+    """Total remaining Credits across buckets; None when the snapshot is not known."""
+    if not isinstance(snapshot, dict) or snapshot.get("state") != "known":
+        return None
+    try:
+        return sum(int(b["remaining"]) for b in snapshot["buckets"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _probe_active(mid):
+    return bool(PROBE_MEMBER_ID) and mid == PROBE_MEMBER_ID
+
+
+def _probe_start(key):
+    """Pre-forward usage snapshot for a probe-member request.
+    None when the snapshot fails: the request still goes through, unprobed."""
+    try:
+        snap = _probe_quota_snapshot(key)
+    except Exception:
+        return None
+    if snap is None:
+        return None
+    remaining = _probe_remaining(snap)
+    if remaining is None:
+        return None
+    return {"before": snap, "pre_remaining": remaining,
+            "pre_observed_at_ms": snap["observed_at_ms"],
+            "pre_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+
+def _probe_finish(ledger, rid, probe, key):
+    """Post-stream usage snapshot + attribution correction. Never raises and
+    never blocks the client response: any probe failure just leaves the row
+    unmeasured (or marked with the failure code)."""
+    try:
+        post_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            after = _probe_quota_snapshot(key)
+        except Exception:
+            after = None
+        if after is None:
+            ledger.record_probe(rid, pre_remaining=probe["pre_remaining"],
+                                pre_observed_at_ms=probe["pre_observed_at_ms"],
+                                status="usage_error")
+            return
+        post_remaining = _probe_remaining(after)
+        if after["observed_at_ms"] <= probe["pre_observed_at_ms"]:
+            # Snapshot did not advance: a delta from stale snapshots would
+            # be meaningless, so the measurement is marked invalid.
+            ledger.record_probe(rid, pre_remaining=probe["pre_remaining"],
+                                post_remaining=post_remaining,
+                                pre_observed_at_ms=probe["pre_observed_at_ms"],
+                                post_observed_at_ms=after["observed_at_ms"],
+                                status="stale_snapshot")
+            return
+        try:
+            diffs = bucket_delta(probe["before"], after)
+        except Exception:
+            diffs = None
+        if diffs is None:
+            ledger.record_probe(rid, pre_remaining=probe["pre_remaining"],
+                                post_remaining=post_remaining,
+                                pre_observed_at_ms=probe["pre_observed_at_ms"],
+                                post_observed_at_ms=after["observed_at_ms"],
+                                status="unmeasurable")
+            return
+        delta = int(sum((Decimal(d["decrease"]) for d in diffs), Decimal(0)))
+        # Correct for other gateway traffic in the same window. Traffic
+        # outside the gateway cannot be corrected; measure in a quiet window.
+        other = ledger.settled_credits_in_window(probe["pre_at"], post_at, rid)
+        ledger.record_probe(rid, pre_remaining=probe["pre_remaining"],
+                            post_remaining=post_remaining,
+                            pre_observed_at_ms=probe["pre_observed_at_ms"],
+                            post_observed_at_ms=after["observed_at_ms"],
+                            delta=delta, other_credits=other, status="ok")
+    except Exception:
+        return
+
+
+def usage_breakdown(payload):
+    """取上游 usage 报告并校验，返回 B2 tokens() 的计数
+    {input, output, cached_input}（另附 total_tokens）。
+
+    缺失、部分或不一致时返回 None：绝不从缺失或部分的 usage 报告推断扣费。"""
+    if not isinstance(payload, dict):
+        return None
+    got = tokens(payload.get("usage"))
+    if got is None:
+        return None
+    return {"prompt_tokens": got["input"], "completion_tokens": got["output"],
+            "total_tokens": got["input"] + got["output"],
+            "cached_input": got["cached_input"]}
+
+
+def usage_total(payload):
+    breakdown = usage_breakdown(payload)
+    return breakdown["total_tokens"] if breakdown else None
+
+
+def budget_credits(value, unit):
+    if unit:
+        multiplier = BUDGET_UNITS.get(unit)
+        if multiplier is None or not re.fullmatch(r"(?:[0-9]{1,13}(?:\.[0-9]{1,6})?|\.[0-9]{1,6})", value):
+            raise Rejected(400, "invalid_budget")
+        amount = Decimal(value) * multiplier
+        if amount != amount.to_integral_value():
+            raise Rejected(400, "invalid_budget")
+    else:
+        # Existing clients may still send integer Credits with no unit.
+        if not re.fullmatch(r"[0-9]{1,13}", value):
+            raise Rejected(400, "invalid_budget")
+        amount = int(value)
+    if amount > INT_MAX_BUDGET:
+        raise Rejected(400, "invalid_budget")
+    return int(amount)
+
+
+def validated(raw, output_limits=None):
+    try:
+        req = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
+    except (UnicodeError, ValueError, RecursionError):
+        raise Rejected(400, "invalid_json")
+    if not isinstance(req, dict) or not isinstance(req.get("model"), str) or req["model"] not in MODELS:
+        raise Rejected(400, "unsupported_model")
+    if not isinstance(req.get("messages"), list) or not req["messages"] or not all(
+        isinstance(m, dict) and isinstance(m.get("role"), str) for m in req["messages"]
+    ):
+        raise Rejected(400, "invalid_messages")
+    for name in ("stream",):
+        if name in req and type(req[name]) is not bool:
+            raise Rejected(400, "invalid_stream_option")
+    if "stream_options" in req and not isinstance(req["stream_options"], dict):
+        raise Rejected(400, "invalid_stream_option")
+    if "tools" in req and (not isinstance(req["tools"], list) or not all(
+        isinstance(t, dict) and t.get("type") == "function" and isinstance(t.get("function"), dict)
+        and isinstance(t["function"].get("name"), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", t["function"]["name"])
+        for t in req["tools"]
+    )):
+        raise Rejected(400, "invalid_tools")
+    if "max_tokens" in req and "max_completion_tokens" in req:
+        raise Rejected(400, "conflicting_output_limits")
+    cap = (output_limits or {}).get(req["model"])
+    named = "max_completion_tokens" if "max_completion_tokens" in req else "max_tokens"
+    if named not in req and cap is None:
+        raise Rejected(400, "output_limit_required")
+    limit = req.get(named, cap)
+    if type(limit) is not int or not 1 <= limit <= INT_MAX_BUDGET or (cap is not None and limit > cap):
+        raise Rejected(400, "invalid_output_limit")
+    if type(req.get("n", 1)) is not int or req.get("n", 1) != 1:
+        raise Rejected(400, "n_must_be_1")
+    # Normalize both caller aliases to the one field sent to StepFun.
+    req.pop("max_completion_tokens", None)
+    req["max_tokens"] = limit
+    include_usage = req.get("stream_options", {}).get("include_usage", False)
+    if type(include_usage) is not bool:
+        raise Rejected(400, "invalid_stream_option")
+    try:
+        return req, reserve_credits(req["model"], req, limit), include_usage
+    except (UnicodeError, ValueError, RecursionError):
+        raise Rejected(400, "invalid_json")
+
+
+def validated_messages(raw, output_limits=None):
+    """Validate a native Messages request. Unlike chat, max_tokens is
+    always required from the client: no configured cap is substituted
+    (step-5 has one, step-3.7-flash does not), and the passed value is
+    both the reservation bound and the forwarded cap. Unknown fields
+    are forwarded verbatim to the upstream (no protocol conversion)."""
+    try:
+        req = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
+    except (UnicodeError, ValueError, RecursionError):
+        raise Rejected(400, "invalid_json")
+    if not isinstance(req, dict) or not isinstance(req.get("model"), str) or req["model"] not in MESSAGES_MODELS:
+        raise Rejected(400, "unsupported_model")
+    if not isinstance(req.get("messages"), list) or not req["messages"] or not all(
+        isinstance(m, dict) and isinstance(m.get("role"), str)
+        and (isinstance(m.get("content"), str)
+             or (isinstance(m.get("content"), list) and all(
+                 isinstance(p, dict) and isinstance(p.get("type"), str) for p in m["content"])))
+        for m in req["messages"]
+    ):
+        raise Rejected(400, "invalid_messages")
+    if "system" in req and not (isinstance(req["system"], str) or (
+            isinstance(req["system"], list) and all(
+                isinstance(p, dict) and isinstance(p.get("type"), str) for p in req["system"]))):
+        raise Rejected(400, "invalid_system")
+    if "stream" in req and type(req["stream"]) is not bool:
+        raise Rejected(400, "invalid_stream_option")
+    if "tools" in req and (not isinstance(req["tools"], list) or not all(
+        isinstance(t, dict) and isinstance(t.get("name"), str)
+        and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", t["name"])
+        for t in req["tools"]
+    )):
+        raise Rejected(400, "invalid_tools")
+    if "max_tokens" not in req:
+        raise Rejected(400, "output_limit_required")
+    limit = req["max_tokens"]
+    cap = (output_limits or {}).get(req["model"])
+    if type(limit) is not int or not 1 <= limit <= INT_MAX_BUDGET or (cap is not None and limit > cap):
+        raise Rejected(400, "invalid_output_limit")
+    try:
+        return req, reserve_messages_credits(req["model"], req, limit)
+    except (UnicodeError, ValueError, RecursionError):
+        raise Rejected(400, "invalid_json")
+
+
+class App(ThreadingHTTPServer):
+    def __init__(self, port, state, admin_password,
+                 upstream_key_file=UPSTREAM_KEY_FILE, *, output_limits=None):
+        self.output_limits = MappingProxyType(dict(output_limits or {}))
+        self.upstream_key_file = upstream_key_file
+        self.ledger = Ledger(state)
+        self.limiter = ConcurrencyLimiter()
+        self.admin_hash = hashlib.sha256(("admin:" + admin_password).encode()).digest()
+        self.csrf_secret = secrets.token_bytes(32)
+        super().__init__(("127.0.0.1", port), Handler)
+
+    def issue_csrf(self, principal):
+        """Form token bound to the principal it was issued for ("admin" or
+        "member:<id>"). A page restored from bfcache after an account
+        switch still carries the old principal's token, so its forms are
+        rejected instead of acting on the new account. The secret is
+        per-process: a gateway restart invalidates open pages' tokens,
+        which is the safe direction."""
+        mac = hmac.new(self.csrf_secret, ("csrf:" + principal).encode(),
+                       hashlib.sha256).digest()
+        return principal + "." + base64.urlsafe_b64encode(mac).decode().rstrip("=")
+
+    def valid_csrf(self, token, principal):
+        try:
+            who, mac = token.split(".", 1)
+            raw = base64.urlsafe_b64decode(mac + "=" * (-len(mac) % 4))
+        except (ValueError, binascii.Error):
+            return False
+        if who != principal:
+            return False
+        expect = hmac.new(self.csrf_secret, ("csrf:" + principal).encode(),
+                          hashlib.sha256).digest()
+        return hmac.compare_digest(raw, expect)
+
+    def handle_error(self, request, client_address):
+        # Do not log request headers, content, or exception payloads.
+        print("request interrupted or internal error", flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    # Connection-close framing keeps the stream visible until upstream EOF.
+    protocol_version = "HTTP/1.0"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, *_):
+        pass
+
+    def begin(self, status, content_type, body_len=None, *, ask_admin=False, ask_member=False, ask_panel=False, rid=None, is_stream=False, nonce=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        # CSP nonce (Dot 02:22): only the panel's own script and styles
+        # run, no unsafe-inline anywhere. API/JSON responses carry no
+        # nonce, so scripts are fully blocked there.
+        script_src = f"'nonce-{nonce}'" if nonce else "'none'"
+        style_src = f"'nonce-{nonce}'" if nonce else "'none'"
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; img-src 'self'; script-src {script_src}; style-src {style_src}; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        if ask_admin:
+            self.send_header("WWW-Authenticate", 'Basic realm="KivaStep B1 local admin", charset="UTF-8"')
+        if ask_member:
+            self.send_header("WWW-Authenticate", 'Basic realm="KivaStep user panel", charset="UTF-8"')
+        if ask_panel:
+            self.send_header("WWW-Authenticate", 'Basic realm="KivaStep prod panel", charset="UTF-8"')
+        if body_len is not None:
+            self.send_header("Content-Length", str(body_len))
+        if rid:
+            self.send_header("X-Request-ID", rid)
+        if is_stream:
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+        self.end_headers()
+
+    def raw(self, status, body, content_type="application/json", **kwargs):
+        self.begin(status, content_type, len(body), **kwargs)
+        self.wfile.write(body)
+
+    def error(self, code, msg, **kwargs):
+        self.raw(code, encode({"error": {"message": msg, "code": msg}}), **kwargs)
+
+    def panel_path(self):
+        return "/dashboard" if self.headers.get("X-Forwarded-Host") == PUBLIC_HOST else "/admin"
+
+    def redirect_admin(self, view):
+        self.send_response(303)
+        self.send_header("Location", f"{self.panel_path()}?view={view}")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def body(self, limit=MAX_BODY):
+        if self.headers.get("Transfer-Encoding"):
+            raise Rejected(400, "transfer_encoding_unsupported")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise Rejected(400, "invalid_content_length")
+        if size > limit:
+            raise Rejected(413, "body_too_large")
+        if size <= 0:
+            raise Rejected(400, "body_required")
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            raise Rejected(400, "incomplete_body")
+        return raw
+
+    def guard_host(self):
+        # Do not let an arbitrary DNS name resolve to loopback and read the UI.
+        if len(self.headers.get_all("Host", [])) != 1 or not re.fullmatch(
+            r"(127\.0\.0\.1|localhost)(:[0-9]{1,5})?", self.headers.get("Host", ""), re.ASCII):
+            raise Rejected(403, "local_host_required")
+
+    def require_admin(self):
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic ") and len(auth) < 512:
+            try:
+                hashed = hashlib.sha256(base64.b64decode(auth[6:], validate=True)).digest()
+                if hmac.compare_digest(self.server.admin_hash, hashed):
+                    return
+            except (ValueError, binascii.Error):
+                pass
+        raise Rejected(401, "admin_login_required")
+
+    def require_member(self):
+        """Member panel login: Basic auth, username = the member's registered
+        login, password = the member's panel password (pbkdf2-verified by
+        Ledger.authenticate_member). An API Key can never log into the
+        panel. Returns the member id."""
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic ") and len(auth) < 512:
+            try:
+                decoded = base64.b64decode(auth[6:], validate=True).decode("utf-8")
+            except (ValueError, binascii.Error, UnicodeError):
+                decoded = None
+            if decoded is not None and ":" in decoded:
+                username, password = decoded.split(":", 1)
+                try:
+                    return self.server.ledger.authenticate_member(username, password)
+                except Rejected:
+                    pass
+        raise Rejected(401, "member_login_required")
+
+    def require_unified(self):
+        """Single panel entry: one Basic login box serves both roles.
+
+        - Username "admin" + the admin password (compared only as the
+          SHA-256 of the decoded credential, same as require_admin) ->
+          ("admin", None).
+        - Username = a member's registered login + that member's panel
+          password (pbkdf2-verified via Ledger.authenticate_member) ->
+          ("member", member_id).
+        - An API Key as the password is rejected: Keys call the API, they
+          never open the panel. Anything else -> 401. No plaintext
+          credential is stored or echoed back anywhere."""
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic ") and len(auth) < 512:
+            try:
+                raw = base64.b64decode(auth[6:], validate=True)
+                decoded = raw.decode("utf-8")
+            except (ValueError, binascii.Error, UnicodeError):
+                raw = decoded = None
+            if decoded is not None and ":" in decoded:
+                if hmac.compare_digest(
+                        self.server.admin_hash,
+                        hashlib.sha256(raw).digest()):
+                    return ("admin", None)
+                username, password = decoded.split(":", 1)
+                try:
+                    mid = self.server.ledger.authenticate_member(username, password)
+                except Rejected:
+                    mid = None
+                if mid is not None:
+                    return ("member", mid)
+        raise Rejected(401, "panel_login_required")
+
+    def redirect_panel(self):
+        # Old member entry (/user, /admin/user) no longer serves a panel:
+        # send the browser to the single entry. Nginx rewrites the
+        # Location /admin to the public /dashboard-prod path.
+        self.send_response(302)
+        self.send_header("Location", "/admin")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def member(self):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            raise Rejected(401, "invalid_member_key")
+        token = auth[7:]
+        return self.server.ledger.authenticate(token), token
+
+    def member_messages(self):
+        """Member Key for Messages: Authorization: Bearer or x-api-key.
+        Either one alone works; both present with different values is a
+        conflict (400). Only the member Key is authenticated here — the
+        deployed upstream Key is what gets forwarded, never this token."""
+        auth = self.headers.get("Authorization", "")
+        api_key = self.headers.get("x-api-key", "")
+        bearer = None
+        if auth:
+            if not auth.startswith("Bearer "):
+                raise Rejected(401, "invalid_member_key")
+            bearer = auth[7:]
+        if bearer and api_key and bearer != api_key:
+            raise Rejected(400, "conflicting_credentials")
+        token = bearer or api_key
+        if not token:
+            raise Rejected(401, "invalid_member_key")
+        return self.server.ledger.authenticate(token), token
+
+    def logout_page(self):
+        # Log out of the panel (HTTP Basic: there is no session cookie).
+        # The panel button first fires an XHR with bogus credentials to
+        # overwrite the browser's cached credentials, then navigates here.
+        # - No (or rejected) credentials -> 401 with WWW-Authenticate, so
+        #   the browser pops the login box; cancelling shows this page.
+        # - Valid credentials (i.e. the user just answered the login box
+        #   after logging out) -> straight to the panel as that account.
+        try:
+            self.require_unified()
+        except Rejected:
+            body = ("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">"
+                    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                    "<title>\u5df2\u9000\u51fa\u767b\u5f55 \u00b7 KivaStep</title>"
+                    "<body><h1>\u5df2\u9000\u51fa\u767b\u5f55</h1>"
+                    "<p>\u6d4f\u89c8\u5668\u5df2\u4e22\u5f03\u521a\u624d\u7684\u767b\u5f55"
+                    "\u51ed\u8bc1\u3002\u5982\u9700\u7ee7\u7eed\u4f7f\u7528\uff0c\u8bf7"
+                    "<a href=\"/admin\">\u91cd\u65b0\u767b\u5f55</a>\u3002</p></body></html>").encode()
+            self.begin(401, "text/html; charset=utf-8", len(body), ask_panel=True)
+            self.wfile.write(body)
+            return
+        self.send_response(303)
+        self.send_header("Location", "/admin")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        try:
+            self.guard_host()
+            url = urlsplit(self.path)
+            path = url.path
+            if path == "/healthz":
+                self.raw(200, encode({"status": "ok", "mode": "prod-real"}))
+            elif path in {"/logout", "/admin/logout"}:
+                self.logout_page()
+            elif path in {"/admin", "/admin/"}:
+                role, mid = self.require_unified()
+                try:
+                    query = parse_qs(url.query, max_num_fields=16)
+                except ValueError:
+                    raise Rejected(400, "invalid_panel_query")
+                view = query.get("view", ["overview"])[0]
+                links = PANEL_ADMIN_LINKS if role == "admin" else PANEL_MEMBER_LINKS
+                if view not in {item[0] for item in links}:
+                    view = "overview"
+                if role == "admin":
+                    self.admin_page(view=view, query=query)
+                else:
+                    self.user_page(mid, view=view, query=query)
+            elif path in {"/user", "/user/", "/admin/user"}:
+                self.redirect_panel()
+            elif path == "/v1/models":
+                self.member()
+                self.raw(200, encode({"object": "list", "data": [
+                    {"id": item, "object": "model", "owned_by": "stepfun"}
+                    for item in MODELS]}))
+            elif path == "/v1/usage":
+                mid, _ = self.member()
+                self.raw(200, encode(self.server.ledger.summary(mid)))
+            else:
+                self.error(404, "not_found")
+        except Rejected as exc:
+            self.error(exc.code, exc.error, ask_admin=(exc.error == "admin_login_required"),
+                       ask_member=(exc.error == "member_login_required"),
+                       ask_panel=(exc.error == "panel_login_required"))
+
+    def do_POST(self):
+        try:
+            self.guard_host()
+            path = urlsplit(self.path).path
+            if path == "/v1/chat/completions":
+                mid, token = self.member()
+                if self.headers.get_content_type() != "application/json":
+                    raise Rejected(415, "expected_json")
+                # Concurrency gate, before any budget reservation or upstream
+                # call: the member's own in-flight count and the gateway-wide
+                # cap (8) are both enforced here. A rejected request is
+                # answered 429 by the gateway, never reaches the upstream,
+                # and leaves no ledger row and no budget movement.
+                member = self.server.ledger.get_member(mid)
+                limit = (member or {}).get("concurrency_limit") or 8
+                if not self.server.limiter.try_acquire(mid, limit):
+                    raise Rejected(429, "concurrency_limit_exceeded")
+                try:
+                    req, bound, include_usage = validated(
+                        self.body(MAX_CHAT_BODY), self.server.output_limits)
+                    rid = self.server.ledger.reserve(mid, token, req["model"], bound)
+                    self.chat(req, mid, rid, include_usage)
+                finally:
+                    # Released on every exit path: success, stream break,
+                    # upstream error, validation/reserve rejection.
+                    self.server.limiter.release(mid)
+            elif path == "/v1/messages":
+                mid, token = self.member_messages()
+                if self.headers.get_content_type() != "application/json":
+                    raise Rejected(415, "expected_json")
+                # Same concurrency gate as chat: rejected requests never
+                # reach the upstream and leave no ledger row.
+                member = self.server.ledger.get_member(mid)
+                limit = (member or {}).get("concurrency_limit") or 8
+                if not self.server.limiter.try_acquire(mid, limit):
+                    raise Rejected(429, "concurrency_limit_exceeded")
+                try:
+                    req, bound = validated_messages(
+                        self.body(MAX_CHAT_BODY), self.server.output_limits)
+                    rid = self.server.ledger.reserve(mid, token, req["model"], bound)
+                    self.messages(req, mid, rid)
+                finally:
+                    self.server.limiter.release(mid)
+            elif path == "/user/keys":
+                self.member_action()
+            elif path == "/admin/members":
+                self.require_admin()
+                self.admin_action()
+            else:
+                self.error(404, "not_found")
+        except Rejected as exc:
+            self.error(exc.code, exc.error, ask_admin=(exc.error == "admin_login_required"))
+
+    def chat(self, req, mid, rid, include_usage):
+        """Real upstream via B2 StepPlan. settle exactly once per request.
+
+        - Non-stream: complete only when the full JSON object arrived with a
+          valid usage report; obs.row() decides settled vs pending.
+        - Stream: complete only when a real [DONE] arrived; cumulative usage
+          is settled from the last snapshot (r3 logic in stepfun_adapter).
+        - Upstream HTTP rejection (4xx/5xx): not charged, reservation released.
+        - Network/parse failure or truncation: unknown, held for reconciliation.
+        A debit is never inferred from a missing or partial usage report."""
+        streamed = req.get("stream", False)
+        started = time.monotonic()
+        start_dt = datetime.now(timezone.utc)
+        key = read_upstream_key(self.server.upstream_key_file)
+        if key is None:
+            self.server.ledger.finish(rid, "released", latency_ms=0,
+                                      settle_reason="upstream_key_missing")
+            self.error(502, "upstream_key_not_set", rid=rid)
+            return
+        try:
+            adapter = StepPlan(key)
+        except ValueError:
+            self.server.ledger.finish(rid, "released", latency_ms=0,
+                                      settle_reason="upstream_key_invalid")
+            self.error(502, "upstream_key_invalid", rid=rid)
+            return
+        obs = Observation(rid, mid, req["model"], start_dt)
+        settled = False
+        ttft_ms = None  # ms from request start to the first upstream frame
+        # Billing probe (temporary): bracket this request with usage
+        # snapshots when it belongs to the probe member. Observability only.
+        probe = _probe_start(key) if _probe_active(mid) else None
+
+        def downstream_write(data):
+            try:
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError:
+                raise _DownstreamWriteError()
+
+        def finish_once(complete, reason=None):
+            nonlocal settled
+            if settled:
+                return
+            settled = True
+            if probe is not None:
+                _probe_finish(self.server.ledger, rid, probe, key)
+            row = obs.row(datetime.now(timezone.utc), complete=complete,
+                          peak_policy="standard")
+            latency = int((time.monotonic() - started) * 1000)
+            # Non-streaming has no separate first frame: TTFT is the
+            # total latency. Streaming without any frame keeps NULL.
+            ttft = ttft_ms if streamed else latency
+            counts = row["usage_tokens"]
+            # Prefer the protocol-level response id (chatcmpl-...), fall
+            # back to the transport x-request-id header.
+            upstream_id = row.get("upstream_response_id") or row.get("upstream_request_id")
+            if row["billing_status"] == "estimated" and counts is not None:
+                estimate = Decimal(row["estimated_credits"])
+                self.server.ledger.finish(
+                    rid, "settled", math.ceil(estimate),
+                    prompt_tokens=counts["input"],
+                    completion_tokens=counts["output"],
+                    cached_input_tokens=counts["cached_input"],
+                    latency_ms=latency, ttft_ms=ttft, credits=float(estimate),
+                    settle_reason="stream_done_usage" if streamed else "complete_usage",
+                    upstream_request_id=upstream_id)
+                return
+            # Unknown: record exactly which step is missing, without
+            # guessing a charge. An explicit reason (exception paths)
+            # overrides the observation-derived one.
+            if reason is None:
+                if obs.conflict:
+                    reason = "usage_conflict"
+                elif streamed and obs.saw_done:
+                    reason = "done_no_usage"
+                elif streamed and ttft_ms is not None:
+                    reason = "stream_cut_no_usage"
+                elif streamed:
+                    reason = "no_frames_no_usage"
+                else:
+                    reason = "complete_no_usage"
+            self.server.ledger.finish(rid, "unknown", latency_ms=latency, ttft_ms=ttft,
+                                      settle_reason=reason, upstream_request_id=upstream_id)
+
+        def release_once(reason=None):
+            nonlocal settled
+            if settled:
+                return
+            settled = True
+            self.server.ledger.finish(
+                rid, "released",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                settle_reason=reason)
+
+        headers_sent = False
+        try:
+            with adapter.chat(req, obs) as payload:
+                if not streamed:
+                    # payload is the complete JSON object; usage already
+                    # observed by StepPlan.chat via Observation.event.
+                    finish_once(True)
+                    headers_sent = True
+                    self.raw(200, encode(payload), rid=rid)
+                    return
+                # Stream: forward frame by frame. usage-only frames are hidden
+                # from the client unless it asked for usage; accounting still
+                # reads them through Observation (r3 cumulative logic).
+                headers_sent = True
+                try:
+                    self.begin(200, "text/event-stream", rid=rid, is_stream=True)
+                except OSError:
+                    raise _DownstreamWriteError()
+                for frame in payload:
+                    if ttft_ms is None:
+                        # First SSE data frame received from the upstream.
+                        ttft_ms = int((time.monotonic() - started) * 1000)
+                    if frame == b"[DONE]":
+                        # Upstream completion is authoritative even if delivery fails.
+                        finish_once(True)
+                        downstream_write(b"data: [DONE]\n\n")
+                        continue
+                    if not include_usage:
+                        try:
+                            value = json.loads(frame)
+                        except (UnicodeError, ValueError):
+                            value = None
+                        if (isinstance(value, dict) and value.get("usage") is not None
+                                and not value.get("choices")):
+                            continue
+                    downstream_write(b"data: " + frame + b"\n\n")
+                finish_once(True)
+        except _DownstreamWriteError:
+            finish_once(False, reason="client_disconnect")
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(MAX_REPLY + 1)
+            except Exception:
+                raw = b""
+            if not headers_sent:
+                release_once(f"upstream_http_{exc.code}")
+                status = exc.code if 400 <= exc.code < 600 else 502
+                body = raw[:MAX_REPLY] if raw else encode(
+                    {"error": {"message": "upstream_error", "code": "upstream_error"}})
+                self.raw(status, body, rid=rid)
+            else:
+                finish_once(False, reason=f"upstream_http_{exc.code}_midstream")
+        except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as exc:
+            if isinstance(exc, TimeoutError) or (
+                    isinstance(exc, urllib.error.URLError)
+                    and isinstance(exc.reason, TimeoutError)):
+                reason = "upstream_timeout"
+            elif isinstance(exc, ConnectionResetError):
+                reason = "connection_reset"
+            elif isinstance(exc, ValueError):
+                reason = "upstream_bad_response"
+            else:
+                reason = "upstream_unavailable"
+            if not headers_sent:
+                finish_once(False, reason=reason)
+                self.error(502, "upstream_unavailable", rid=rid)
+            else:
+                finish_once(False, reason=reason)
+        finally:
+            finish_once(False)
+
+    def messages(self, req, mid, rid):
+        """Native Step Plan Messages via the B2 adapter transport.
+
+        - Non-stream: complete only with a terminal message + valid usage
+          (MessagesObservation.result()); settle before answering.
+        - Stream: forward native frames verbatim; settle before the
+          message_stop frame is written downstream, so a downstream
+          write failure cannot undo the settlement (exactly once).
+        - cache_creation > 0 (or an omitted cache count): the 3-tier
+          price table cannot be applied, so the row stays unknown with
+          the observed usage recorded, uncharged, until Dot confirms
+          the write-cache pricing. Never invent a zero.
+        - Upstream HTTP rejection (4xx/5xx): not charged, reservation released.
+        - Network/parse failure or truncation: unknown, held for reconciliation.
+        A debit is never inferred from a missing or partial usage report."""
+        streamed = req.get("stream", False)
+        started = time.monotonic()
+        start_dt = datetime.now(timezone.utc)
+        key = read_upstream_key(self.server.upstream_key_file)
+        if key is None:
+            self.server.ledger.finish(rid, "released", latency_ms=0,
+                                      settle_reason="upstream_key_missing")
+            self.error(502, "upstream_key_not_set", rid=rid)
+            return
+        try:
+            adapter = StepPlan(key)
+        except ValueError:
+            self.server.ledger.finish(rid, "released", latency_ms=0,
+                                      settle_reason="upstream_key_invalid")
+            self.error(502, "upstream_key_invalid", rid=rid)
+            return
+        obs = MessagesObservation(req["model"])
+        settled = False
+        ttft_ms = None  # ms from request start to the first upstream frame
+        saw_stop = False  # a message_stop frame arrived (even without usage)
+        # Billing probe (temporary): same bracketing as chat().
+        probe = _probe_start(key) if _probe_active(mid) else None
+
+        def downstream_write(data):
+            try:
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError:
+                raise _DownstreamWriteError()
+
+        def finish_once(complete, reason=None):
+            nonlocal settled
+            if settled:
+                return
+            settled = True
+            if probe is not None:
+                _probe_finish(self.server.ledger, rid, probe, key)
+            end = datetime.now(timezone.utc)
+            latency = int((time.monotonic() - started) * 1000)
+            # Non-streaming has no separate first frame: TTFT is the
+            # total latency. Streaming without any frame keeps NULL.
+            ttft = ttft_ms if streamed else latency
+            usage = obs.result() if complete else None
+            # Prefer the protocol-level message id (msg_...), fall back
+            # to the transport x-request-id header.
+            upstream_id = obs.message_id or obs.request_header_id
+            if usage is not None:
+                counts = usage.for_chat_price_table()
+                if counts is not None:
+                    value = credits_for(req["model"], counts, start_dt, end)
+                    if value is not None:
+                        estimate = Decimal(value)
+                        self.server.ledger.finish(
+                            rid, "settled", math.ceil(estimate),
+                            prompt_tokens=counts["input"],
+                            completion_tokens=counts["output"],
+                            cached_input_tokens=counts["cached_input"],
+                            latency_ms=latency, ttft_ms=ttft, credits=float(estimate),
+                            settle_reason="message_stop_usage",
+                            upstream_request_id=upstream_id)
+                        return
+                # Observed usage that cannot be priced yet: record the
+                # numbers, stay unknown, charge nothing.
+                self.server.ledger.finish(
+                    rid, "unknown", latency_ms=latency, ttft_ms=ttft,
+                    prompt_tokens=usage.uncached_input + (usage.cache_read or 0),
+                    completion_tokens=usage.output,
+                    cached_input_tokens=usage.cache_read,
+                    cache_creation_tokens=usage.cache_creation,
+                    usage_observed=True,
+                    settle_reason="cache_creation_unpriced",
+                    upstream_request_id=upstream_id)
+                return
+            # Unknown: record exactly which step is missing, without
+            # guessing a charge. An explicit reason (exception paths)
+            # overrides the observation-derived one.
+            if reason is None:
+                if obs.invalid:
+                    reason = "message_invalid"
+                elif streamed and saw_stop:
+                    reason = "message_stop_no_usage"
+                elif streamed and ttft_ms is not None:
+                    reason = "stream_cut_no_usage"
+                elif streamed:
+                    reason = "no_frames_no_usage"
+                else:
+                    reason = "complete_no_usage"
+            self.server.ledger.finish(rid, "unknown", latency_ms=latency, ttft_ms=ttft,
+                                      settle_reason=reason, upstream_request_id=upstream_id)
+
+        def release_once(reason=None):
+            nonlocal settled
+            if settled:
+                return
+            settled = True
+            self.server.ledger.finish(
+                rid, "released",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                settle_reason=reason)
+
+        headers_sent = False
+        try:
+            with adapter.messages(req, obs) as payload:
+                if not streamed:
+                    # payload is the complete message object; usage already
+                    # observed by StepPlan.messages via MessagesObservation.
+                    finish_once(True)
+                    headers_sent = True
+                    self.raw(200, encode(payload), rid=rid)
+                    return
+                # Stream: forward native frames verbatim, event names and
+                # line endings included. No [DONE] is appended: the native
+                # message_stop frame is the terminal event.
+                headers_sent = True
+                try:
+                    self.begin(200, "text/event-stream", rid=rid, is_stream=True)
+                except OSError:
+                    raise _DownstreamWriteError()
+                for kind, raw in payload:
+                    if ttft_ms is None:
+                        # First upstream frame received.
+                        ttft_ms = int((time.monotonic() - started) * 1000)
+                    if kind == "message_stop":
+                        # Upstream completion is authoritative even if delivery fails.
+                        saw_stop = True
+                        finish_once(True)
+                        downstream_write(raw)
+                        continue
+                    if kind == "error":
+                        finish_once(False, reason="upstream_error_event")
+                        downstream_write(raw)
+                        continue
+                    downstream_write(raw)
+                finish_once(True)
+        except _DownstreamWriteError:
+            finish_once(False, reason="client_disconnect")
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(MAX_REPLY + 1)
+            except Exception:
+                raw = b""
+            if not headers_sent:
+                release_once(f"upstream_http_{exc.code}")
+                status = exc.code if 400 <= exc.code < 600 else 502
+                body = raw[:MAX_REPLY] if raw else encode(
+                    {"error": {"message": "upstream_error", "code": "upstream_error"}})
+                self.raw(status, body, rid=rid)
+            else:
+                finish_once(False, reason=f"upstream_http_{exc.code}_midstream")
+        except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as exc:
+            if isinstance(exc, TimeoutError) or (
+                    isinstance(exc, urllib.error.URLError)
+                    and isinstance(exc.reason, TimeoutError)):
+                reason = "upstream_timeout"
+            elif isinstance(exc, ConnectionResetError):
+                reason = "connection_reset"
+            elif isinstance(exc, ValueError):
+                reason = "upstream_bad_response"
+            else:
+                reason = "upstream_unavailable"
+            if not headers_sent:
+                finish_once(False, reason=reason)
+                self.error(502, "upstream_unavailable", rid=rid)
+            else:
+                finish_once(False, reason=reason)
+        finally:
+            finish_once(False)
+
+    def _origin_ok(self):
+        # Panel write ops require an explicit same-origin Origin (Dot
+        # 02:22): missing, literal "null", and cross-site are all
+        # rejected. CSRF and ownership checks stay in place. On the public
+        # path Nginx forwards the browser's Origin untouched and
+        # overwrites X-Forwarded-Host with the public host, so only
+        # https://api.kivaspace.com is accepted there. Direct loopback
+        # access (isolated verification) must send an Origin matching its
+        # own Host. Member API auth is untouched: this check only guards
+        # the two panel form endpoints.
+        origin = self.headers.get("Origin")
+        if not origin or origin == "null":
+            return False
+        xfh = self.headers.get("X-Forwarded-Host", "")
+        if xfh:
+            return xfh == PUBLIC_HOST and origin == PUBLIC_ORIGIN
+        host = self.headers.get("Host", "")
+        return origin in ("http://" + host, "https://" + host)
+
+    def member_action(self):
+        """Self-service Key actions for the logged-in member (login +
+        password auth, CSRF-checked, same as the admin form). A member may
+        only create Keys for, or revoke Keys of, their own account."""
+        mid = self.require_member()
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            raise Rejected(415, "expected_form")
+        if not self._origin_ok():
+            raise Rejected(403, "invalid_origin")
+        try:
+            form = parse_qs(self.body().decode(), max_num_fields=8, strict_parsing=True)
+        except (UnicodeError, ValueError):
+            raise Rejected(400, "invalid_form")
+        if any(len(v) != 1 for v in form.values()):
+            raise Rejected(400, "repeated_form_value")
+
+        def field(name):
+            return form.get(name, [""])[0]
+
+        if not self.server.valid_csrf(field("csrf"), "member:" + mid):
+            raise Rejected(403, "invalid_csrf")
+        action = field("action")
+        if action == "create_key":
+            label = field("label").strip()
+            if len(label) > 80:
+                raise Rejected(400, "invalid_key_label")
+            token = self.server.ledger.create_key(mid, label)
+            self.user_page(mid, new_token=token, view="keys")
+            return
+        if action == "revoke_key":
+            key_id = field("key_id")
+            if not re.fullmatch(r"(legacy-)?[a-f0-9]{16}", key_id):
+                raise Rejected(400, "invalid_key_id")
+            self.server.ledger.revoke_key(key_id, member_id=mid)
+            self.redirect_admin("keys")
+            return
+        if action == "delete_key":
+            # Hard-delete one of the member's own Keys: the row is gone
+            # and the Key stops working at once. Call history is booked
+            # per member, so it is untouched.
+            key_id = field("key_id")
+            if not re.fullmatch(r"(legacy-)?[a-f0-9]{16}", key_id):
+                raise Rejected(400, "invalid_key_id")
+            self.server.ledger.delete_key(key_id, member_id=mid)
+            self.redirect_admin("keys")
+            return
+        raise Rejected(400, "invalid_member_action")
+
+    def admin_action(self):
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            raise Rejected(415, "expected_form")
+        if not self._origin_ok():
+            raise Rejected(403, "invalid_origin")
+        try:
+            form = parse_qs(self.body().decode(), max_num_fields=12, strict_parsing=True)
+        except (UnicodeError, ValueError):
+            raise Rejected(400, "invalid_form")
+        if any(len(v) != 1 for v in form.values()):
+            raise Rejected(400, "repeated_form_value")
+
+        def field(name):
+            return form.get(name, [""])[0]
+
+        if not self.server.valid_csrf(field("csrf"), "admin"):
+            raise Rejected(403, "invalid_csrf")
+        action, name, mid = field("action"), field("name").strip(), field("member_id")
+        if action in {"create", "update"}:
+            budget = budget_credits(field("budget"), field("budget_unit"))
+        if action == "create":
+            if not 1 <= len(name) <= 80 or any(ord(c) < 32 for c in name):
+                raise Rejected(400, "invalid_member_name")
+            login = field("login").strip()
+            password = field("password")
+            conc = field("concurrency_limit")
+            if login:
+                if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", login) or login.lower() == "admin":
+                    raise Rejected(400, "invalid_login")
+                if not 8 <= len(password) <= 128:
+                    raise Rejected(400, "invalid_password")
+            elif password:
+                raise Rejected(400, "login_and_password_required")
+            if not re.fullmatch(r"[1-8]", conc or ""):
+                raise Rejected(400, "invalid_concurrency_limit")
+            mid, token = self.server.ledger.create(
+                name, budget, login=login or None,
+                password=password or None, concurrency_limit=int(conc))
+            self.admin_page(new_token=token, view="members")
+            return
+        if action == "release":
+            # Release a held 'unknown' request: its reservation stops occupying
+            # the member's budget. CSRF + admin login already checked above.
+            rid = field("request_id")
+            if not re.fullmatch(r"[a-f0-9]{32}", rid):
+                raise Rejected(400, "invalid_request_id")
+            self.server.ledger.release(rid)
+            self.redirect_admin("logs")
+            return
+        if action == "save_upstream_key":
+            # Official upstream key: file only, never SQLite, never logged.
+            # The input never echoes the stored value back.
+            key = field("upstream_key").strip()
+            if not 1 <= len(key) <= 512 or any(ord(c) <= 32 or ord(c) == 127 for c in key):
+                raise Rejected(400, "invalid_upstream_key")
+            write_upstream_key(self.server.upstream_key_file, key)
+            self.redirect_admin("upstream")
+            return
+        if action == "clear_upstream_key":
+            clear_upstream_key(self.server.upstream_key_file)
+            self.redirect_admin("upstream")
+            return
+        if action == "test_upstream":
+            # Connectivity test only: GET the official usage endpoint.
+            # No chat request, no credits spent. Rendered in-page (no redirect)
+            # so the result is visible.
+            key = read_upstream_key(self.server.upstream_key_file)
+            if key is None:
+                result = {"ok": False, "status": None, "reason": "未设置密钥",
+                          "latency_ms": 0}
+            else:
+                result = test_upstream(key)
+            self.admin_page(upstream_result=result, view="upstream")
+            return
+        if action == "set_login":
+            login = field("login").strip()
+            password = field("password")
+            if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", login) or login.lower() == "admin":
+                raise Rejected(400, "invalid_login")
+            if not 8 <= len(password) <= 128:
+                raise Rejected(400, "invalid_password")
+            if not re.fullmatch(r"[a-f0-9]{16}", mid):
+                raise Rejected(400, "invalid_member_id")
+            self.server.ledger.set_login(mid, login, password)
+            self.redirect_admin("members")
+            return
+        if action == "create_key":
+            if not re.fullmatch(r"[a-f0-9]{16}", mid):
+                raise Rejected(400, "invalid_member_id")
+            token = self.server.ledger.create_key(mid, field("label").strip())
+            self.admin_page(new_token=token, view="members")
+            return
+        if action == "revoke_key":
+            key_id = field("key_id")
+            if not re.fullmatch(r"(legacy-)?[a-f0-9]{16}", key_id):
+                raise Rejected(400, "invalid_key_id")
+            self.server.ledger.revoke_key(key_id)
+            self.redirect_admin("keys" if field("view") == "keys" else "members")
+            return
+        if action == "delete_key":
+            # Admin may delete any member's Key. The row is removed at
+            # once (revoked ones too); history is per member and stays.
+            key_id = field("key_id")
+            if not re.fullmatch(r"(legacy-)?[a-f0-9]{16}", key_id):
+                raise Rejected(400, "invalid_key_id")
+            self.server.ledger.delete_key(key_id)
+            self.redirect_admin("keys" if field("view") == "keys" else "members")
+            return
+        if action == "delete_member":
+            # Admin-only (require_admin already ran in do_POST; a member
+            # hitting /admin/members gets 401 there). CSRF + Origin
+            # already checked above. Tombstone: the member row stays
+            # (deleted=1), their Keys die at once, login is refused,
+            # and past call records keep the original name with a
+            # '已删除成员' tag in the recent-calls table.
+            if not re.fullmatch(r"[a-f0-9]{16}", mid):
+                raise Rejected(400, "invalid_member_id")
+            self.server.ledger.delete_member(mid)
+            self.redirect_admin("members")
+            return
+        if not re.fullmatch(r"[a-f0-9]{16}", mid):
+            raise Rejected(400, "invalid_member_id")
+        if action == "update" and field("enabled") in {"0","1"}:
+            conc = field("concurrency_limit")
+            if not re.fullmatch(r"[1-8]", conc or ""):
+                raise Rejected(400, "invalid_concurrency_limit")
+            self.server.ledger.update(mid, budget=budget, enabled=int(field("enabled")),
+                                      concurrency_limit=int(conc))
+        elif action == "rotate":
+            token = self.server.ledger.update(mid, rotate=True)
+            self.admin_page(new_token=token, view="members")
+            return
+        else:
+            raise Rejected(400, "invalid_admin_action")
+        self.redirect_admin("members")
+
+    def panel_data(self, view, query, member_id=None):
+        ledger = self.server.ledger
+        data = ledger.summary(member_id, include_recent=False)
+        query = query or {}
+        if view == "overview":
+            data["model_usage"] = ledger.model_usage(member_id)
+        elif view == "members" and member_id is None:
+            msort = query.get("msort", ["name"])[0]
+            mdir = query.get("mdir", ["asc"])[0]
+            if msort not in {"name", "budget", "consumed", "remaining", "created"}:
+                msort = "name"
+            if mdir not in {"asc", "desc"}:
+                mdir = "asc"
+            data["members"] = ledger.members_sorted(msort, mdir)
+            data["msort"], data["mdir"] = msort, mdir
+        elif view == "keys":
+            ksort = query.get("ksort", ["created"])[0]
+            kdir = query.get("kdir", ["asc"])[0]
+            if ksort not in {"member", "created", "status"}:
+                ksort = "created"
+            if kdir not in {"asc", "desc"}:
+                kdir = "asc"
+            data["keys"] = ledger.list_keys(member_id, ksort, kdir)
+            data["ksort"], data["kdir"] = ksort, kdir
+        elif view == "logs":
+            page = query.get("page", ["1"])[0]
+            model = query.get("model", [""])[0]
+            # Member filter: admin only; the member view is already scoped.
+            fmember = ""
+            if member_id is None:
+                fmember = query.get("member", [""])[0]
+                if not re.fullmatch(r"[a-f0-9]{16}", fmember or ""):
+                    fmember = ""
+            # Key filter: mask prefix as shown in the panel, e.g.
+            # "859ddfea" or "ksm_…859ddfea". Anything else is ignored.
+            fkey = query.get("key", [""])[0].strip().lower()
+            fkey = re.sub(r"^(ksm_)?[…\.]*", "", fkey)
+            if not re.fullmatch(r"[0-9a-f]{1,8}", fkey or ""):
+                fkey = ""
+            sort = query.get("sort", ["time"])[0]
+            direction = query.get("dir", ["desc"])[0]
+            if sort not in {"time", "latency", "credits", "ttft", "tps"}:
+                sort = "time"
+            if direction not in {"asc", "desc"}:
+                direction = "desc"
+            history = ledger.request_history(
+                member_id if member_id is not None else (fmember or None),
+                model=model if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", model) else "",
+                page=int(page) if re.fullmatch(r"[1-9][0-9]{0,8}", page) else 1,
+                key=fkey or None, sort=sort, direction=direction,
+            )
+            history["member"] = fmember
+            history["members"] = ledger.member_filter_options() if member_id is None else []
+            data["history"] = history
+            data["recent"] = history["rows"]
+        return data
+
+    def user_page(self, mid, new_token=None, *, view="overview", query=None):
+        # Member view: only this member's own budget, usage, calls and
+        # Keys. No upstream key, no connectivity test, no other members,
+        # no management actions of any kind.
+        data = self.panel_data(view, query, mid)
+        member = data["members"][0] if data["members"] else None
+        if member is None:
+            raise Rejected(404, "member_not_found")
+        counts = self.server.limiter.counts()
+        nonce = secrets.token_urlsafe(16)
+        page = render_user(member, data, self.server.issue_csrf("member:" + mid),
+                           new_token, nonce=nonce,
+                           inflight=counts["per_member"].get(mid, 0),
+                           global_inflight=counts["global"], view=view, panel_path=self.panel_path())
+        self.raw(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
+
+    def admin_page(self, new_token=None, upstream_result=None, *, view="overview", query=None):
+        # Quota section reads the REAL official usage endpoint (one GET, no
+        # chat request, no credits spent). When the page is rendered right
+        # after an explicit connectivity test, reuse that result.
+        key = read_upstream_key(self.server.upstream_key_file) if view in {"overview", "upstream"} else None
+        if upstream_result is not None:
+            quota = upstream_result
+        elif key is None:
+            quota = None
+        else:
+            quota = test_upstream(key)
+        data = self.panel_data(view, query)
+        counts = self.server.limiter.counts()
+        nonce = secrets.token_urlsafe(16)
+        page = render(data, quota, self.server.issue_csrf("admin"), new_token,
+                      key_tail=upstream_key_tail(key), test_result=upstream_result,
+                      inflight=counts, nonce=nonce, view=view, panel_path=self.panel_path())
+        self.raw(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
+
+
+PANEL_STYLE = """
+:root {
+  color-scheme: light;
+  --ink:#14253a; --muted:#54667b; --line:#dce6ef; --surface:#fff;
+  --canvas:#f4f7fa; --accent:#087e70; --accent-dark:#056457; --tint:#e1f5f0;
+  --blue:#225fc5; --blue-tint:#e9f1ff; --amber:#8a530b; --amber-tint:#fff3df;
+  --danger:#ab3041; --danger-tint:#fff0f2;
+  font: 14px/1.55 "Segoe UI Variable", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+}
+*,*::before,*::after { box-sizing:border-box; }
+body { margin:0; color:var(--ink); background:var(--canvas); }
+.ks-shell { display:grid; grid-template-columns:clamp(190px, 13.2vw, 280px) minmax(0,1fr); min-height:100vh; }
+.ks-member { --accent:var(--blue); --accent-dark:#194fa8; --tint:var(--blue-tint); }
+.ks-sidebar {
+  position:sticky; top:0; height:100vh; height:100dvh; min-height:0; overflow:auto;
+  display:flex; flex-direction:column; gap:28px; padding:21px 14px;
+  background:linear-gradient(160deg,#f7fbfd,#eef5f7); border-right:1px solid var(--line);
+}
+.ks-brand { display:flex; align-items:center; gap:11px; color:var(--ink); padding:0 10px; font-weight:780; font-size:1.4rem; }
+.ks-brand-mark {
+  display:grid; place-items:center; flex:none; width:36px; height:36px; color:#fff;
+  background:linear-gradient(155deg,#1bc3b1,var(--accent)); border-radius:11px;
+}
+.ks-icon { display:inline-block; width:1.25rem; height:1.25rem; vertical-align:middle; flex:none; }
+.ks-brand-mark .ks-icon { width:24px; height:24px; }
+.ks-nav { display:grid; gap:5px; }
+.ks-nav a { display:flex; gap:12px; align-items:center; padding:11px 12px; border-radius:9px; color:#40566c; font-weight:650; text-decoration:none; white-space:nowrap; }
+.ks-nav a:hover,.ks-nav .active { color:var(--accent-dark); background:var(--tint); }
+.ks-main { min-width:0; padding:clamp(16px, 1.6vw, 34px); container:panel / inline-size; }
+.ks-page-head { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:14px 20px; margin-bottom:20px; }
+h1,h2 { margin:0; line-height:1.24; overflow-wrap:anywhere; }
+h1 { font-size:clamp(1.55rem, 2.05vw, 2.6rem); letter-spacing:-.035em; }
+h2 { font-size:1.23rem; }
+p { margin:.45rem 0 .8rem; color:var(--muted); overflow-wrap:anywhere; }
+a { color:var(--accent-dark); text-underline-offset:.2em; }
+.ks-page-head p { max-width:84ch; margin-bottom:0; }
+.ks-head-actions { display:flex; align-items:flex-start; gap:12px; }
+.ks-identity { min-width:0; text-align:right; }
+.ks-identity small { display:block; margin-top:4px; color:var(--muted); overflow-wrap:anywhere; }
+.ks-account { position:relative; }
+.ks-account summary {
+  display:inline-flex; gap:7px; align-items:center; min-height:38px; max-width:100%;
+  padding:6px 10px; border:1px solid var(--line); border-radius:9px;
+  background:#f2f6fa; color:var(--ink); font-weight:650; cursor:pointer; list-style:none;
+}
+.ks-account summary::-webkit-details-marker { display:none; }
+.ks-account summary:hover { background:var(--tint); }
+.ks-account summary span { max-width:14rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ks-chevron { width:14px; height:14px; transition:transform .18s; }
+details[open]>summary .ks-chevron { transform:rotate(180deg); }
+.ks-account-menu {
+  position:absolute; z-index:2; inset-inline-end:0; inset-block-start:calc(100% + 6px);
+  min-width:148px; padding:5px; background:var(--surface); border:1px solid var(--line);
+  border-radius:10px; box-shadow:0 9px 26px #243d5522; text-align:left;
+}
+.ks-account-menu .ks-logout { width:100%; justify-content:flex-start; border:0; color:var(--danger); background:transparent; }
+.ks-account-menu .ks-logout:hover { background:var(--danger-tint); }
+.ks-upstream-state { align-self:center; white-space:nowrap; }
+.ks-status {
+  display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px;
+  color:#116646; background:#e3f5ec; font-weight:680; font-size:.85rem; white-space:nowrap;
+}
+.ks-status .ks-icon { width:14px; height:14px; }
+.ks-status.off { color:var(--danger); background:var(--danger-tint); }
+.ks-status.pending { color:var(--amber); background:var(--amber-tint); }
+.ks-status.released { color:#526276; background:#eaf0f5; }
+.ks-status.running { color:var(--blue); background:var(--blue-tint); }
+.ks-main section,.ks-once {
+  min-width:0; margin:0 0 16px; padding:clamp(14px,1.5vw,24px);
+  border:1px solid var(--line); border-radius:14px; background:var(--surface);
+  box-shadow:0 3px 10px #172c3d09;
+}
+.ks-once { background:var(--tint); overflow-wrap:anywhere; }
+.ks-section-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 14px; margin-bottom:7px; }
+.ks-section-head h2 { display:flex; align-items:center; gap:9px; }
+.ks-section-head h2 .ks-icon { color:var(--accent); width:21px; height:21px; }
+.ks-kpis { display:grid; gap:10px; grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:16px; }
+.ks-member .ks-kpis { grid-template-columns:repeat(7,minmax(0,1fr)); margin:.95rem 0 0; }
+.ks-kpi {
+  min-width:0; display:flex; align-items:flex-start; gap:clamp(7px,1vw,15px);
+  padding:clamp(10px,1vw,17px); border:1px solid var(--line); border-radius:11px;
+  background:linear-gradient(145deg,#fff,#f5fafa);
+}
+.ks-member .ks-kpi { background:#fff; }
+.ks-kpi-icon {
+  display:grid; place-items:center; flex:none; width:clamp(32px,2.6vw,48px); aspect-ratio:1;
+  color:var(--accent); background:var(--tint); border-radius:50%;
+}
+.ks-kpi-icon .ks-icon { width:53%; height:53%; }
+.ks-kpi-icon.blue { color:var(--blue); background:var(--blue-tint); }
+.ks-kpi-icon.amber { color:var(--amber); background:var(--amber-tint); }
+.ks-kpi-icon.green { color:#087d56; background:#e3f5ec; }
+.ks-kpi-label { display:block; color:var(--muted); font-weight:650; }
+.ks-kpi-value { display:block; font-size:clamp(1.12rem,1.4vw,1.8rem); font-weight:800; line-height:1.2; font-variant-numeric:tabular-nums; margin-top:4px; overflow-wrap:anywhere; }
+.ks-member .ks-kpi-value { font-size:clamp(1rem,1.25vw,1.48rem); }
+.ks-kpi-note { display:block; color:var(--muted); font-size:.82rem; margin-top:3px; overflow-wrap:anywhere; }
+.ks-ring { width:85%; height:85%; transform:rotate(-90deg); }
+.ks-ring circle:first-child { stroke:#dceee6; }
+.ks-ring circle:last-child { stroke:#209967; }
+.ks-warning { display:block; color:var(--danger); font-weight:700; font-size:.85rem; }
+.ks-del { margin-inline-end:6px; }
+.ks-two-col { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.ks-two-col table { min-width:28rem; }
+.ks-table-scroll { max-width:100%; overflow:auto; overscroll-behavior-x:contain; border:1px solid var(--line); border-radius:9px; }
+table { border-collapse:separate; border-spacing:0; width:100%; min-width:37rem; font-size:.91rem; font-variant-numeric:tabular-nums; }
+.ks-calls table { min-width:69rem; }
+thead th { background:#eef3f8; color:#354c63; white-space:nowrap; }
+th,td { padding:.65rem .73rem; text-align:left; vertical-align:middle; border-bottom:1px solid #e5edf4; }
+tbody tr:nth-child(even) { background:#f8fbfd; }
+tbody tr:last-child>* { border-bottom:0; }
+tbody tr:hover { background:#f0f7fa; }
+td code,td time { white-space:nowrap; }
+code { font-family:"Cascadia Mono", Consolas, monospace; overflow-wrap:anywhere; }
+.ks-empty,.ks-calls tbody td[colspan] { padding:16px; color:var(--muted); }
+form { min-width:0; margin:.55rem 0; }
+label { color:var(--muted); font-size:.88rem; }
+input:not([type=hidden]),select,button,.ks-button {
+  min-height:36px; min-width:0; max-width:100%; padding:6px 10px;
+  border:1px solid #cad9e6; border-radius:8px; background:#fff; color:var(--ink); font:inherit;
+}
+button,.ks-button { display:inline-flex; align-items:center; justify-content:center; gap:6px; font-weight:650; text-decoration:none; cursor:pointer; background:#edf4fa; }
+button:hover,.ks-button:hover { background:var(--tint); }
+.ks-primary { color:#fff; background:var(--accent); border-color:var(--accent); }
+.ks-primary:hover { background:var(--accent-dark); }
+button:is([value=revoke_key],[value=delete_key],[value=delete_member],[value=clear_upstream_key]) { color:var(--danger); border-color:#e8c2ca; background:#fff; }
+button:is([value=revoke_key],[value=delete_key],[value=delete_member],[value=clear_upstream_key]):hover { background:var(--danger-tint); }
+th a.ks-sort { color:inherit; text-decoration:none; white-space:nowrap; }
+th a.ks-sort:hover { text-decoration:underline; }
+:is(a,button,input,select,summary,.ks-table-scroll):focus-visible { outline:2px solid #2666c4; outline-offset:2px; }
+.ks-inline { display:inline; }
+.ks-create { display:grid; grid-template-columns:minmax(8rem,1.4fr) minmax(8.5rem,1fr) repeat(2,minmax(8rem,1.1fr)) minmax(5.4rem,.7fr) auto; gap:9px; align-items:end; margin:14px 0; padding:10px; background:#f2f6fa; border:1px solid var(--line); border-radius:9px; }
+.ks-create label { display:grid; gap:3px; min-width:0; }
+.ks-create input { width:100%; }
+.ks-budget-field { min-width:0; display:grid; grid-template-columns:minmax(0,1fr) 3.65rem; gap:5px; align-items:end; }
+.ks-budget-field label { display:grid; gap:3px; min-width:0; }
+.ks-budget-field input,.ks-budget-field select { width:100%; }
+.ks-budget-field select { padding-inline:7px; }
+.ks-key-form { display:flex; align-items:end; gap:8px; max-width:690px; margin:12px 0; }
+.ks-key-form label { display:grid; flex:1; gap:3px; min-width:0; }
+.ks-key-form button,.ks-create button { white-space:nowrap; }
+.ks-key-settings { display:flex; align-items:end; flex-wrap:wrap; gap:7px; }
+.ks-key-settings label { display:grid; flex:1 1 11rem; gap:3px; }
+.ks-members table { min-width:48rem; }
+.ks-members tbody td { white-space:nowrap; }
+.ks-member-name { width:24%; min-width:11.5rem; max-width:22rem; overflow-wrap:anywhere; font-weight:700; }
+.ks-member-name small { display:block; font-weight:400; color:var(--muted); }
+.ks-member-drawer {
+  position:fixed; inset:0 0 0 auto; margin:0; padding:0; width:min(100%,36rem);
+  height:100vh; height:100dvh; max-width:100%; max-height:none; color:var(--ink);
+  border:0; border-left:1px solid var(--line); background:var(--canvas);
+  box-shadow:-12px 0 40px #182e4330; overflow:auto; overscroll-behavior:contain;
+}
+.ks-member-drawer:not([open]) { display:none; }
+.ks-member-drawer::backdrop { background:#13263663; }
+.ks-member-drawer-head {
+  position:sticky; z-index:1; top:0; display:flex; align-items:start; justify-content:space-between;
+  gap:12px; padding:16px 20px; border-bottom:1px solid var(--line); background:var(--surface);
+}
+.ks-member-drawer-head div { min-width:0; }
+.ks-member-drawer-head small { display:block; margin-top:5px; color:var(--muted); overflow-wrap:anywhere; }
+.ks-member-drawer-head form { flex:none; margin:0; }
+.ks-member-drawer-body { padding:14px 20px; display:grid; gap:12px; }
+.ks-member-group { padding:14px; border:1px solid var(--line); border-radius:10px; background:var(--surface); }
+.ks-member-group h3 { margin:0 0 8px; font-size:1rem; }
+.ks-member-group form { margin:0; }
+.ks-member-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr)); gap:8px; margin-bottom:8px; }
+.ks-member-fields label,.ks-member-key-create label { display:grid; gap:3px; min-width:0; }
+.ks-member-key-create { display:flex; flex-wrap:wrap; gap:8px; align-items:end; }
+.ks-member-key-create label { flex:1 1 10rem; }
+.ks-member-keys { list-style:none; margin:8px 0; padding:0; }
+.ks-member-keys li { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 10px; padding:6px 0; border-bottom:1px solid var(--line); }
+.ks-member-keys .ks-key-meta { min-width:0; flex:1 1 13rem; overflow-wrap:anywhere; }
+.ks-member-danger { border-color:#e8c2ca; }
+@media (max-width:480px) {
+  .ks-member-drawer-head,.ks-member-drawer-body { padding-inline:12px; }
+  .ks-member-fields { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+.ks-overview-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(245px,28%); gap:16px; align-items:start; }
+.ks-api-preview h3,.ks-connection-grid h3 { margin:0; font-size:1rem; }
+.ks-api-preview .ks-button { margin-top:8px; }
+.ks-api-url { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin:7px 0; }
+.ks-api-url code { min-width:0; flex:1 1 12em; border-radius:7px; padding:8px; background:#eef4f8; }
+.ks-api-url button[hidden] { display:none; }
+.ks-connection-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.ks-connection-grid article { min-width:0; padding:12px; border:1px solid var(--line); border-radius:9px; background:#f9fbfd; }
+.ks-connection-grid article p { margin:.35rem 0; }
+.ks-model-catalog table { min-width:54rem; }
+.ks-log-filter { display:flex; align-items:end; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.ks-log-filter label { display:grid; gap:4px; }
+.ks-log-filter select { width:min(18rem,100%); }
+.ks-pager,.ks-pager nav { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px 12px; }
+.ks-pager { margin-top:12px; color:var(--muted); font-size:.88rem; }
+.ks-page-disabled { opacity:.66; padding:5px; }
+.ks-analytics { container:analysis / inline-size; }
+.ks-analytics-grid { position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:14px; }
+.ks-analytics-title { align-self:center; }
+.ks-analytics-title p { margin:.25rem 0 0; font-size:.86rem; }
+.ks-chart-radio { position:absolute; width:1px; height:1px; min-height:0; padding:0; clip-path:inset(50%); }
+.ks-chart-switch { display:grid; grid-template-columns:repeat(4,auto); gap:4px; align-self:center; padding:4px; background:#f0f4f8; border-radius:10px; }
+.ks-chart-switch label { padding:6px 9px; text-align:center; border-radius:7px; white-space:nowrap; cursor:pointer; font-weight:650; }
+.ks-chart-switch label:hover { background:#e4edf5; }
+#ks-model-spend:checked ~ .ks-chart-switch label[for="ks-model-spend"],
+#ks-model-trend:checked ~ .ks-chart-switch label[for="ks-model-trend"],
+#ks-model-share:checked ~ .ks-chart-switch label[for="ks-model-share"],
+#ks-model-rank:checked ~ .ks-chart-switch label[for="ks-model-rank"] { background:var(--surface); color:var(--accent-dark); box-shadow:0 1px 4px #21374c1a; }
+#ks-model-spend:focus-visible ~ .ks-chart-switch label[for="ks-model-spend"],
+#ks-model-trend:focus-visible ~ .ks-chart-switch label[for="ks-model-trend"],
+#ks-model-share:focus-visible ~ .ks-chart-switch label[for="ks-model-share"],
+#ks-model-rank:focus-visible ~ .ks-chart-switch label[for="ks-model-rank"] { outline:2px solid #2666c4; outline-offset:1px; }
+.ks-chart-panel { display:none; min-width:0; grid-column:1/-1; border-top:1px solid var(--line); padding-top:14px; }
+#ks-model-spend:checked ~ .ks-chart-spend,#ks-model-trend:checked ~ .ks-chart-trend,
+#ks-model-share:checked ~ .ks-chart-share,#ks-model-rank:checked ~ .ks-chart-rank { display:block; }
+.ks-chart-panel h3 { margin:0; font-size:1.08rem; }
+.ks-chart-stat { margin:.25rem 0 .9rem; font-variant-numeric:tabular-nums; }
+.ks-chart-empty { display:grid; place-items:center; min-height:138px; margin:0; padding:14px; border:1px dashed var(--line); border-radius:9px; background:#f8fafc; text-align:center; }
+.ks-chart-time {
+  display:grid; grid-template-columns:3.6rem minmax(0,1fr); grid-template-rows:clamp(150px,15vw,245px) auto;
+  gap:6px 9px; padding-block:7px; font-size:.82rem; color:var(--muted); font-variant-numeric:tabular-nums;
+}
+.ks-chart-axis { display:flex; flex-direction:column; justify-content:space-between; text-align:right; line-height:1; }
+.ks-chart-plot { display:block; width:100%; height:100%; overflow:visible; }
+.ks-chart-gridline { stroke:var(--line); vector-effect:non-scaling-stroke; }
+.ks-chart-area { fill:var(--tint); }
+.ks-chart-line { stroke:var(--accent); stroke-width:2.5; stroke-linejoin:round; stroke-linecap:round; fill:none; vector-effect:non-scaling-stroke; }
+.ks-chart-dates { grid-column:2; display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); text-align:center; }
+.ks-chart-legend,.ks-chart-values ul,.ks-chart-ranking { display:grid; gap:6px; list-style:none; padding:0; margin:8px 0 0; }
+.ks-chart-spend .ks-chart-legend { grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr)); }
+.ks-chart-legend li { display:grid; grid-template-columns:12px minmax(0,1fr) auto auto; align-items:center; gap:7px; padding:6px 8px; border-radius:7px; background:#f4f7fa; font-size:.86rem; overflow-wrap:anywhere; }
+.ks-chart-dot { width:12px; height:12px; }
+.ks-chart-percent { color:var(--muted); font-variant-numeric:tabular-nums; }
+.ks-chart-values { display:block; margin-top:10px; color:var(--muted); font-size:.86rem; }
+.ks-chart-values summary { cursor:pointer; }
+.ks-chart-values ul { grid-template-columns:repeat(auto-fit,minmax(min(100%,123px),1fr)); }
+.ks-chart-values li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 8px; padding:6px 8px; border-radius:7px; background:#f4f7fa; }
+.ks-chart-values small { flex-basis:100%; overflow-wrap:anywhere; }
+.ks-chart-split { display:grid; grid-template-columns:minmax(140px,215px) minmax(0,1fr); align-items:center; gap:15px 24px; max-width:760px; }
+.ks-chart-donut { width:100%; max-width:215px; height:auto; justify-self:center; }
+.ks-chart-ranking { max-width:900px; }
+.ks-chart-ranking li { display:grid; grid-template-columns:2ch minmax(0,1fr) auto; align-items:center; gap:0 10px; padding:5px 0; }
+.ks-chart-rank-number { color:var(--muted); font-variant-numeric:tabular-nums; }
+.ks-chart-ranking meter { grid-column:2/-1; width:100%; height:9px; }
+.ks-chart-ranking meter::-webkit-meter-bar { border:0; background:#edf2f7; }
+.ks-chart-ranking meter::-webkit-meter-optimum-value { background:var(--accent); }
+.ks-chart-ranking meter::-moz-meter-bar { background:var(--accent); }
+@container panel (max-width:1100px) { .ks-member .ks-kpis { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+@container panel (max-width:850px) {
+  .ks-create { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .ks-two-col,.ks-overview-grid { grid-template-columns:minmax(0,1fr); gap:0; }
+}
+@container panel (max-width:660px) {
+  .ks-kpis,.ks-member .ks-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ks-upstream-state { display:none; }
+  .ks-connection-grid { grid-template-columns:minmax(0,1fr); }
+}
+@container analysis (max-width:620px) {
+  .ks-analytics-grid { grid-template-columns:minmax(0,1fr); }
+  .ks-chart-switch { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ks-chart-split { grid-template-columns:minmax(0,1fr); }
+  .ks-chart-donut { max-width:148px; }
+  .ks-chart-time { grid-template-columns:2.65rem minmax(0,1fr); gap:6px 4px; }
+  .ks-chart-dates { font-size:.74rem; }
+}
+@container panel (max-width:415px) { .ks-create { grid-template-columns:repeat(2,minmax(0,1fr)); } .ks-create button { grid-column:1/-1; } .ks-account summary span { max-width:6.5rem; } }
+@media (max-width:760px) {
+  .ks-shell { display:block; }
+  .ks-sidebar { position:static; height:auto; gap:10px; padding:10px 14px; border:0; border-bottom:1px solid var(--line); }
+  .ks-brand { padding:0; font-size:1.12rem; }
+  .ks-brand-mark { width:29px; height:29px; border-radius:8px; }
+  .ks-brand-mark .ks-icon { width:20px; height:20px; }
+  .ks-nav { display:flex; overflow:auto; }
+  .ks-nav a { padding:6px 8px; gap:6px; }
+  .ks-nav a .ks-icon { width:15px; height:15px; }
+  .ks-page-head { gap:8px; }
+}
+@media (prefers-reduced-motion:reduce) { .ks-chevron { transition:none; } }
+"""
+
+
+PANEL_ICONS = {
+    "cube": '<path d="m12 2 9 5v10l-9 5-9-5V7l9-5Z"/><path d="m3 7 9 5 9-5M12 12v10M7.5 4.5l9 5"/>',
+    "home": '<path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M9 21v-7h6v7"/>',
+    "users": '<circle cx="9" cy="8" r="3"/><path d="M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M17 5a3 3 0 0 1 0 6m2 4a4 4 0 0 1 3 4v2"/>',
+    "person": '<circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1Z"/>',
+    "key": '<path d="M15.5 4a5.5 5.5 0 0 0-5.2 7.3L3 18.6V21h3l1.1-1.1v-2h2v-2h2l1.7-1.7A5.5 5.5 0 1 0 15.5 4Z"/><path d="M16 8h.01"/>',
+    "database": '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>',
+    "list": '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h.01M8 12h.01M8 16h.01M12 8h4m-4 4h4m-4 4h4"/>',
+    "calendar": '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-13 6 2 2 4-4"/>',
+    "layers": '<path d="m2 8 10-5 10 5-10 5-10-5Zm0 4 10 5 10-5M2 16l10 5 10-5"/>',
+    "clock": '<path d="M6 3h12M6 21h12M7 3v4l5 5-5 5v4m10-18v4l-5 5 5 5v4"/>',
+    "activity": '<path d="M3 12h4l3-6 4 12 3-6h4"/>',
+    "check": '<path d="m5 12 4 4L19 6"/>',
+    "down": '<path d="m6 9 6 6 6-6"/>',
+    "exit": '<path d="M10 17l5-5-5-5m5 5H3m9-9h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/>',
+    "reload": '<path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/>',
+}
+
+
+def panel_icon(name, extra_class=""):
+    return (f'<svg class="ks-icon {extra_class}" viewBox="0 0 24 24" fill="none" '
+            f'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
+            f'stroke-linejoin="round" aria-hidden="true">{PANEL_ICONS[name]}</svg>')
+
+
+def panel_sidebar(label, links, view, path):
+    items = []
+    for target, icon, title in links:
+        current = ' class="active" aria-current="page"' if target == view else ""
+        items.append(f'<a href="{path}?view={target}"{current}>{panel_icon(icon)}{title}</a>')
+    return (f'<aside class="ks-sidebar"><div class="ks-brand">'
+            f'<span class="ks-brand-mark">{panel_icon("cube")}</span>KivaStep</div>'
+            f'<nav class="ks-nav" aria-label="{label}">{"".join(items)}</nav></aside>')
+
+
+def panel_account(label, member_id=None, *, path="/admin"):
+    identity = f'<small>ID：{html.escape(str(member_id))}</small>' if member_id is not None else ""
+    return f"""<div class="ks-identity"><details class="ks-account">
+<summary>{panel_icon("person")}<span>{html.escape(label)}</span>{panel_icon("down", "ks-chevron")}</summary>
+<div class="ks-account-menu"><button type="button" class="ks-logout" data-logout-url="{path}/logout">{panel_icon("exit")}退出登录</button></div>
+</details>{identity}</div>"""
+
+
+def panel_metric(symbol, label, value, note="", tone=""):
+    note_html = f'<span class="ks-kpi-note">{note}</span>' if note else ""
+    return f"""<div class="ks-kpi"><div class="ks-kpi-icon {tone}">{symbol}</div>
+<div><span class="ks-kpi-label">{label}</span><strong class="ks-kpi-value">{value}</strong>{note_html}</div></div>"""
+
+
+def panel_call_time(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return html.escape(str(value)) if value is not None else "—"
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(timezone.utc)
+    return f'<time datetime="{stamp.isoformat(timespec="seconds")}">{stamp:%Y-%m-%d %H:%M:%S}</time>'
+
+
+def panel_ttft(row):
+    """Time to first token in seconds, one decimal; '—' when the row predates the field."""
+    value = row.get("ttft_ms")
+    return f"{value / 1000:.1f}" if value is not None else "—"
+
+
+def panel_compact_tokens(value):
+    """Input/cache tokens: 0-999 as-is, >=1000 in thousands with one decimal,
+    trailing '.0' stripped (1000 -> 1k, 75415 -> 75.4k); None stays '—'.
+    Output/TPS/Credits are never compressed."""
+    if value is None:
+        return "—"
+    if value < 1000:
+        return f"{value:,}"
+    return f"{value / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+
+
+def panel_bucket_name(name):
+    """Display name for an upstream bucket: the subscription bucket is the Pro Plan."""
+    return "Pro Plan" if name == "subscription" else name
+
+
+def panel_remaining_cell(limit, remaining):
+    """Remaining as a one-decimal percent with the absolute value in small text."""
+    if type(limit) is int and type(remaining) is int and limit:
+        return f"{remaining / limit * 100:.1f}%<br><small>{remaining:,}</small>"
+    if type(remaining) is int:
+        return f"—<br><small>{remaining:,}</small>"
+    return "—"
+
+
+def panel_tps(row):
+    """Output tokens per second, one decimal. Streaming divides by the
+    seconds after the first frame; non-streaming (or rows without a
+    first-frame time) by the total seconds. '—' with no output or no
+    elapsed time, so there is never a division by zero."""
+    completion = row.get("completion_tokens")
+    latency = row.get("latency_ms")
+    if not completion or not latency:
+        return "—"
+    ttft = row.get("ttft_ms")
+    if ttft is not None and ttft < latency:
+        value = completion * 1000.0 / (latency - ttft)
+    else:
+        value = completion * 1000.0 / latency
+    return f"{value:.1f}"
+
+
+# Desensitized settlement reasons (Dot 2026-12-05): short fixed codes
+# stored in requests.settle_reason, never a prompt, body or Key.
+# upstream_http_<code> / upstream_http_<code>_midstream are built
+# dynamically; everything else is in this table.
+SETTLE_REASON_LABELS = {
+    "stream_done_usage": "收到 [DONE]，有用量",
+    "complete_usage": "完整响应，有用量",
+    "message_stop_usage": "收到 message_stop，有用量",
+    "stream_cut_no_usage": "流提前结束，无用量",
+    "done_no_usage": "收到 [DONE]，无用量",
+    "complete_no_usage": "响应完整，无用量",
+    "message_stop_no_usage": "收到 message_stop，无用量",
+    "no_frames_no_usage": "未收到任何帧",
+    "usage_conflict": "用量自相矛盾",
+    "message_invalid": "消息无效",
+    "cache_creation_unpriced": "含缓存写入，待定价",
+    "upstream_error_event": "上游 error 事件",
+    "upstream_timeout": "上游超时",
+    "upstream_unavailable": "上游不可用",
+    "upstream_bad_response": "上游响应异常",
+    "connection_reset": "连接被重置",
+    "client_disconnect": "客户端断开",
+    "upstream_key_missing": "未配置上游 Key",
+    "upstream_key_invalid": "上游 Key 无效",
+}
+
+
+def settle_reason_label(code):
+    """Chinese label for a settle_reason code; unknown codes pass through."""
+    if not code:
+        return ""
+    if code.startswith("upstream_http_"):
+        rest = code[len("upstream_http_"):]
+        midstream = rest.endswith("_midstream")
+        num = rest[:-len("_midstream")] if midstream else rest
+        if num.isdigit():
+            return f"上游 HTTP {num}" + ("（流中）" if midstream else "")
+    return SETTLE_REASON_LABELS.get(code, code)
+
+
+def panel_settle_reason(row):
+    """Status-cell extras for a log row. Unknown/released rows show the
+    desensitized reason visibly (that is the point: an unknown row's cause
+    must be readable at a glance); settled rows keep the table compact
+    and carry the reason only as a hover title. The upstream request id,
+    when recorded, rides in the same hover title for support queries.
+    Returns (visible_html, title_attr)."""
+    code = row.get("settle_reason")
+    label = settle_reason_label(code) if code else ""
+    upid = row.get("upstream_request_id")
+    title = label
+    if upid:
+        title = f"{title} · 上游请求 {upid}" if title else f"上游请求 {upid}"
+    visible = ""
+    if label and row.get("status") in ("unknown", "released"):
+        visible = f"<br><small>{html.escape(label)}</small>"
+    title_attr = f' title="{html.escape(title, quote=True)}"' if title else ""
+    return visible, title_attr
+
+
+def panel_url(address):
+    url = html.escape(address, quote=True)
+    return f'<div class="ks-api-url"><code>{url}</code><button type="button" data-copy-url="{url}" hidden>复制</button></div>'
+
+
+def panel_api_preview(path):
+    return f"""<section class="ks-api-preview"><div class="ks-section-head"><h2>{panel_icon("key")}API 信息</h2></div>
+<p>Step Plan · 消耗套餐 Credits</p><h3>OpenAI SDK Base URL</h3>
+{panel_url(PUBLIC_STEP_PLAN + "/v1")}
+<a class="ks-button" href="{path}?view=connection">查看接入地址和模型</a></section>"""
+
+
+def panel_connection():
+    routes = (
+        ("OpenAI SDK Base URL", PUBLIC_STEP_PLAN + "/v1", "OpenAI 兼容", ""),
+        ("Claude Code / Anthropic SDK Base URL", PUBLIC_STEP_PLAN, "Anthropic 兼容",
+         "填入 ANTHROPIC_BASE_URL。客户端会自动追加 /v1/messages，请勿填写完整请求地址。"),
+        ("Chat Completions", PUBLIC_STEP_PLAN + "/v1/chat/completions", "OpenAI 兼容 · 完整请求地址", ""),
+        ("Messages", PUBLIC_STEP_PLAN + "/v1/messages", "Anthropic 兼容 · 完整请求地址", ""),
+    )
+    cards = []
+    for name, address, detail, note in routes:
+        note_html = f"<p>{note}</p>" if note else ""
+        cards.append(f'<article><h3>{name}</h3><p>{detail}</p>{panel_url(address)}{note_html}</article>')
+    catalog = render_model_catalog(
+        [(model, kind) for model, kind, _, _ in MODEL_CATALOG],
+        MODELS, icon=panel_icon("layers"), hold_cap=MAX_HOLD_CREDITS)
+    return f"""<section><div class="ks-section-head"><h2>{panel_icon("key")}Step Plan 接入信息</h2></div>
+<p>Step Plan · 消耗套餐 Credits</p><div class="ks-connection-grid">{''.join(cards)}</div></section>
+{catalog}"""
+
+
+def panel_sort_link(path, view, extra, sort_param, dir_param, current_sort, current_dir, key, label, default_dir="desc"):
+    """GET sort link for a table header. Sorting is a plain GET, changes
+    no state, and keeps the no-store / bfcache behaviour. Clicking the
+    active column flips direction (arrow shows the current one);
+    clicking another column uses its default direction. extra carries
+    the filters to preserve; the page is reset to 1."""
+    if current_sort == key:
+        direction = "asc" if current_dir == "desc" else "desc"
+        arrow = " ↓" if current_dir == "desc" else " ↑"
+    else:
+        direction = default_dir
+        arrow = ""
+    query = {"view": view, **extra, sort_param: key, dir_param: direction}
+    return (f'<a class="ks-sort" href="{path}?{html.escape(urlencode(query), quote=True)}">'
+            f'{label}{arrow}</a>')
+
+
+def panel_log_filters(history, path):
+    model = history["model"]
+    models = dict.fromkeys((*MODELS, *(item[0] for item in MODEL_CATALOG), model))
+    options = "".join(f'<option value="{html.escape(item, quote=True)}"{" selected" if item == model else ""}>'
+                      f'{html.escape(item)}</option>' for item in models if item)
+    member_html = ""
+    members = history.get("members") or []
+    if members:
+        selected = history.get("member", "")
+        member_options = "".join(
+            f'<option value="{html.escape(m["id"], quote=True)}"'
+            f'{" selected" if m["id"] == selected else ""}>'
+            f'{html.escape(m["name"])}{"（已删除）" if m["deleted"] else ""}</option>'
+            for m in members)
+        member_html = (f'<label>成员 <select name="member">'
+                       f'<option value="">全部成员</option>{member_options}</select></label>')
+    key_value = html.escape(history.get("key", ""), quote=True)
+    return f"""<form class="ks-log-filter" method="get" action="{path}">
+<input type="hidden" name="view" value="logs">{member_html}
+<label>Key 前缀 <input name="key" maxlength="12" placeholder="如 859ddfea" value="{key_value}"></label>
+<label>模型 <select name="model">
+<option value="">全部模型</option>{options}</select></label>
+<input type="hidden" name="sort" value="{history["sort"]}"><input type="hidden" name="dir" value="{history["dir"]}">
+<button class="ks-primary" type="submit">查询</button><a class="ks-button" href="{path}?view=logs">重置</a></form>"""
+
+
+def panel_log_pager(history, path):
+    page, pages, total = history["page"], history["pages"], history["total"]
+    offset = history["offset"]
+
+    def link(label, destination):
+        if not 1 <= destination <= pages:
+            return f'<span class="ks-page-disabled">{label}</span>'
+        query = {"view": "logs", "page": destination}
+        for field in ("model", "member", "key", "sort", "dir"):
+            if history.get(field):
+                query[field] = history[field]
+        return f'<a class="ks-button" href="{path}?{html.escape(urlencode(query), quote=True)}">{label}</a>'
+
+    count = f"第 {offset + 1:,} – {offset + len(history['rows']):,} 条，共 {total:,} 条" if total else "共 0 条"
+    return f"""<footer class="ks-pager"><span>{count}</span><nav aria-label="使用日志分页">
+{link("上一页", page - 1)}<span>{page:,} / {pages:,}</span>{link("下一页", page + 1)}</nav></footer>"""
+
+
+def panel_admin_keys(keys, hidden, path, ksort="created", kdir="asc"):
+    entries = []
+    for key in keys:
+        active = key["enabled"]
+        state = '<span class="ks-status">启用</span>' if active else '<span class="ks-status off">已作废</span>'
+        mask = f"ksm_…{html.escape(key['key_prefix'])}"
+        actions = []
+        if active:
+            actions.append(f'<form class="ks-inline" method="post" action="/admin/members">{hidden}'
+                           f'<input type="hidden" name="key_id" value="{html.escape(key["id"], quote=True)}">'
+                           '<input type="hidden" name="view" value="keys"><button name="action" value="revoke_key">作废</button></form>')
+        actions.append(f'<form class="ks-inline ks-key-delete-form" method="post" action="/admin/members" data-key-mask="{mask}">{hidden}'
+                       f'<input type="hidden" name="key_id" value="{html.escape(key["id"], quote=True)}">'
+                       '<input type="hidden" name="view" value="keys"><button name="action" value="delete_key">删除</button></form>')
+        entries.append(f"""<tr><td>{html.escape(key['member_name'])}</td><td><code>{mask}</code></td>
+<td>{html.escape(key['label'] or '—')}</td><td>{panel_call_time(key['created_at'])}</td><td>{state}</td><td>{' '.join(actions)}</td></tr>""")
+    sort = lambda col, label, default="desc": panel_sort_link(
+        path, "keys", {}, "ksort", "kdir", ksort, kdir, col, label, default)
+    return f"""<section><div class="ks-section-head"><h2>{panel_icon("key")}成员 API Key</h2>
+<a class="ks-button" href="{path}?view=members">到成员页新建 Key</a></div>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="成员 API Key">
+<table><thead><tr><th>{sort("member", "成员", "asc")}</th><th>Key（掩码）</th><th>备注</th><th>{sort("created", "创建时间（UTC）")}</th><th>{sort("status", "状态")}</th><th>操作</th></tr></thead>
+<tbody>{''.join(entries) or '<tr><td class="ks-empty" colspan="6">没有 Key</td></tr>'}</tbody></table></div></section>"""
+
+
+def bfcache_script(nonce):
+    """The panel's own script (CSP nonce, no unsafe-inline). On pagehide
+    it drops one-time Key boxes and hides the whole document, so a
+    bfcache snapshot never shows old billing; on a persisted restore it
+    stays hidden and reloads, so only the currently logged-in account's
+    fresh page appears. Programmatic style changes are not blocked by
+    the style-src nonce, so the hide works without unsafe-inline."""
+    if not nonce:
+        return ""
+    return (f'<script nonce="{nonce}">'
+            "(function(){"
+            "function clearOnce(){document.querySelectorAll('.ks-once').forEach(function(n){n.remove();});}"
+            "document.querySelectorAll('[data-member-dialog]').forEach(function(b){"
+            "var dialog=document.getElementById(b.dataset.memberDialog);"
+            "b.addEventListener('click',function(){dialog.showModal();});});"
+            "document.querySelectorAll('form.ks-delete-form').forEach(function(f){"
+            "f.addEventListener('submit',function(e){"
+            "var n=f.getAttribute('data-member-name')||'';"
+            "if(!window.confirm('确定要删除成员「'+n+'」吗？该成员的全部 Key 立即失效，登录禁用；过去的调用记录保留原名、带已删除标记。')){e.preventDefault();}"
+            "});});"
+            "document.querySelectorAll('form.ks-key-delete-form').forEach(function(f){"
+            "f.addEventListener('submit',function(e){"
+            "var m=f.getAttribute('data-key-mask')||'';"
+            "if(!window.confirm('确定要删除 Key '+m+' 吗？删除后该 Key 立即失效，不可恢复；该成员的历史调用记录不受影响。')){e.preventDefault();}"
+            "});});"
+            "function hide(){document.documentElement.style.display='none';}"
+            "window.addEventListener('pagehide',function(){clearOnce();hide();});"
+            "window.addEventListener('pageshow',function(e){"
+            "if(e.persisted){clearOnce();hide();location.reload();}"
+            "else{document.documentElement.style.display='';}});"
+            "if(navigator.clipboard){document.querySelectorAll('[data-copy-url]').forEach(function(b){"
+            "b.hidden=false;b.addEventListener('click',function(){"
+            "navigator.clipboard.writeText(b.dataset.copyUrl).then(function(){b.textContent='已复制';},"
+            "function(){b.textContent='请手动复制';});"
+            "});});}"
+            "document.querySelectorAll('[data-copy-key]').forEach(function(b){"
+            "b.addEventListener('click',function(){"
+            "var box=b.closest('.ks-once');var code=box?box.querySelector('code'):null;"
+            "var text=code?code.textContent:'';"
+            "function done(ok){b.textContent=ok?'已复制':'请手动复制';"
+            "setTimeout(function(){b.textContent='复制';},2000);"
+            "if(!ok&&code){var r=document.createRange();r.selectNodeContents(code);"
+            "var s=window.getSelection();s.removeAllRanges();s.addRange(r);}}"
+            "if(navigator.clipboard&&navigator.clipboard.writeText){"
+            "navigator.clipboard.writeText(text).then(function(){done(true);},function(){done(false);});"
+            "}else{done(false);}"
+            "});});"
+            "document.querySelectorAll('.ks-logout').forEach(function(b){""b.addEventListener('click',function(){""var lurl=b.dataset.logoutUrl;""var done=false;var once=function(){if(!done){done=true;location.href=lurl;}};""try{var x=new XMLHttpRequest();""x.open('GET',lurl,true,'logout','logout-'+Math.random().toString(36).slice(2));""x.timeout=3000;x.onload=once;x.onerror=once;x.ontimeout=once;x.send();""setTimeout(once,3500);}catch(e){once();}""});});""})();</script>")
+
+
+def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflight=0, nonce="", *, view="overview", panel_path="/admin"):
+    """Member panel: own budget/usage, own Keys, and own calls only."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    hidden = f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+    token_box = (f'<aside class="ks-once"><strong>新 Key 仅显示一次</strong><br><code>{esc(new_token)}</code> '
+                 f'<button type="button" data-copy-key>复制</button><br>'
+                 f'请妥善保存，刷新后不再显示。</aside>') if new_token else ""
+    key_rows = []
+    for key in data.get("keys", []):
+        status = "启用" if key["enabled"] else "已作废"
+        status_class = "on" if key["enabled"] else "off"
+        mask = f"ksm_…{esc(key['key_prefix'])}"
+        actions = []
+        if key["enabled"]:
+            actions.append(f"""<form method="post" action="/user/keys" class="ks-inline">{hidden}"""
+                           f"""<input type="hidden" name="key_id" value="{esc(key['id'])}">"""
+                           f"""<button name="action" value="revoke_key">作废</button></form>""")
+        actions.append(f"""<form method="post" action="/user/keys" class="ks-inline ks-key-delete-form" data-key-mask="{mask}">{hidden}"""
+                       f"""<input type="hidden" name="key_id" value="{esc(key['id'])}">"""
+                       f"""<button name="action" value="delete_key">删除</button></form>""")
+        key_rows.append(f"""<tr><td><code>{mask}</code></td><td>{esc(key['label'] or '—')}</td>
+<td><time>{esc(key['created_at'])}</time></td><td><span class="ks-status {status_class}">{status}</span></td><td>{' '.join(actions)}</td></tr>""")
+    labels = {"settled": "已结算", "unknown": "待核对", "released": "已释放", "inflight": "处理中"}
+    status_classes = {"settled": "on", "unknown": "pending", "released": "released", "inflight": "running"}
+    remaining = max(0, member["budget"] - member["consumed"] - member["held_unknown"] - member["inflight"])
+    used = member["consumed"] + member["held_unknown"] + member["inflight"]
+    pct = (used / member["budget"] * 100) if member["budget"] else 0
+    available_arc = max(0, 100 - pct) if member["budget"] else 0
+    ring = f"""<svg class="ks-ring" viewBox="0 0 40 40" fill="none" stroke-width="4" aria-hidden="true">
+<circle cx="20" cy="20" r="16"/><circle cx="20" cy="20" r="16" pathLength="100" stroke-dasharray="{available_arc:.2f} 100"/></svg>"""
+    pct_note = f'<span class="ks-warning">已用 {pct:.1f}%</span>' if pct >= 80 else f"已用 {pct:.1f}%"
+    status = ["停用", "启用"][member["enabled"]]
+    status_class = "on" if member["enabled"] else "off"
+    rows = []
+    for row in data["recent"]:
+        num = lambda v: f"{v:,}" if v is not None else "—"
+        credits = f"{row['credits']:g}" if row.get("credits") is not None else "—"
+        latency = f"{row['latency_ms'] / 1000:.1f}" if row.get("latency_ms") is not None else "—"
+        key_cell = (f"<td><code>ksm_…{esc(row['key_mask'])}</code></td>" if row.get("key_mask")
+                    else "<td>—</td>")
+        overrun = ' <span class="ks-status off">超预留</span>' if row.get("overrun") else ""
+        reason_html, reason_title = panel_settle_reason(row)
+        rows.append(f"""<tr><td>{panel_call_time(row['at'])}</td><td>{esc(row['model'])}</td>{key_cell}
+<td><span class="ks-status {status_classes[row['status']]}"{reason_title}>{labels[row['status']]}</span>{overrun}{reason_html}</td>
+<td>{panel_compact_tokens(row.get('prompt_tokens'))}</td><td>{panel_compact_tokens(row.get('cached_input_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
+<td>{latency}</td><td>{panel_ttft(row)}</td><td>{panel_tps(row)}</td><td>{credits}</td><td><code>{esc(row['id'])}</code></td></tr>""")
+    sidebar = panel_sidebar("成员面板导航", PANEL_MEMBER_LINKS, view, panel_path)
+    if view == "keys":
+        title, description = "我的 API Key", "管理用于调用网关的个人 Key。"
+        content = f"""<section id="keys"><div class="ks-section-head"><h2>{panel_icon("key")}我的 Key</h2></div>
+<p>新建和作废立即生效。Key 明文只在新建时显示一次。</p>
+<form class="ks-key-form" method="post" action="/user/keys">{hidden}
+<label>新 Key 备注 <input name="label" maxlength="80" placeholder="如：本地开发、备用"></label>
+<button class="ks-primary" name="action" value="create_key">{panel_icon("key")}新建 Key</button></form>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的 Key（可横向滚动）"><table><thead><tr><th>Key（前缀）</th><th>备注</th><th>{panel_sort_link(panel_path, "keys", {}, "ksort", "kdir", data.get("ksort", "created"), data.get("kdir", "asc"), "created", "创建时间（UTC）")}</th><th>{panel_sort_link(panel_path, "keys", {}, "ksort", "kdir", data.get("ksort", "created"), data.get("kdir", "asc"), "status", "状态")}</th><th>操作</th></tr></thead>
+<tbody>{''.join(key_rows) or '<tr><td class="ks-empty" colspan="5">没有 Key</td></tr>'}</tbody></table></div></section>"""
+    elif view == "logs":
+        title, description = "使用日志", "查看本人调用、结算和缓存命中记录。"
+        history = data["history"]
+        log_extra = {}
+        for field in ("model", "key"):
+            if history.get(field):
+                log_extra[field] = history[field]
+        log_sort = lambda col, label, default="desc": panel_sort_link(
+            panel_path, "logs", log_extra, "sort", "dir",
+            history["sort"], history["dir"], col, label, default)
+        content = f"""<section class="ks-calls" id="calls"><div class="ks-section-head"><h2>{panel_icon("list")}使用日志</h2></div>
+{panel_log_filters(history, panel_path)}
+<p>缓存命中已计入输入 tokens。0 表示未命中，— 表示无记录。耗时与 TTFT 以秒显示（一位小数）。TTFT 为首帧耗时，非流式等于总耗时；TPS 为每秒输出 tokens。本页每 30 秒自动刷新。</p>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的最近调用（可横向滚动）"><table><thead><tr><th>{log_sort("time", "时间（UTC）")}</th><th>模型</th><th>Key（掩码）</th><th>状态</th><th>输入</th><th>缓存命中</th><th>输出</th><th>{log_sort("latency", "耗时/s")}</th><th>{log_sort("ttft", "TTFT/s")}</th><th>{log_sort("tps", "TPS")}</th><th>{log_sort("credits", "Credits")}</th><th>请求 ID</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan="12">没有调用</td></tr>'}</tbody></table></div>
+{panel_log_pager(history, panel_path)}</section>"""
+    elif view == "connection":
+        title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
+        content = panel_connection()
+    else:
+        title, description = "我的用量", "查看月度预算和最近 7 天的模型使用数据。"
+        status_badge = f'<span class="ks-status {status_class}">{status}</span>'
+        concurrency_note = f"当前在途 {inflight} · 全局 {global_inflight} / 8"
+        content = f"""<section id="budget"><div class="ks-section-head"><h2>{panel_icon("calendar")}我的月度预算</h2></div>
+<p>周期 {esc(data['period_utc'])}（UTC），单位为 Credits。所有 Key 共用成员并发上限。</p>
+<div class="ks-kpis">
+{panel_metric(panel_icon("activity"), "状态", status_badge, tone="green")}
+{panel_metric(panel_icon("layers"), "月预算", f"{member['budget']:,}")}
+{panel_metric(panel_icon("check"), "已结算", f"{member['consumed']:,}", tone="green")}
+{panel_metric(panel_icon("clock"), "待核对保留", f"{member['held_unknown']:,}", tone="amber")}
+{panel_metric(panel_icon("reload"), "在途", f"{member['inflight']:,}")}
+{panel_metric(ring, "可用预算", f"{remaining:,}", pct_note, tone="green")}
+{panel_metric(panel_icon("layers"), "并发上限", member["concurrency_limit"], concurrency_note)}
+</div></section>
+<div class="ks-overview-grid">
+{render_model_analytics(data.get("model_usage"))}
+{panel_api_preview(panel_path)}
+</div>"""
+    refresh_meta = '<meta http-equiv="refresh" content="30">' if view == "logs" else ""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh_meta}
+<title>KivaStep · {title}</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
+<div class="ks-shell ks-member">{sidebar}<main class="ks-main" id="top">
+<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
+{panel_account(member["name"], member["id"], path=panel_path)}</header>
+{token_box}{content}</main></div>{bfcache_script(nonce)}</html>"""
+
+
+def panel_budget_field(credits, label="月预算"):
+    unit = "M" if credits >= BUDGET_UNITS["M"] else "K"
+    value = Decimal(credits) / BUDGET_UNITS[unit]
+    options = "".join(f'<option value="{key}"{" selected" if key == unit else ""}>{key}</option>'
+                      for key in BUDGET_UNITS)
+    return f"""<div class="ks-budget-field">
+<label>{label} <input name="budget" type="number" min="0" step="any" required value="{value:f}"></label>
+<select name="budget_unit" aria-label="预算单位" title="K = 1,000 Credits，M = 1,000,000 Credits">{options}</select></div>"""
+
+
+def panel_members(data, hidden, inflight, path="/admin"):
+    esc = lambda value: html.escape(str(value), quote=True)
+    keys_by_member = {}
+    for key in data.get("keys", []):
+        keys_by_member.setdefault(key["member_id"], []).append(key)
+
+    rows = []
+    drawers = []
+    per_member_live = inflight.get("per_member", {})
+    for member in data["members"]:
+        mid = esc(member["id"])
+        name = esc(member["name"])
+        login = esc(member.get("login") or "")
+        account = f"账号：{login}" if login else '<span class="ks-warning">未设登录账号</span>'
+        status = "启用" if member["enabled"] else "停用"
+        status_class = "" if member["enabled"] else "off"
+        used = member["consumed"] + member["held_unknown"] + member["inflight"]
+        remaining = max(0, member["budget"] - used)
+        pct = used / member["budget"] * 100 if member["budget"] else 0
+        warn = f'<span class="ks-warning">已用 {pct:.0f}%</span>' if pct >= 80 else ""
+        live = per_member_live.get(member["id"], 0)
+        drawer_id = f"member-{mid}"
+        member_fields = f'{hidden}<input type="hidden" name="member_id" value="{mid}">'
+        rows.append(f"""<tr><th scope="row" class="ks-member-name">{name}<small>{mid}</small><small>{account}</small></th>
+<td><span class="ks-status {status_class}">{status}</span></td><td>{member['budget']:,}</td><td>{member['consumed']:,}</td>
+<td>{member['held_unknown']:,} / {member['inflight']:,}</td><td>{remaining:,}{warn}</td>
+<td>{member['concurrency_limit']}（在途 {live}）</td>
+<td><button type="button" aria-label="管理 {name}" aria-haspopup="dialog" aria-controls="{drawer_id}" data-member-dialog="{drawer_id}">管理成员</button></td>
+</tr>""")
+        key_items = []
+        for key in keys_by_member.get(member["id"], []):
+            key_status = ('<span class="ks-status">启用</span>' if key["enabled"]
+                          else '<span class="ks-status off">已作废</span>')
+            mask = f"ksm_…{esc(key['key_prefix'])}"
+            key_actions = []
+            if key["enabled"]:
+                key_actions.append(f"""<form method="post" action="/admin/members">{hidden}
+<input type="hidden" name="key_id" value="{esc(key['id'])}">
+<button name="action" value="revoke_key">作废</button></form>""")
+            key_actions.append(f"""<form method="post" action="/admin/members" class="ks-key-delete-form" data-key-mask="{mask}">{hidden}
+<input type="hidden" name="key_id" value="{esc(key['id'])}">
+<button name="action" value="delete_key">删除</button></form>""")
+            key_items.append(f"""<li><div class="ks-key-meta"><code>{mask}</code>
+{esc(key['label'] or '—')} · {panel_call_time(key['created_at'])}</div>{key_status}{' '.join(key_actions)}</li>""")
+        keys_html = f'<ul class="ks-member-keys">{"".join(key_items)}</ul>' if key_items else "<p>没有 Key</p>"
+        drawers.append(f"""<dialog class="ks-member-drawer" id="{drawer_id}" aria-labelledby="{drawer_id}-title">
+<header class="ks-member-drawer-head"><div><h2 id="{drawer_id}-title">{name}</h2><small>ID：{mid} · {account}</small></div>
+<form method="dialog"><button autofocus>关闭</button></form></header>
+<div class="ks-member-drawer-body">
+<div class="ks-member-group"><h3>预算与状态</h3><form method="post" action="/admin/members">{member_fields}
+<div class="ks-member-fields">
+{panel_budget_field(member['budget'], "预算")}
+<label>并发上限 <input name="concurrency_limit" type="number" min="1" max="8" required value="{member['concurrency_limit']}"></label>
+<label>状态 <select name="enabled"><option value="1" {'selected' if member['enabled'] else ''}>启用</option>
+<option value="0" {'selected' if not member['enabled'] else ''}>停用</option></select></label>
+</div><button class="ks-primary" name="action" value="update">保存</button></form></div>
+<div class="ks-member-group"><h3>登录账号</h3><form method="post" action="/admin/members">{member_fields}
+<div class="ks-member-fields">
+<label>登录账号 <input name="login" maxlength="64" placeholder="成员登录账号" value="{login}"></label>
+<label>登录密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 位"></label>
+</div><button name="action" value="set_login">设置账号密码</button></form></div>
+<div class="ks-member-group"><h3>API Key</h3>
+<form class="ks-member-key-create" method="post" action="/admin/members">{member_fields}
+<label>新 Key 备注 <input name="label" maxlength="80" placeholder="如：备用"></label>
+<button class="ks-primary" name="action" value="create_key">新建 Key</button></form>
+{keys_html}<form method="post" action="/admin/members">{member_fields}
+<button name="action" value="rotate">轮换 Key（作废全部旧 Key）</button></form></div>
+<div class="ks-member-group ks-member-danger"><h3>删除成员</h3>
+<form method="post" action="/admin/members" class="ks-delete-form" data-member-name="{name}">{member_fields}
+<button name="action" value="delete_member">删除成员</button></form></div>
+</div></dialog>""")
+    msort, mdir = data.get("msort", "name"), data.get("mdir", "asc")
+    member_sort = lambda col, label, default="desc": panel_sort_link(
+        path, "members", {}, "msort", "mdir", msort, mdir, col, label, default)
+    return f"""<section id="members"><div class="ks-section-head"><h2>{panel_icon("users")}成员与预算</h2></div>
+<p>周期 {esc(data['period_utc'])}（UTC）。1 K = 1,000 Credits，1 M = 1,000,000 Credits。</p>
+<form class="ks-create" method="post" action="/admin/members">{hidden}<label>名称 <input name="name" maxlength="80" placeholder="输入成员名称" required></label>
+{panel_budget_field(10_000)}
+<label>登录账号 <input name="login" maxlength="64" placeholder="成员登录账号"></label>
+<label>登录密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 位"></label>
+<label>并发上限 <input name="concurrency_limit" type="number" min="1" max="8" value="8" required></label>
+<button class="ks-primary" name="action" value="create">添加成员并生成 Key</button></form>
+<div class="ks-table-scroll ks-members" tabindex="0" role="region" aria-label="成员与预算（可横向滚动）"><table><thead><tr><th>{member_sort("name", "成员", "asc")}</th><th>状态</th><th>{member_sort("budget", "月预算")}</th><th>{member_sort("consumed", "已结算")}</th><th>待核对 / 在途</th><th>{member_sort("remaining", "可用预算")}</th><th>并发</th><th>管理</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td class="ks-empty" colspan="8">没有成员</td></tr>'}</tbody></table></div></section>{''.join(drawers)}"""
+
+
+def render(data, quota, csrf, new_token, key_tail=None, test_result=None, inflight=None, nonce="", *, view="overview", panel_path="/admin"):
+    esc = lambda v: html.escape(str(v), quote=True)
+    hidden = f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+    token_box = f'<aside class="ks-once">Key 仅显示一次： <code>{esc(new_token)}</code> <button type="button" data-copy-key>复制</button><br>请勿发群聊。<a href="{panel_path}?view=members">返回成员管理</a></aside>' if new_token else ""
+    inflight = inflight or {}
+    recent = []
+    labels = {"settled":"已结算","unknown":"待核对","released":"已释放","inflight":"处理中"}
+    status_classes = {"settled":"", "unknown":"pending", "released":"released", "inflight":"running"}
+    for row in data["recent"]:
+        num = lambda v: f"{v:,}" if v is not None else "—"
+        credits = f"{row['credits']:g}" if row.get("credits") is not None else "—"
+        latency = f"{row['latency_ms'] / 1000:.1f}" if row.get("latency_ms") is not None else "—"
+        release_btn = ""
+        if row["status"] == "unknown":
+            release_btn = (f"""<form method="post" action="/admin/members">{hidden}"""
+                f"""<input type="hidden" name="request_id" value="{esc(row['id'])}">"""
+                f"""<button name="action" value="release">释放</button></form>""")
+        name_html = esc(row['name'])
+        if row.get('deleted'):
+            name_html = '<span class="ks-status released ks-del">已删除</span>' + name_html
+        key_cell = (f"<td><code>ksm_…{esc(row['key_mask'])}</code></td>" if row.get("key_mask")
+                    else "<td>—</td>")
+        overrun = ' <span class="ks-status off">超预留</span>' if row.get("overrun") else ""
+        reason_html, reason_title = panel_settle_reason(row)
+        recent.append(f"""<tr><td>{panel_call_time(row['at'])}</td><td>{name_html}</td><td>{esc(row['model'])}</td>{key_cell}
+<td><span class="ks-status {status_classes[row['status']]}"{reason_title}>{labels[row['status']]}</span>{overrun}{reason_html}</td>
+<td>{panel_compact_tokens(row.get('prompt_tokens'))}</td><td>{panel_compact_tokens(row.get('cached_input_tokens'))}</td><td>{num(row.get('completion_tokens'))}</td>
+<td>{latency}</td><td>{panel_ttft(row)}</td><td>{panel_tps(row)}</td><td>{credits}</td>
+<td><code>{esc(row['id'])}</code></td><td>{release_btn}</td></tr>""")
+    if quota is None:
+        quota_html = "<p>保存上游官方密钥后可查看额度。</p>"
+    elif not quota["ok"]:
+        code = f"状态码 {quota['status']}" if quota["status"] else "无状态码"
+        quota_html = (f"<p><strong>官方额度读取失败：</strong>{esc(code)} · {esc(quota['reason'])}"
+                      f" · 耗时 {quota['latency_ms']:,} ms。未沿用旧值。</p>")
+    else:
+        num = lambda v: f"{v:,}" if type(v) is int else "—"
+        reset_text = quota["expires"]
+        bucket_rows = "".join(f"""<tr><th scope="row">{esc(panel_bucket_name(b['name']))}</th><td>{num(b['limit'])}</td>"""
+                             f"""<td>{num(b['used'])}</td><td>{panel_remaining_cell(b['limit'], b['remaining'])}</td>"""
+                             f"""<td>{esc(reset_text)}</td></tr>""" for b in quota["buckets"])
+        buckets_html = (f"""<div class="ks-table-scroll" tabindex="0" role="region" aria-label="上游官方额度（可横向滚动）"><table><thead><tr><th>额度桶</th><th>总额</th><th>已用</th><th>剩余</th>"""
+                        f"""<th>重置时间</th></tr></thead><tbody>{bucket_rows}</tbody></table></div>"""
+                        if bucket_rows else "<p>官方未返回额度桶。</p>")
+        checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        quota_html = (f"<p>检测时间：{checked_at}"
+                      f" · 耗时 {quota['latency_ms']:,} ms</p>{buckets_html}")
+    key_status = f"已设置（尾号 …{esc(key_tail)}）" if key_tail else "未设置"
+    if test_result is None:
+        test_html = "<p>尚未测试。测试只调用官方额度接口，不发聊天请求、不消耗调用额度。</p>"
+    elif not test_result["ok"]:
+        code = f"状态码 {test_result['status']}" if test_result["status"] else "无状态码"
+        test_html = (f"<p><strong>连通失败：</strong>{esc(code)} · {esc(test_result['reason'])}"
+                     f" · 耗时 {test_result['latency_ms']:,} ms</p>")
+    else:
+        num = lambda v: f"{v:,}" if type(v) is int else "—"
+        reset_text = test_result["expires"]
+        bucket_rows = "".join(f"""<tr><th scope="row">{esc(panel_bucket_name(b['name']))}</th><td>{num(b['limit'])}</td>"""
+                             f"""<td>{num(b['used'])}</td><td>{panel_remaining_cell(b['limit'], b['remaining'])}</td>"""
+                             f"""<td>{esc(reset_text)}</td></tr>""" for b in test_result["buckets"])
+        buckets_html = (f"""<div class="ks-table-scroll" tabindex="0" role="region" aria-label="StepFun 连通性额度明细（可横向滚动）"><table><thead><tr><th>额度桶</th><th>总额</th><th>已用</th><th>剩余</th>"""
+                        f"""<th>重置时间</th></tr></thead><tbody>{bucket_rows}</tbody></table></div>"""
+                        if bucket_rows else "<p>官方未返回额度桶。</p>")
+        checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        test_html = (f"<p><strong>连通成功</strong> · 检测时间：{checked_at}"
+                     f" · 耗时 {test_result['latency_ms']:,} ms</p>{buckets_html}")
+    member_count = len(data["members"])
+    settled_total = sum(m["consumed"] for m in data["members"])
+    held_total = sum(m["held_unknown"] for m in data["members"])
+    inflight_reserved = sum(m["inflight"] for m in data["members"])
+    global_live = inflight.get("global", 0)
+    sidebar = panel_sidebar("管理台导航", PANEL_ADMIN_LINKS, view, panel_path)
+    if quota is None:
+        quota_badge = '<span class="ks-status ks-upstream-state released">上游未配置</span>'
+    elif quota["ok"]:
+        quota_badge = f'<span class="ks-status ks-upstream-state">{panel_icon("check")}额度查询正常</span>'
+    else:
+        quota_badge = '<span class="ks-status ks-upstream-state off">额度查询失败</span>'
+    key_html = f"""<section id="upstream"><div class="ks-section-head">
+<h2>{panel_icon("key")}上游官方密钥</h2><span class="ks-status{' released' if not key_tail else ''}">{key_status}</span></div>
+<p>成员请求共用这枚 StepFun 凭据和官方额度。密钥只存服务器文件。</p>
+<form method="post" action="/admin/members" class="ks-key-settings">{hidden}
+<label>官方密钥 <input name="upstream_key" type="password" autocomplete="new-password" maxlength="512" placeholder="粘贴 StepFun 官方 key" required></label>
+<button class="ks-primary" name="action" value="save_upstream_key">保存密钥</button>
+<button name="action" value="clear_upstream_key" formnovalidate>清除密钥</button></form>
+<form method="post" action="/admin/members">{hidden}<button name="action" value="test_upstream">测试连通性</button></form>
+{test_html}</section>"""
+    header_status = ""
+    if view == "members":
+        title, description = "成员与预算", "分配预算、并发和成员登录权限。"
+        content = panel_members(data, hidden, inflight, panel_path)
+    elif view == "keys":
+        title, description = "API Key", "查看成员 Key 的启用状态并作废旧 Key。"
+        content = panel_admin_keys(data["keys"], hidden, panel_path,
+                                   data.get("ksort", "created"), data.get("kdir", "asc"))
+    elif view == "logs":
+        title, description = "使用日志", "按模型查询历史调用和 Credits 结算。"
+        history = data["history"]
+        log_extra = {}
+        for field in ("model", "member", "key"):
+            if history.get(field):
+                log_extra[field] = history[field]
+        log_sort = lambda col, label, default="desc": panel_sort_link(
+            panel_path, "logs", log_extra, "sort", "dir",
+            history["sort"], history["dir"], col, label, default)
+        content = f"""<section class="ks-calls" id="calls"><div class="ks-section-head"><h2>{panel_icon("list")}使用日志</h2></div>
+{panel_log_filters(history, panel_path)}
+<p>缓存命中已计入输入 tokens。0 表示未命中，— 表示无记录。仅待核对的调用可释放预留预算。耗时与 TTFT 以秒显示（一位小数）。TTFT 为首帧耗时，非流式等于总耗时；TPS 为每秒输出 tokens。本页每 30 秒自动刷新。</p>
+<div class="ks-table-scroll" tabindex="0" role="region" aria-label="最近调用和账单（可横向滚动）"><table><thead><tr><th>{log_sort("time", "时间（UTC）")}</th><th>成员</th><th>模型</th><th>Key（掩码）</th><th>状态</th><th>输入</th><th>缓存命中</th><th>输出</th><th>{log_sort("latency", "耗时/s")}</th><th>{log_sort("ttft", "TTFT/s")}</th><th>{log_sort("tps", "TPS")}</th><th>{log_sort("credits", "Credits")}</th><th>请求 ID</th><th>操作</th></tr></thead>
+<tbody>{''.join(recent) or '<tr><td colspan="14">没有调用</td></tr>'}</tbody></table></div>
+{panel_log_pager(history, panel_path)}</section>"""
+    elif view == "connection":
+        title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
+        content = panel_connection()
+    elif view == "upstream":
+        title, description = "上游设置", "配置官方凭据并查看 Step Plan 额度。"
+        header_status = quota_badge
+        content = f"""<div class="ks-two-col">{key_html}
+<section id="quota"><div class="ks-section-head"><h2>{panel_icon("database")}上游官方额度（Credits）</h2>
+<a class="ks-button" href="{panel_path}?view=upstream">{panel_icon("reload")}刷新</a></div>{quota_html}</section></div>"""
+    else:
+        title, description = "KivaStep 正式网关管理台", "查看成员预算、模型调用和 API 接入信息。"
+        header_status = quota_badge
+        content = f"""<div class="ks-kpis">
+{panel_metric(panel_icon("users"), "成员总数", member_count)}
+{panel_metric(panel_icon("database"), "本月已结算", f"{settled_total:,}", "Credits")}
+{panel_metric(panel_icon("clock"), "待核对 / 在途", f"{held_total:,} / {inflight_reserved:,}", "Credits", tone="blue")}
+{panel_metric(panel_icon("layers"), "全局在途", f"{global_live} / 8")}
+</div>
+<div class="ks-overview-grid">
+{render_model_analytics(data.get("model_usage"))}
+{panel_api_preview(panel_path)}
+</div>"""
+    refresh_meta = '<meta http-equiv="refresh" content="30">' if view == "logs" else ""
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh_meta}
+<title>{title} · KivaStep</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
+<div class="ks-shell">{sidebar}<main class="ks-main" id="top">
+<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div>
+<div class="ks-head-actions">{header_status}{panel_account("管理员", path=panel_path)}</div></header>
+{token_box}{content}</main></div>{bfcache_script(nonce)}</html>"""
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--state", type=Path, required=True)
+    p.add_argument("--admin-password-file", type=Path, required=True)
+    p.add_argument("--port", type=int, default=8775)
+    p.add_argument("--upstream-key-file", type=Path, default=UPSTREAM_KEY_FILE)
+    p.add_argument("--ready-file", type=Path)
+    a = p.parse_args()
+    try:
+        output_limits = parse_output_limits(os.environ.get("KIVASTEP_OUTPUT_LIMITS", "{}"))
+    except ValueError:
+        p.error("invalid KIVASTEP_OUTPUT_LIMITS: expected JSON mapping from Step Plan model to output cap")
+    os.umask(0o077)
+    a.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    password = a.admin_password_file.read_text().strip()
+    if len(password.encode()) > 200 or len(password) < 20:
+        p.error("admin password must be 20+ characters and at most 200 bytes")
+    with Path(str(a.state) + ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            p.error("another gateway owns this state")
+        with App(a.port, a.state, password, a.upstream_key_file, output_limits=output_limits) as server:
+            port = server.server_port
+            print(f"gateway admin http://127.0.0.1:{port}/admin [PROD REAL]", flush=True)
+            if a.ready_file:
+                a.ready_file.write_text(str(port), encoding="ascii")
+            server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
