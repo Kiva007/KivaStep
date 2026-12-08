@@ -48,7 +48,9 @@ func TestNonstreamDeadlineIncludesTLSHandshake(t *testing.T) {
 }
 
 func TestNonstreamUnexpectedEOFWithAdvertisedLength(t *testing.T) {
-	s := &session{ctx: context.Background(), resp: &http.Response{
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	s := &session{ctx: ctx, cancel: cancel, idle: time.Second, resp: &http.Response{
 		ContentLength: 100,
 		Body:          io.NopCloser(erroringBody{}),
 	}}
@@ -68,7 +70,7 @@ func TestUpgradedWorkerStillNegotiatesV2BeforeRead(t *testing.T) {
 	c, s := net.Pipe()
 	defer c.Close()
 	transport := &chatTransport{nonstreamDeadline: 110 * time.Second}
-	go serveWorker(s, fixtureV2Hello, transport, "", fixtureV3Hello)
+	go serveWorker(s, fixtureV2Hello, transport, "", workerOperations{chatNonstream: fixtureV3Hello})
 	_ = c.SetDeadline(time.Now().Add(time.Second))
 	if err := writeWire(c, wireHello, []byte(fixtureV2Hello)); err != nil {
 		t.Fatal(err)

@@ -16,7 +16,7 @@ type StepPlanWorker struct {
 
 func NewStepPlanWorker() *StepPlanWorker {
 	return &StepPlanWorker{transport: &chatTransport{
-		endpoint:   stepPlanEndpoint,
+		endpoint: stepPlanEndpoint, messagesEndpoint: stepPlanMessagesEndpoint,
 		step5First: 100 * time.Second, nonstreamDeadline: 110 * time.Second, idle: 15 * time.Second, dialTimeout: 15 * time.Second,
 		tlsConfig: &tls.Config{ServerName: "api.stepfun.com", MinVersion: tls.VersionTLS12},
 	}}
@@ -29,7 +29,11 @@ func (w *StepPlanWorker) ServeUnix(conn *net.UnixConn) {
 		_ = conn.Close()
 		return
 	}
-	serveWorker(conn, productionHello, w.transport, "", productionNonstreamHello)
+	// The Messages operations are isolated candidates. The live binary
+	// must not negotiate v4/v5 until that separate rollout is reviewed.
+	serveWorker(conn, productionHello, w.transport, "", workerOperations{
+		chatNonstream: productionNonstreamHello,
+	})
 }
 
 func sameUID(conn *net.UnixConn) bool {

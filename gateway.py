@@ -964,13 +964,18 @@ class App(ThreadingHTTPServer):
     def __init__(self, port, state, admin_password,
                  upstream_key_file=UPSTREAM_KEY_FILE, *, output_limits=None,
                  key_encryption_file=KEY_ENCRYPTION_FILE, go_worker_demo=None,
-                 go_worker_canary=None, go_worker_nonstream_candidate=None):
-        if go_worker_demo is not None and (go_worker_canary is not None or go_worker_nonstream_candidate is not None):
+                 go_worker_canary=None, go_worker_nonstream_candidate=None,
+                 go_worker_messages_stream_candidate=None, go_worker_messages_nonstream_candidate=None):
+        if go_worker_demo is not None and any(c is not None for c in (
+                go_worker_canary, go_worker_nonstream_candidate, go_worker_messages_stream_candidate,
+                go_worker_messages_nonstream_candidate)):
             raise ValueError("demo and production worker cannot share a gateway")
         self.go_worker_demo = go_worker_demo
         self._go_worker_canary = go_worker_canary
         # Phase 2A integration injection only, not reachable from CLI/env.
         self._go_worker_nonstream_candidate = go_worker_nonstream_candidate
+        self._go_worker_messages_stream_candidate = go_worker_messages_stream_candidate
+        self._go_worker_messages_nonstream_candidate = go_worker_messages_nonstream_candidate
         self._go_worker_lock = threading.Lock()
         self._go_worker_selected_active = 0
         self.output_limits = MappingProxyType(dict(output_limits or {}))
@@ -983,9 +988,16 @@ class App(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
 
     @contextmanager
-    def go_worker_admission(self, member_id, payload):
+    def go_worker_admission(self, member_id, payload, *, messages=False):
         streamed = payload.get("stream") is True
-        canary = self._go_worker_canary if streamed else self._go_worker_nonstream_candidate
+        if messages:
+            # Phase 2B/C isolation injection only. No production CLI/env hook.
+            canary = (self._go_worker_messages_stream_candidate if streamed
+                      else self._go_worker_messages_nonstream_candidate)
+            option = "go_worker_messages_candidate"
+        else:
+            canary = self._go_worker_canary if streamed else self._go_worker_nonstream_candidate
+            option = "go_worker_production" if streamed else "go_worker_nonstream_candidate"
         selected = {}
         if canary is not None:
             # Count also requests that have selected Go but have not yet
@@ -993,7 +1005,6 @@ class App(ThreadingHTTPServer):
             with self._go_worker_lock:
                 if canary.choose(member_id, payload):
                     self._go_worker_selected_active += 1
-                    option = "go_worker_production" if streamed else "go_worker_nonstream_candidate"
                     selected[option] = canary.socket_path
         try:
             yield selected
@@ -1390,8 +1401,9 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     req, bound = validated_messages(
                         self.body(MAX_CHAT_BODY), self.server.output_limits)
-                    rid = self.server.ledger.reserve(mid, token, req["model"], bound, client=self.client_ua())
-                    self.messages(req, mid, rid, received_at)
+                    with self.server.go_worker_admission(mid, req, messages=True) as worker_opt:
+                        rid = self.server.ledger.reserve(mid, token, req["model"], bound, client=self.client_ua())
+                        self.messages(req, mid, rid, received_at, **worker_opt)
                 finally:
                     self.server.limiter.release(mid)
             elif path == "/v1/audio/asr/sse":
@@ -1786,7 +1798,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-    def messages(self, req, mid, rid, received_at=None):
+    def messages(self, req, mid, rid, received_at=None, *, go_worker_messages_candidate=None):
         """Native Step Plan Messages via the B2 adapter transport.
 
         - Non-stream: complete only with a terminal message + valid usage
@@ -1966,7 +1978,9 @@ class Handler(BaseHTTPRequestHandler):
         upstream_start = time.monotonic()
         inbound_ms = int((upstream_start - inbound_start) * 1000)
         try:
-            with adapter.messages(req, obs) as payload:
+            worker_opt = ({"go_worker_messages_candidate": go_worker_messages_candidate}
+                          if go_worker_messages_candidate else {})
+            with adapter.messages(req, obs, **worker_opt) as payload:
                 # Non-streaming: the full message arrived with the
                 # `with` entry. Streaming: the first byte arrives
                 # with the first frame below.
@@ -2027,7 +2041,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 finish_once(False, reason=f"upstream_http_{exc.code}_midstream")
         except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as exc:
-            if isinstance(exc, TimeoutError) or (
+            if isinstance(exc, GoWorkerFailure):
+                reason = exc.reason
+            elif isinstance(exc, TimeoutError) or (
                     isinstance(exc, urllib.error.URLError)
                     and isinstance(exc.reason, TimeoutError)):
                 reason = "upstream_timeout"

@@ -6,6 +6,7 @@ production protocol acknowledgement.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+from email.message import Message
 import io
 import json
 import os
@@ -16,9 +17,11 @@ import struct
 from urllib.error import HTTPError
 
 
-START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE, HELLO, HELLO_ACK, JSON_RESULT = range(1, 11)
+START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE, HELLO, HELLO_ACK, JSON_RESULT, RAW_LINE = range(1, 12)
 _PROD_HELLO = b"kivastep/step-plan/production/chat/v2"
 _PROD_NONSTREAM_HELLO = b"kivastep/step-plan/production/chat_nonstream/v3"
+_PROD_MESSAGES_STREAM_HELLO = b"kivastep/step-plan/production/messages_stream/v4"
+_PROD_MESSAGES_NONSTREAM_HELLO = b"kivastep/step-plan/production/messages_nonstream/v5"
 _PROD_SOCKET = "/run/kivastep-go/chat.sock"
 _PROD_MARKER = "/run/kivastep-go-switch/enabled"
 _MEMBER_ID = re.compile(r"[a-f0-9]{16}")
@@ -79,6 +82,26 @@ class GoNonstreamCanary(GoWorkerCanary):
     def choose(self, member_id, payload):
         return (member_id == self.member_id and payload.get("stream", False) is False
                 and payload.get("model") in ("step-5", "step-5-preview")
+                and _operator_enabled(self.marker_path))
+
+
+@dataclass(frozen=True, slots=True)
+class GoMessagesStreamCandidate(GoWorkerCanary):
+    marker_path: str = "/run/kivastep-go-switch/messages-stream-enabled"
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("stream") is True
+                and payload.get("model") in ("step-5", "step-3.7-flash")
+                and _operator_enabled(self.marker_path))
+
+
+@dataclass(frozen=True, slots=True)
+class GoMessagesNonstreamCandidate(GoWorkerCanary):
+    marker_path: str = "/run/kivastep-go-switch/messages-nonstream-enabled"
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("stream", False) is False
+                and payload.get("model") in ("step-5", "step-3.7-flash")
                 and _operator_enabled(self.marker_path))
 
 
@@ -151,11 +174,48 @@ def _metadata(body):
     request_id = metadata.get("request_id")
     if request_id is not None and (not isinstance(request_id, str) or not _SAFE_ID.fullmatch(request_id)):
         raise GoWorkerFailure()
-    return metadata["status"], request_id
+    content_type = metadata.get("content_type")
+    if content_type is not None and (not isinstance(content_type, str) or len(content_type) > 128):
+        raise GoWorkerFailure()
+    return metadata["status"], request_id, content_type
+
+
+def _operation_wire(operation):
+    return {
+        "chat_nonstream": (3, _PROD_NONSTREAM_HELLO),
+        "messages_stream": (4, _PROD_MESSAGES_STREAM_HELLO),
+        "messages_nonstream": (5, _PROD_MESSAGES_NONSTREAM_HELLO),
+    }.get(operation)
+
+
+class _RemoteMessagesLines:
+    """Read exactly one bounded upstream raw line on demand."""
+
+    def __init__(self, conn, content_type):
+        self._conn = conn
+        self._ended = False
+        headers = Message()
+        if content_type is not None:
+            headers["content-type"] = content_type
+        self.is_sse = headers.get_content_type() == "text/event-stream"
+
+    def readline(self, limit):
+        if self._ended:
+            return b""
+        _socket_send(self._conn, NEXT)
+        msg, wire = _receive(self._conn, {RAW_LINE: min(_MAX_FRAME + 1, limit),
+                                          END: 0, FAILURE: 64})
+        if msg == END:
+            self._ended = True
+            return b""
+        if not wire:
+            raise GoWorkerFailure()  # not a synthetic EOF
+        return wire
 
 
 def _start_wire(model, payload, credential, operation=None):
-    version = 3 if operation is not None else 2 if credential is not None else 1
+    operation_wire = _operation_wire(operation)
+    version = operation_wire[0] if operation_wire is not None else 2 if credential is not None else 1
     envelope = {"version": version, "model": model, "body": payload}
     if operation is not None:
         envelope["operation"] = operation
@@ -178,7 +238,8 @@ def _start_wire(model, payload, credential, operation=None):
 @contextmanager
 def open_worker(path, model, payload, timeout, *, credential=None, operation=None):
     """One private socket per admission. No replay after possible dispatch."""
-    if operation is not None and (operation != "chat_nonstream" or credential is None):
+    operation_wire = _operation_wire(operation)
+    if operation is not None and (operation_wire is None or credential is None):
         raise GoWorkerFailure()
     try:
         conn = _connect(path)
@@ -189,14 +250,17 @@ def open_worker(path, model, payload, timeout, *, credential=None, operation=Non
             # The initial message contains no prompt, member Key, or provider
             # credential. An old demo/misconfigured listener cannot expose it.
             conn.settimeout(3)
-            hello = _PROD_NONSTREAM_HELLO if operation == "chat_nonstream" else _PROD_HELLO
+            hello = operation_wire[1] if operation_wire is not None else _PROD_HELLO
             _socket_send(conn, HELLO, hello)
             _, ack = _receive(conn, {HELLO_ACK: 128})
             if ack != hello:
                 raise GoWorkerFailure()
         # The worker owns upstream deadlines. IPC timeout/EOF is distinctly
         # not provider timeout and not proof of downstream cancellation.
-        conn.settimeout(timeout + 10)
+        # Legacy Messages stream budgets headers *after* TCP/TLS, each
+        # with up to 15s. Its IPC guard must not silently impose Chat's
+        # tighter total clock before the worker reports the true outcome.
+        conn.settimeout(timeout + (40 if operation == "messages_stream" else 10))
         _socket_send(conn, START, _start_wire(model, payload, credential, operation))
         msg, head = _receive(conn, {HEADERS: _MAX_META, FAILURE: 64,
                                     HTTP_FAILURE: _MAX_META + 1 + _MAX_REPLY})
@@ -204,15 +268,19 @@ def open_worker(path, model, payload, timeout, *, credential=None, operation=Non
             raw, sep, body = head.partition(b"\n")
             if not sep or len(raw) > _MAX_META or len(body) > _MAX_REPLY:
                 raise GoWorkerFailure()
-            status, _ = _metadata(raw)
+            status, _, _ = _metadata(raw)
             if not 300 <= status <= 599:
                 raise GoWorkerFailure()
             raise HTTPError("go-worker", status, "upstream HTTP error", {}, io.BytesIO(body))
-        status, request_id = _metadata(head)
+        status, request_id, content_type = _metadata(head)
         if not 200 <= status < 300:
             raise GoWorkerFailure()
 
-        if operation == "chat_nonstream":
+        if operation == "messages_stream":
+            yield request_id, _RemoteMessagesLines(conn, content_type)
+            return
+
+        if operation in ("chat_nonstream", "messages_nonstream"):
             def complete_body():
                 _, body = _receive(conn, {JSON_RESULT: _MAX_REPLY, FAILURE: 64})
                 return body

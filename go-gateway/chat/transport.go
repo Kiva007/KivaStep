@@ -9,12 +9,16 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"sync"
 	"time"
 )
 
 const upstreamChatPath = "/step_plan/v1/chat/completions"
+const upstreamMessagesPath = "/step_plan/v1/messages"
 const stepPlanEndpoint = "https://api.stepfun.com" + upstreamChatPath
+const stepPlanMessagesEndpoint = "https://api.stepfun.com" + upstreamMessagesPath
 
 var errUpstreamTimeout = errors.New("upstream deadline exceeded")
 
@@ -27,6 +31,7 @@ type LocalTransport struct {
 
 type chatTransport struct {
 	endpoint          string
+	messagesEndpoint  string
 	step5First        time.Duration
 	nonstreamDeadline time.Duration
 	idle              time.Duration
@@ -68,8 +73,9 @@ func NewLocalTransport(cfg LocalTransportConfig) (*LocalTransport, error) {
 	return &LocalTransport{
 		key: cfg.MockKey,
 		transport: &chatTransport{
-			endpoint:   (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamChatPath}).String(),
-			step5First: cfg.FirstEvent, idle: cfg.Idle, dialTimeout: cfg.Connect, tlsConfig: tlsCfg,
+			endpoint:         (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamChatPath}).String(),
+			messagesEndpoint: (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamMessagesPath}).String(),
+			step5First:       cfg.FirstEvent, idle: cfg.Idle, dialTimeout: cfg.Connect, tlsConfig: tlsCfg,
 		},
 	}, nil
 }
@@ -92,24 +98,64 @@ func (t *chatTransport) open(parent context.Context, body []byte, step5 bool, ke
 	if step5 {
 		absolute = t.step5First
 	}
-	return t.openWithBudget(parent, body, key, absolute, t.dialTimeout)
+	return t.openWithBudget(parent, t.endpoint, body, key, absolute, t.dialTimeout, false)
 }
 
 func (t *chatTransport) openNonstream(parent context.Context, body []byte, key string) (*session, error) {
 	// Match Python nonstream's dial/read backstop, with an absolute
 	// context deadline armed once for the entire upstream operation.
-	return t.openWithBudget(parent, body, key, t.nonstreamDeadline, t.nonstreamDeadline)
+	return t.openWithBudget(parent, t.endpoint, body, key, t.nonstreamDeadline, t.nonstreamDeadline, false)
 }
 
-func (t *chatTransport) openWithBudget(parent context.Context, body []byte, key string,
-	absolute, connect time.Duration) (*session, error) {
+func (t *chatTransport) openMessages(parent context.Context, body []byte, key string, streamed bool) (*session, error) {
+	if streamed {
+		// Match the *deployed* Python Messages transport, which is not
+		// Chat SSE's stricter first-complete-event/15s-idle policy:
+		// after TCP/TLS, one hard deadline for response headers; then
+		// every body read gets the full old budget, first or later.
+		s, err := t.openWithBudget(parent, t.messagesEndpoint, body, key, t.step5First, t.dialTimeout, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.firstEvent(); err != nil {
+			s.close()
+			return nil, err
+		}
+		s.idle = t.step5First
+		return s, nil
+	}
+	return t.openWithBudget(parent, t.messagesEndpoint, body, key, t.nonstreamDeadline, t.nonstreamDeadline, false)
+}
+
+func (t *chatTransport) openWithBudget(parent context.Context, endpoint string, body []byte, key string,
+	absolute, connect time.Duration, afterConnect bool) (*session, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	s := &session{ctx: ctx, cancel: cancel, idle: t.idle}
 	timeout := t.idle
 	if absolute > 0 {
 		timeout = absolute
-		s.deadline = time.Now().Add(absolute)
-		s.first = time.AfterFunc(absolute, func() { cancel(errUpstreamTimeout) })
+	}
+	var mu sync.Mutex
+	var timer *time.Timer
+	var deadline time.Time
+	armedOrFinished := false
+	arm := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !armedOrFinished {
+			armedOrFinished = true
+			deadline = time.Now().Add(absolute)
+			timer = time.AfterFunc(absolute, func() { cancel(errUpstreamTimeout) })
+		}
+	}
+	if absolute > 0 {
+		if !afterConnect {
+			arm()
+		} else {
+			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GotConn: func(httptrace.GotConnInfo) { arm() },
+			})
+		}
 	}
 	dial := (&net.Dialer{Timeout: connect}).DialContext
 	transport := &http.Transport{
@@ -124,8 +170,17 @@ func (t *chatTransport) openWithBudget(parent context.Context, body []byte, key 
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint, bytes.NewReader(body))
+	collectDeadline := func() {
+		mu.Lock()
+		// Trace hooks can be invoked concurrently, so an old callback
+		// cannot mutate the session after handing it to the caller.
+		armedOrFinished = true
+		s.first, s.deadline = timer, deadline
+		mu.Unlock()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
+		collectDeadline()
 		s.close()
 		return nil, err
 	}
@@ -136,6 +191,7 @@ func (t *chatTransport) openWithBudget(parent context.Context, body []byte, key 
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	s.resp, err = client.Do(req)
+	collectDeadline()
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			err = cause

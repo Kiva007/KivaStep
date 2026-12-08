@@ -28,6 +28,7 @@ const (
 	wireHello    byte = 8
 	wireHelloAck byte = 9
 	wireJSON     byte = 10
+	wireLine     byte = 11
 	wireStartCap      = maxBody + 64*1024
 )
 
@@ -85,24 +86,40 @@ func (t *LocalTransport) ServeDemoWorker(conn net.Conn) {
 
 const productionHello = "kivastep/step-plan/production/chat/v2"
 const productionNonstreamHello = "kivastep/step-plan/production/chat_nonstream/v3"
+const productionMessagesStreamHello = "kivastep/step-plan/production/messages_stream/v4"
+const productionMessagesNonstreamHello = "kivastep/step-plan/production/messages_nonstream/v5"
+
+type workerOperations struct {
+	chatNonstream     string
+	messagesStream    string
+	messagesNonstream string
+}
 
 var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.+=/-]{20,512}$`)
 
-func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureKey string, allowNonstream ...string) {
+func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureKey string, capabilities ...workerOperations) {
 	defer conn.Close()
 	fail := func(reason string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_ = writeWire(conn, wireFailure, []byte(reason))
 	}
-	version, key := 1, fixtureKey
+	version, key, operation := 1, fixtureKey, ""
+	var ops workerOperations
+	if len(capabilities) == 1 {
+		ops = capabilities[0]
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if hello != "" {
 		kind, got, err := readWire(conn, 128)
 		version = 2
 		approved := hello
-		if len(allowNonstream) == 1 && string(got) == allowNonstream[0] &&
-			transport != nil && transport.nonstreamDeadline > 0 {
-			approved, version = allowNonstream[0], 3
+		switch challenge := string(got); {
+		case ops.chatNonstream != "" && challenge == ops.chatNonstream && transport.nonstreamDeadline > 0:
+			approved, version, operation = challenge, 3, "chat_nonstream"
+		case ops.messagesStream != "" && challenge == ops.messagesStream && transport.messagesEndpoint != "" && transport.step5First > 0:
+			approved, version, operation = challenge, 4, "messages_stream"
+		case ops.messagesNonstream != "" && challenge == ops.messagesNonstream && transport.messagesEndpoint != "" && transport.nonstreamDeadline > 0:
+			approved, version, operation = challenge, 5, "messages_nonstream"
 		}
 		if err != nil || kind != wireHello || string(got) != approved {
 			fail("go_worker_ipc_failure")
@@ -126,8 +143,7 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	clear(raw)
 	if !valid || (version == 1 && start.Credential != "") ||
 		(version >= 2 && !credentialPattern.MatchString(start.Credential)) ||
-		(version < 3 && start.Operation != "") ||
-		(version == 3 && start.Operation != "chat_nonstream") {
+		start.Operation != operation {
 		fail("go_worker_ipc_failure")
 		return
 	}
@@ -141,9 +157,16 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
 	}
-	if json.Unmarshal(start.Body, &prepared) != nil ||
-		(start.Model != "step-5" && start.Model != "step-5-preview") ||
-		start.Model != prepared.Model || prepared.Stream == (version == 3) {
+	messages := version == 4 || version == 5
+	nonstream := version == 3 || version == 5
+	modelAllowed := start.Model == "step-5"
+	if messages {
+		modelAllowed = modelAllowed || start.Model == "step-3.7-flash"
+	} else {
+		modelAllowed = modelAllowed || start.Model == "step-5-preview"
+	}
+	if json.Unmarshal(start.Body, &prepared) != nil || !modelAllowed ||
+		start.Model != prepared.Model || prepared.Stream == nonstream {
 		fail("go_worker_ipc_failure")
 		return
 	}
@@ -158,7 +181,7 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(150 * time.Second))
 			k, _, err := readWire(conn, 0)
-			if err != nil || k != wireNext || version == 3 {
+			if err != nil || k != wireNext || nonstream {
 				return
 			}
 			select {
@@ -174,11 +197,14 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		return writeWire(conn, k, data)
 	}
 	var header = struct {
-		Status    int    `json:"status"`
-		RequestID string `json:"request_id,omitempty"`
+		Status      int    `json:"status"`
+		RequestID   string `json:"request_id,omitempty"`
+		ContentType string `json:"content_type,omitempty"`
 	}{}
 	var s *session
-	if version == 3 {
+	if messages {
+		s, err = transport.openMessages(ctx, start.Body, key, !nonstream)
+	} else if nonstream {
 		s, err = transport.openNonstream(ctx, start.Body, key)
 	} else {
 		s, err = transport.open(ctx, start.Body, true, key)
@@ -194,12 +220,21 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	if got := s.resp.Header.Get("X-Request-Id"); safeID.MatchString(got) && (version < 2 || !strings.Contains(got, key)) {
 		header.RequestID = got
 	}
+	if messages && !nonstream {
+		// Only the base media type matters to Python's get_content_type.
+		// Keep its decision in Python; no response payload/event parsing here.
+		header.ContentType, _, _ = strings.Cut(s.resp.Header.Get("Content-Type"), ";")
+		header.ContentType = strings.TrimSpace(header.ContentType)
+		if len(header.ContentType) > 128 {
+			header.ContentType = ""
+		}
+	}
 	metadata, _ := json.Marshal(header)
 	if header.Status >= 300 {
 		// Header block and original body are separate; the original
 		// application error bytes need not be valid UTF-8 or JSON.
 		var body []byte
-		if version == 3 {
+		if nonstream {
 			// Python releases on an explicit HTTP error; body read
 			// failures do not turn a known status into a model debit.
 			body, err = io.ReadAll(io.LimitReader(sessionReader{s}, maxReply))
@@ -222,7 +257,7 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 		_ = write(wireHTTP, data)
 		return
 	}
-	if version == 3 {
+	if nonstream {
 		// Headers are private observation data only. Python will not
 		// start its public response before validating the whole body
 		// and settling according to its existing durable ledger policy.
@@ -237,6 +272,13 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 			return
 		}
 		_ = write(wireJSON, body)
+		return
+	}
+	if messages {
+		if write(wireHeaders, metadata) != nil {
+			return
+		}
+		relayMessagesLines(ctx, next, s, write, fail)
 		return
 	}
 	if !s.sse() {

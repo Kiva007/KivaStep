@@ -807,7 +807,7 @@ class StepPlan:
                            first_event_deadline=deadline, idle_timeout=self.timeout)
 
     @contextmanager
-    def messages(self, body, observation):
+    def messages(self, body, observation, *, go_worker_messages_candidate=None):
         """Native Step Plan Messages, with no version/protocol conversion.
 
         Pass a fresh MessagesObservation. A non-stream response is observed
@@ -822,6 +822,28 @@ class StepPlan:
                        if (self.nonstream_deadline is not None
                            and body.get("stream") is not True)
                        else None)
+        if go_worker_messages_candidate is not None:
+            streamed = body.get("stream") is True
+            timeout = self.first_event_timeout if streamed else self.nonstream_deadline
+            if timeout is None or body.get("model") not in ("step-5", "step-3.7-flash"):
+                raise ValueError("isolated Messages worker requires an allowed model and transport budget")
+            operation = "messages_stream" if streamed else "messages_nonstream"
+            # Same exact per-request credential as Python's quota probes.
+            # Messages request fields pass unchanged; no forced Chat usage.
+            with open_worker(go_worker_messages_candidate, body["model"], body, timeout,
+                             credential=self._credential, operation=operation) as (request_id, payload):
+                observation.request_header_id = request_id
+                if streamed:
+                    if not payload.is_sse:
+                        raise ValueError("upstream is not Messages SSE")
+                    yield messages_sse_frames(payload, observation)
+                else:
+                    value = json.loads(payload())
+                    if not isinstance(value, dict):
+                        raise ValueError("invalid upstream object")
+                    observation.observe_message(value)
+                    yield value
+            return
         with self._open("messages", body) as response:
             got = response.headers.get("x-request-id")
             if got and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", got):

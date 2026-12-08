@@ -20,6 +20,8 @@ import (
 // sandbox. This binary cannot access production and is never shipped.
 const fixtureV2Hello = "kivastep/step-plan/offline-test-only/chat/v2"
 const fixtureV3Hello = "kivastep/step-plan/offline-test-only/chat_nonstream/v3"
+const fixtureV4Hello = "kivastep/step-plan/offline-test-only/messages_stream/v4"
+const fixtureV5Hello = "kivastep/step-plan/offline-test-only/messages_nonstream/v5"
 
 func TestWireFixtureWorkerProcess(t *testing.T) {
 	runFixtureWorkerProcess(t, 1)
@@ -31,6 +33,10 @@ func TestWireFixtureV2WorkerProcess(t *testing.T) {
 
 func TestWireFixtureV3WorkerProcess(t *testing.T) {
 	runFixtureWorkerProcess(t, 3)
+}
+
+func TestWireFixtureMessagesWorkerProcess(t *testing.T) {
+	runFixtureWorkerProcess(t, 4)
 }
 
 func runFixtureWorkerProcess(t *testing.T, version int) {
@@ -56,6 +62,9 @@ func runFixtureWorkerProcess(t *testing.T, version int) {
 		t.Fatal(err)
 	}
 	tr.transport.nonstreamDeadline = 350 * time.Millisecond
+	if version == 4 {
+		tr.transport.step5First = 400 * time.Millisecond
+	}
 	var l net.Listener
 	unixPath := os.Getenv("KIVASTEP_WIRE_TEST_UNIX")
 	if unixPath != "" {
@@ -95,8 +104,12 @@ func runFixtureWorkerProcess(t *testing.T, version int) {
 		// Distinct test handshake from production; an unmodified production
 		// client will never send credentials to this binary.
 		switch version {
+		case 4:
+			go serveWorker(c, fixtureV2Hello, tr.transport, "",
+				workerOperations{chatNonstream: fixtureV3Hello, messagesStream: fixtureV4Hello,
+					messagesNonstream: fixtureV5Hello})
 		case 3:
-			go serveWorker(c, fixtureV2Hello, tr.transport, "", fixtureV3Hello)
+			go serveWorker(c, fixtureV2Hello, tr.transport, "", workerOperations{chatNonstream: fixtureV3Hello})
 		case 2:
 			go serveWorker(c, fixtureV2Hello, tr.transport, "")
 		default:
