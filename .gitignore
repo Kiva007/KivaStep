@@ -8,3 +8,10 @@ admin.pass.txt
 stepfun.key
 __pycache__/
 *.pyc
+
+.env
+.env.*
+!.env.example
+*.sqlite-wal
+*.sqlite-shm
+.venv/
