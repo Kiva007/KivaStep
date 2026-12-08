@@ -715,7 +715,7 @@ class StepPlan:
             return quota_snapshot(self._json(response))
 
     @contextmanager
-    def chat(self, body, observation, *, go_worker_demo=None):
+    def chat(self, body, observation, *, go_worker_demo=None, go_worker_production=None):
         # The caller must already have persisted a unique Credit reservation.
         # No automatic model fallback, redirects or application-level retries.
         payload = dict(body)
@@ -746,10 +746,15 @@ class StepPlan:
         if streamed:
             observation.is_stream = True
             payload["stream_options"] = dict(payload.get("stream_options") or {}, include_usage=True)
-        if go_worker_demo is not None:
+        worker = go_worker_production or go_worker_demo
+        if worker is not None:
             if not streamed or first_event is None or payload.get("model") not in PEAK_MODELS:
-                raise ValueError("isolated worker requires Step-5/Preview streaming")
-            with open_worker(go_worker_demo, payload["model"], payload, first_event) as (request_id, frames):
+                raise ValueError("transport worker requires Step-5/Preview streaming")
+            # _credential is the same resolved value the HTTP handler uses
+            # for its pre/post probes; neither worker nor adapter rereads it.
+            credential = self._credential if go_worker_production is not None else None
+            with open_worker(worker, payload["model"], payload, first_event,
+                             credential=credential) as (request_id, frames):
                 observation.timing["headers_at"] = time.monotonic()
                 observation.request_header_id = request_id
 

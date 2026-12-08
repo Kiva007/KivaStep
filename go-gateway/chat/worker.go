@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"regexp"
+	"strings"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -23,13 +25,16 @@ const (
 	wireEnd      byte = 5
 	wireFailure  byte = 6
 	wireHTTP     byte = 7
+	wireHello    byte = 8
+	wireHelloAck byte = 9
 	wireStartCap      = maxBody + 64*1024
 )
 
 type workerStart struct {
-	Version int             `json:"version"`
-	Model   string          `json:"model"`
-	Body    json.RawMessage `json:"body"`
+	Version    int             `json:"version"`
+	Model      string          `json:"model"`
+	Body       json.RawMessage `json:"body"`
+	Credential string          `json:"credential,omitempty"`
 }
 
 func readWire(r io.Reader, cap int) (byte, []byte, error) {
@@ -73,14 +78,35 @@ func workerFailure(err error) string {
 // It does not validate membership, quote usage or have a connection to SQLite.
 // The phase 1b constructor is still loopback-only TLS; production is gated.
 func (t *LocalTransport) ServeDemoWorker(conn net.Conn) {
+	serveWorker(conn, "", t.transport, t.key)
+}
+
+const productionHello = "kivastep/step-plan/production/chat/v2"
+
+var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.+=/-]{20,512}$`)
+
+func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureKey string) {
 	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	kind, raw, err := readWire(conn, wireStartCap)
-	_ = conn.SetReadDeadline(time.Time{})
 	fail := func(reason string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_ = writeWire(conn, wireFailure, []byte(reason))
 	}
+	version, key := 1, fixtureKey
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if hello != "" {
+		kind, got, err := readWire(conn, 128)
+		if err != nil || kind != wireHello || string(got) != hello {
+			fail("go_worker_ipc_failure")
+			return
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if err := writeWire(conn, wireHelloAck, []byte(hello)); err != nil {
+			return
+		}
+		version = 2
+	}
+	kind, raw, err := readWire(conn, wireStartCap)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil || kind != wireStart || !utf8.Valid(raw) {
 		fail("go_worker_ipc_failure")
 		return
@@ -88,16 +114,26 @@ func (t *LocalTransport) ServeDemoWorker(conn net.Conn) {
 	var start workerStart
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if !json.Valid(raw) || dec.Decode(&start) != nil || start.Version != 1 {
+	valid := json.Valid(raw) && dec.Decode(&start) == nil && start.Version == version
+	clear(raw)
+	if !valid || (version == 1 && start.Credential != "") ||
+		(version == 2 && !credentialPattern.MatchString(start.Credential)) {
 		fail("go_worker_ipc_failure")
 		return
 	}
+	if version == 2 {
+		key = start.Credential
+		start.Credential = ""
+	}
 	// Explicit Phase 1b cohort keeps legacy Flash timeout differences and
 	// unrelated APIs outside this initial integration.
-	prepared, ok := obj(start.Body)
-	if !ok || (start.Model != "step-5" && start.Model != "step-5-preview") ||
-		start.Model != stringValue(prepared["model"]) ||
-		!bytes.Equal(prepared["stream"], []byte("true")) {
+	var prepared struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	if json.Unmarshal(start.Body, &prepared) != nil ||
+		(start.Model != "step-5" && start.Model != "step-5-preview") ||
+		start.Model != prepared.Model || !prepared.Stream {
 		fail("go_worker_ipc_failure")
 		return
 	}
@@ -131,7 +167,7 @@ func (t *LocalTransport) ServeDemoWorker(conn net.Conn) {
 		Status    int    `json:"status"`
 		RequestID string `json:"request_id,omitempty"`
 	}{}
-	s, err := t.open(ctx, start.Body, true)
+	s, err := transport.open(ctx, start.Body, true, key)
 	if err != nil {
 		if ctx.Err() == nil {
 			fail(workerFailure(err))
@@ -140,7 +176,7 @@ func (t *LocalTransport) ServeDemoWorker(conn net.Conn) {
 	}
 	defer s.close()
 	header.Status = s.resp.StatusCode
-	if got := s.resp.Header.Get("X-Request-Id"); safeID.MatchString(got) {
+	if got := s.resp.Header.Get("X-Request-Id"); safeID.MatchString(got) && (version != 2 || !strings.Contains(got, key)) {
 		header.RequestID = got
 	}
 	metadata, _ := json.Marshal(header)
@@ -148,6 +184,15 @@ func (t *LocalTransport) ServeDemoWorker(conn net.Conn) {
 		// Header block and original body are separate; the original
 		// application error bytes need not be valid UTF-8 or JSON.
 		body := s.errorBody(maxReply)
+		if version == 2 {
+			// Preserve normal upstream error bodies, but do not return an
+			// Authorization token if an upstream error happened to echo it.
+			body = bytes.ReplaceAll(body, []byte(key), []byte("[redacted]"))
+			body = bytes.ReplaceAll(body, []byte(strings.ReplaceAll(key, "/", "\\/")), []byte("[redacted]"))
+			if len(body) > maxReply {
+				body = body[:maxReply]
+			}
+		}
 		data := append(append(metadata, '\n'), body...)
 		_ = write(wireHTTP, data)
 		return

@@ -94,31 +94,34 @@ Python Unix admission helper to inject a socket. It is not a fallback or a
 production mode. It does not validate real Unix socket permissions, peer
 identity, systemd or Nginx. Do not combine it with real user or provider keys.
 
-### Gate for a production candidate (not implemented in this patch)
+## Phase 1c: opt-in Step Plan canary candidate
 
-1. Add a dedicated official constructor selecting **only**
-   `https://api.stepfun.com/step_plan/v1/chat/completions`, with ordinary system
-   CA + hostname verification, no redirects, no explicit proxy or direct-pay
-   fallback. Keep the fixture constructor physically separate.
-2. Resolve the official key **once** in Python at this reservation and use
-   the same key for its quota probes and the worker's inference (including
-   rotation while requests are in flight). For example, pass the ephemeral
-   resolved key in an authenticated dedicated AF_UNIX Start field: keep it
-   in memory only, never env, command line, persistent logs or diagnostics.
-   Two independently read or cached key files can make accounting evidence
-   refer to the wrong account; don't use that arrangement.
-3. Add a default-off gate that snapshots routing at admission and allowlists
-   only a dedicated test identity for Step-5/Preview SSE. Keep Flash and
-   any nonchat/nonstreaming route on Python. A gate flip affects new
-   admissions only; lost IPC after dispatch is not permission to replay.
-4. Prove same-UID Unix ownership/peer checks, no secret leakage, and HTTP
-   status/timeout/SSE/ledger parity on the deploy host with real Nginx,
-   an isolated ledger and TLS local mock. Verify real probe/key read
-   agreement using separate synthetic key identities in the fixture before
-   requesting natural limited production samples.
-5. Ship a private worker service with startup/socket readiness and pinned
-   SHA; do not expose a new public route. Begin with worker running and gate
-   off, drain extant streams when changing gate or replacing the worker,
-   and do not replace the Python ledger or restore a stale SQLite snapshot
-   as routine rollback. Follow up on the first naturally completed and any
-   naturally failed canary with request/dispatch/settlement counts.
+The Linux production worker is separate (`cmd/kivastep-stepplan-worker`).
+Its origin, system CA and hostname checks, and socket path are fixed. Python
+defaults to no selected cohort and accepts at most one stable member ID
+from startup configuration; a separate root-owned runtime marker is also
+required. The marker is sampled once before reservation and can be removed
+without disrupting already-selected or directly-routed requests. No SQLite
+schema/access changes. Build, isolation, activation and drain gates are in
+[the canary runbook](deploy/CANARY-RUNBOOK.md).
+
+Python resolves the official credential once and uses it for both existing
+probe calls and the admitted inference. v2 sends it in memory only, through
+a mutual same-UID Unix channel, after a v2 production-mode handshake that
+cannot be accepted by the v1 demo or isolated fixture. No environment,
+argv, traceback, persistent state or log output contains the Key. The tester
+must never use a real Key in any fixture shape.
+
+The v2 test process has its own protocol announcement. To exercise both
+versions over native Unix on a host that permits AF_UNIX:
+
+    (cd go-gateway && go build -trimpath -o /tmp/kivastep-transport-demo ./cmd/kivastep-transport-demo && \
+         go test -c -o /tmp/kivastep-go-wire-fixture ./chat)
+    KIVASTEP_TEST_GO_WORKER=/tmp/kivastep-transport-demo \
+      KIVASTEP_TEST_GO_V2_FIXTURE=/tmp/kivastep-go-wire-fixture \
+      python -m unittest -v test_go_chat_worker
+
+On sandboxes that deny AF_UNIX, protocol/SQLite parity can be tested with the
+existing explicit TCP fixture injection; it is **not** evidence for native
+socket permissions. The explicit TCP command above runs both the v1 and v2
+test-only processes as well.

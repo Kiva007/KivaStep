@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from threading import Lock
 import socket
 import ssl
 import struct
@@ -24,8 +25,11 @@ import stepfun_adapter
 import stepfun_worker
 
 WORKER = os.getenv("KIVASTEP_TEST_GO_WORKER")
+V2_WORKER = os.getenv("KIVASTEP_TEST_GO_V2_FIXTURE")
 TCP_FIXTURE = os.getenv("KIVASTEP_TEST_GO_IPC") == "tcp-fixture"
 KEY = "synthetic-provider-fixture-not-a-secret"
+ROTATED_KEY = "rotated-provider-fixture-not-a-secret"
+FIXTURE_V2_HELLO = b"kivastep/step-plan/offline-test-only/chat/v2"
 AUTH_FOR_WORKER = "kiva-mock-upstream-token"
 ORIGIN_PATH = "/step_plan/v1/chat/completions"
 TEXT = {"id": "chatcmpl-fixture", "model": "step-5", "choices": [{"delta": {"content": "fixture"}}]}
@@ -56,8 +60,9 @@ class LocalTLS(BaseHTTPRequestHandler):
         self.server.started.set()
         try:
             scenario = self.server.scenario
-            if scenario == "slow-head":
-                self.server.resume.wait(1.2)
+            if scenario == "slow-head" or (scenario == "gated-inflight"
+                    and self.headers.get("Authorization") == "Bearer " + ROTATED_KEY):
+                self.server.resume.wait(2)
             if scenario in ("http-500", "redirect"):
                 self.send_response(500 if scenario == "http-500" else 307)
                 self.send_header("Location", "/v1/chat/completions")
@@ -121,10 +126,15 @@ class GoWorkerParity(unittest.TestCase):
                        check=True, capture_output=True)
 
     @contextmanager
-    def phase(self, use_worker, scenario, *, fixture_budget=1_000_000):
+    def phase(self, use_worker, scenario, *, fixture_budget=1_000_000, v2=False, marker_on=True,
+              fake_v1=False, patch_probes=False):
         with tempfile.TemporaryDirectory(prefix="ks-wire-") as root:
             path = Path(root)
             worker_sock = str(path / "go.sock")
+            marker = path / "enabled"
+            if marker_on:
+                marker.touch(mode=0o600)
+            actual_marker_check = stepfun_worker._operator_enabled
             ready_file = path / "fixture-listen.txt"
 
             def fixture_connect(_):
@@ -166,17 +176,24 @@ class GoWorkerParity(unittest.TestCase):
                   patch.object(stepfun_adapter, "ROOT", upstream_root),
                   patch.object(stepfun_worker, "_connect",
                                fixture_connect if TCP_FIXTURE else stepfun_worker._connect),
-                  patch.object(gateway, "_probe_active", return_value=False),
+                  patch.object(stepfun_worker, "_PROD_HELLO",
+                               FIXTURE_V2_HELLO if v2 else stepfun_worker._PROD_HELLO),
+                  patch.object(stepfun_worker, "_operator_enabled",
+                               side_effect=lambda path: actual_marker_check(path, uid=os.geteuid())),
+                  patch.object(gateway, "_probe_active", return_value=patch_probes),
                   patch.object(gateway, "FIRST_EVENT_TIMEOUT", 0.30),
                   patch.object(gateway, "UPSTREAM_TIMEOUT", 0.20)):
                 worker = None
                 try:
                     if use_worker:
-                        if TCP_FIXTURE:
-                            argv = [WORKER, "-test.run=^TestWireFixtureWorkerProcess$"]
+                        if TCP_FIXTURE or v2:
+                            worker_binary = (V2_WORKER or WORKER) if v2 else WORKER
+                            argv = [worker_binary, ("-test.run=^TestWireFixtureV2WorkerProcess$"
+                                             if v2 and not fake_v1 else "-test.run=^TestWireFixtureWorkerProcess$")]
                             env = dict(os.environ, KIVASTEP_WIRE_TEST_ORIGIN=upstream_authority,
                                        KIVASTEP_WIRE_TEST_CA=str(self.cert),
-                                       KIVASTEP_WIRE_TEST_READY=str(ready_file))
+                                       KIVASTEP_WIRE_TEST_READY=str(ready_file),
+                                       KIVASTEP_WIRE_TEST_UNIX="" if TCP_FIXTURE else worker_sock)
                             bound_path = ready_file
                         else:
                             argv = [WORKER, "-socket", worker_sock, "-mock", upstream_authority,
@@ -197,7 +214,12 @@ class GoWorkerParity(unittest.TestCase):
                                              key_encryption_file=encryption_file)) as app:
                         member, token = app.ledger.create("fixture", fixture_budget)
                         if use_worker:
-                            app.go_worker_demo = (worker_sock, member)
+                            if v2:
+                                app._go_worker_canary = stepfun_worker.GoWorkerCanary(member, worker_sock, str(marker))
+                            else:
+                                app.go_worker_demo = (worker_sock, member)
+                        upstream.marker = marker
+                        upstream.auth_file = auth_file
                         yield app, member, token, upstream, worker
                 finally:
                     upstream.resume.set()
@@ -211,7 +233,8 @@ class GoWorkerParity(unittest.TestCase):
                         if worker.stderr:
                             worker.stderr.close()
 
-    def post(self, app, token, *, include_usage=False, model="step-5", reset_on_close=False):
+    def post(self, app, token, *, include_usage=False, model="step-5", reset_on_close=False,
+             body_override=None):
         conn = http.client.HTTPConnection("127.0.0.1", app.server_port, timeout=4)
         if reset_on_close:
             conn.connect()
@@ -219,7 +242,7 @@ class GoWorkerParity(unittest.TestCase):
         body = {"model": model, "stream": True, "max_completion_tokens": 32,
                 "messages": [{"role": "user", "content": "synthetic"}],
                 "stream_options": {"include_usage": include_usage}}
-        conn.request("POST", "/v1/chat/completions", json.dumps(body),
+        conn.request("POST", "/v1/chat/completions", json.dumps(body) if body_override is None else body_override,
                      {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
         return conn, conn.getresponse()
 
@@ -386,6 +409,181 @@ class GoWorkerParity(unittest.TestCase):
                 self.assertEqual((row["status"], row["consumed"]), ("settled", 394))
                 self.assertEqual(upstream.arrivals[-1][1], "Bearer " + expect)
             self.assertEqual(len(upstream.arrivals), 2)
+
+
+
+
+class CanaryGateUnit(unittest.TestCase):
+    def test_default_and_marker_fail_closed(self):
+        self.assertIsNone(gateway.App.__init__.__kwdefaults__["go_worker_canary"])
+        member = "a" * 16
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "enabled"
+            policy = stepfun_worker.GoWorkerCanary(member, str(Path(d) / "chat.sock"), str(marker))
+            for invalid_id in ("", "a" * 15, member + "," + member):
+                with self.assertRaises(ValueError):
+                    stepfun_worker.GoWorkerCanary(invalid_id)
+            self.assertFalse(policy.choose(member, {"stream": True, "model": "step-5"}))
+            marker.touch(mode=0o600)
+            self.assertTrue(stepfun_worker._operator_enabled(str(marker), uid=os.geteuid()))
+            marker.chmod(0o666)
+            self.assertFalse(stepfun_worker._operator_enabled(str(marker), uid=os.geteuid()))
+            marker.unlink()
+            (Path(d) / "target").touch(mode=0o600)
+            marker.symlink_to(Path(d) / "target")
+            self.assertFalse(stepfun_worker._operator_enabled(str(marker), uid=os.geteuid()))
+
+    def test_v2_challenge_failure_does_not_send_credential_or_prompt(self):
+        class WrongPeer:
+            def __init__(self):
+                self.writes = []
+                self.reply = bytearray(stepfun_worker._HEADER.pack(stepfun_worker.HELLO_ACK, 5) + b"wrong")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+            def settimeout(self, _):
+                pass
+
+            def sendall(self, data):
+                self.writes.append(data)
+
+            def recv_into(self, view):
+                n = min(len(view), len(self.reply))
+                view[:n] = self.reply[:n]
+                del self.reply[:n]
+                return n
+
+        peer = WrongPeer()
+        with patch.object(stepfun_worker, "_connect", return_value=peer):
+            with self.assertRaisesRegex(stepfun_worker.GoWorkerFailure, "^go_worker_ipc_failure$"):
+                with stepfun_worker.open_worker("/wrong", "step-5", {"prompt": "never sent"},
+                                                 1, credential=KEY):
+                    self.fail("wrong worker must not enter stream")
+        self.assertEqual(len(peer.writes), 1)
+        self.assertNotIn(KEY.encode(), peer.writes[0])
+        self.assertNotIn(b"never sent", peer.writes[0])
+
+    def test_start_wire_malformed_json_and_near_limit(self):
+        with self.assertRaises(stepfun_worker.GoWorkerFailure):
+            stepfun_worker._start_wire("step-5", {"unexpected": float("inf")}, KEY)
+        payload = {"messages": [{"role": "user", "content": "界" * ((16 * 1024 * 1024 - 200) // 3)}]}
+        wire = stepfun_worker._start_wire("step-5", payload, KEY)
+        self.assertLess(len(wire), stepfun_worker._MAX_START)
+        self.assertEqual(json.loads(wire)["body"], payload)
+        self.assertNotIn(b"\\u754c", wire[:1024])
+
+
+@unittest.skipUnless(V2_WORKER or (WORKER and TCP_FIXTURE),
+                     "build test-only v2 fixture binary (separate handshake)")
+class CanaryV2Parity(unittest.TestCase):
+    setUpClass = classmethod(GoWorkerParity.__dict__["setUpClass"].__func__)
+    phase = GoWorkerParity.phase
+    post = GoWorkerParity.post
+
+    def request_complete(self, app, token, *, raw=None):
+        conn, response = self.post(app, token, body_override=raw)
+        try:
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_current_request_key_is_shared_for_probe_before_after_and_inference(self):
+        with self.phase(True, "normal", v2=True, patch_probes=True) as (app, member, token, upstream, _):
+            probe_keys = []
+            lock = Lock()
+
+            def snapshot(key):
+                with lock:
+                    probe_keys.append(key)
+                    count = len(probe_keys)
+                    if count == 1:
+                        # Rotation while this request is already admitted
+                        # and before its upstream inference is dispatched.
+                        upstream.auth_file.write_text(ROTATED_KEY)
+                return {"state": "known", "observed_at_ms": count,
+                        "buckets": [{"type": "subscription", "remaining": str(1000 - count),
+                                     "total": "1000", "expires_at_ms": None, "resets_at_ms": None}]}
+
+            with patch.object(gateway, "_probe_quota_snapshot", side_effect=snapshot):
+                self.assertEqual(self.request_complete(app, token)[0], 200)
+                self.assertEqual(self.request_complete(app, token)[0], 200)
+            self.assertEqual(probe_keys, [KEY, KEY, ROTATED_KEY, ROTATED_KEY])
+            self.assertEqual([arrival[1] for arrival in upstream.arrivals],
+                             ["Bearer " + KEY, "Bearer " + ROTATED_KEY])
+            rows = app.ledger.summary(member)["recent"]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([(row["status"], row["consumed"]) for row in rows], [("settled", 394)] * 2)
+            self.assertTrue(all(json.loads(row["timing_json"])["chat_transport"] == "go_stepplan_v2"
+                                for row in rows))
+
+    def test_gate_off_uses_python_and_never_contacts_worker(self):
+        with self.phase(True, "normal", v2=True, marker_on=False, fake_v1=True) as (app, member, token, upstream, _):
+            self.assertEqual(self.request_complete(app, token)[0], 200)
+            row, = app.ledger.summary(member)["recent"]
+            self.assertEqual((row["status"], row["consumed"]), ("settled", 394))
+            self.assertNotIn("chat_transport", json.loads(row["timing_json"]))
+            self.assertEqual(len(upstream.arrivals), 1)
+
+    def test_kill_switch_does_not_change_inflight_route(self):
+        with self.phase(True, "gated-inflight", v2=True) as (app, member, token, upstream, _):
+            upstream.auth_file.write_text(ROTATED_KEY)
+            first = []
+
+            def complete_first():
+                first.append(self.request_complete(app, token))
+
+            run = threading.Thread(target=complete_first, daemon=True)
+            run.start()
+            self.assertTrue(upstream.started.wait(1))
+            self.assertEqual(app._go_worker_selected_active, 1)
+            upstream.marker.unlink()
+            upstream.auth_file.write_text(KEY)
+            self.assertEqual(self.request_complete(app, token)[0], 200)
+            self.assertEqual(app._go_worker_selected_active, 1)
+            upstream.resume.set()
+            run.join(2)
+            self.assertFalse(run.is_alive())
+            self.assertEqual(first[0][0], 200)
+            self.assertEqual(app._go_worker_selected_active, 0)
+            rows = app.ledger.summary(member)["recent"]
+            self.assertEqual(len(rows), 2)
+            transports = [json.loads(row["timing_json"]).get("chat_transport") for row in rows]
+            self.assertCountEqual(transports, [None, "go_stepplan_v2"])
+            self.assertEqual(len(upstream.arrivals), 2)
+
+    def test_wrong_worker_or_missing_after_selection_never_falls_back(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                with self.phase(True, "normal", v2=True, fake_v1=True) as (app, member, token, upstream, worker):
+                    if missing:
+                        worker.terminate()
+                        worker.wait(2)
+                    status, body = self.request_complete(app, token)
+                    self.assertEqual(status, 502)
+                    self.assertNotIn(KEY.encode(), body)
+                    self.assertEqual(len(upstream.arrivals), 0)
+                    row, = app.ledger.summary(member)["recent"]
+                    self.assertEqual((row["status"], row["settle_reason"], row["consumed"]),
+                                     ("unknown", "go_worker_ipc_failure", None))
+
+    def test_public_near_16_mib_cjk_passes_v2_without_expansion(self):
+        payload = {"model": "step-5", "stream": True, "max_tokens": 32,
+                   "messages": [{"role": "user", "content": "界" * ((16 * 1024 * 1024 - 200) // 3)}]}
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertLess(len(raw), 16 * 1024 * 1024)
+        self.assertGreater(len(raw), 16 * 1024 * 1024 - 200)
+        with self.phase(True, "normal", v2=True) as (app, member, token, upstream, _):
+            status, body = self.request_complete(app, token, raw=raw)
+            self.assertEqual(status, 200)
+            self.assertIn(b"[DONE]", body)
+            self.assertEqual(len(upstream.arrivals), 1)
+            self.assertEqual(upstream.arrivals[0][2]["messages"], payload["messages"])
+            row, = app.ledger.summary(member)["recent"]
+            self.assertEqual((row["status"], row["consumed"]), ("settled", 394))
 
 
 if __name__ == "__main__":

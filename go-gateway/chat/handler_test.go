@@ -242,6 +242,22 @@ func TestTimeoutScopesOverVerifiedTLS(t *testing.T) {
 			frame(w, use5)
 			frame(w, "[DONE]")
 		}, 200, "stream_done_usage", true, 550 * time.Millisecond, 65 * time.Millisecond},
+		{"dripped-headers-cannot-refresh-absolute-deadline", func(w http.ResponseWriter, r *http.Request) {
+			conn, out, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = out.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Drip: ")
+			_ = out.Flush()
+			for i := 0; i < 20; i++ {
+				time.Sleep(20 * time.Millisecond)
+				_ = out.WriteByte('x')
+				if out.Flush() != nil {
+					return
+				}
+			}
+		}, 502, "upstream_timeout", false, 145 * time.Millisecond, 65 * time.Millisecond},
 		{"delayed-header-over-budget", func(w http.ResponseWriter, r *http.Request) {
 			<-r.Context().Done()
 		}, 502, "upstream_timeout", false, 130 * time.Millisecond, 60 * time.Millisecond},

@@ -15,8 +15,10 @@ import http.client
 import json
 import math
 import os
+import queue
 import re
 import secrets
+import signal
 import socket
 import threading
 import time
@@ -40,7 +42,7 @@ from messages_usage import MessagesObservation
 from model_catalog_view import render_model_catalog
 from panel_analytics import overview_metrics, render_model_analytics
 from realtime_route import handle_realtime
-from stepfun_worker import GoWorkerFailure
+from stepfun_worker import GoWorkerCanary, GoWorkerFailure
 from stepfun_adapter import PLAN_PRICES, Observation, StepPlan, bucket_delta, quota_snapshot, quote, tokens
 
 MODELS = tuple(PLAN_PRICES)
@@ -961,10 +963,14 @@ def validated_messages(raw, output_limits=None):
 class App(ThreadingHTTPServer):
     def __init__(self, port, state, admin_password,
                  upstream_key_file=UPSTREAM_KEY_FILE, *, output_limits=None,
-                 key_encryption_file=KEY_ENCRYPTION_FILE, go_worker_demo=None):
-        # Isolated integration runner only. Public CLI never sets this.
-        # Value is (private AF_UNIX socket, one allowed fixture member id).
+                 key_encryption_file=KEY_ENCRYPTION_FILE, go_worker_demo=None,
+                 go_worker_canary=None):
+        if go_worker_demo is not None and go_worker_canary is not None:
+            raise ValueError("demo and production worker cannot share a gateway")
         self.go_worker_demo = go_worker_demo
+        self._go_worker_canary = go_worker_canary
+        self._go_worker_lock = threading.Lock()
+        self._go_worker_selected_active = 0
         self.output_limits = MappingProxyType(dict(output_limits or {}))
         self.upstream_key_file = upstream_key_file
         self.ledger = Ledger(state, key_encryption_file)
@@ -973,6 +979,44 @@ class App(ThreadingHTTPServer):
         self.csrf_secret = secrets.token_bytes(32)
         self._panel_quota_cache = None
         super().__init__(("127.0.0.1", port), Handler)
+
+    @contextmanager
+    def go_worker_admission(self, member_id, payload):
+        canary = self._go_worker_canary
+        selected = None
+        if canary is not None:
+            # Count also requests that have selected Go but have not yet
+            # reached IPC (reserve, upstream Key read, quota probe).
+            with self._go_worker_lock:
+                if canary.choose(member_id, payload):
+                    self._go_worker_selected_active += 1
+                    selected = canary.socket_path
+        try:
+            yield selected
+        finally:
+            if selected:
+                with self._go_worker_lock:
+                    self._go_worker_selected_active -= 1
+
+    def install_go_worker_drain_reporter(self):
+        # SIGUSR1 merely queues a signal-safe CPython SimpleQueue notification.
+        # Snapshot under the admission lock in a normal thread: if the
+        # marker just disappeared, even a selection which observed it
+        # immediately before unlink must be counted in the drain report.
+        requested = queue.SimpleQueue()
+
+        def report():
+            while True:
+                requested.get()
+                with self._go_worker_lock:
+                    selected = self._go_worker_selected_active
+                try:
+                    os.write(2, f"go_worker_selected_active={selected}\n".encode("ascii"))
+                except OSError:
+                    pass
+
+        threading.Thread(target=report, daemon=True, name="go-worker-drain-report").start()
+        signal.signal(signal.SIGUSR1, lambda _signum, _frame: requested.put(True))
 
     def issue_csrf(self, principal):
         """Form token bound to the principal it was issued for ("admin" or
@@ -1321,9 +1365,11 @@ class Handler(BaseHTTPRequestHandler):
                     # never reaches the upstream and leaves no ledger row.
                     if req["model"] == AUDIO_MODEL and mid not in AUDIO_CHAT_MEMBER_IDS:
                         raise Rejected(403, "audio_member_not_enabled")
-                    rid = self.server.ledger.reserve(mid, token, req["model"], bound, client=self.client_ua(),
-                                                     reasoning_effort=chat_reasoning_effort(req))
-                    self.chat(req, mid, rid, include_usage, received_at)
+                    with self.server.go_worker_admission(mid, req) as worker_socket:
+                        rid = self.server.ledger.reserve(mid, token, req["model"], bound, client=self.client_ua(),
+                                                         reasoning_effort=chat_reasoning_effort(req))
+                        self.chat(req, mid, rid, include_usage, received_at,
+                                  go_worker_production=worker_socket)
                 finally:
                     # Released on every exit path: success, stream break,
                     # upstream error, validation/reserve rejection.
@@ -1418,7 +1464,7 @@ class Handler(BaseHTTPRequestHandler):
         except Rejected as exc:
             self.error(exc.code, exc.error, ask_admin=(exc.error == "admin_login_required"))
 
-    def chat(self, req, mid, rid, include_usage, received_at=None):
+    def chat(self, req, mid, rid, include_usage, received_at=None, *, go_worker_production=None):
         """Real upstream via B2 StepPlan. settle exactly once per request.
 
         - Non-stream: complete only when the full JSON object arrived with a
@@ -1549,6 +1595,7 @@ class Handler(BaseHTTPRequestHandler):
                                     else UPSTREAM_TIMEOUT * 1000)),
                 "msg_hashes": prompt_msg_hashes(req.get("messages")),
                 "msg_count": len(req.get("messages") or []),
+                **({"chat_transport": "go_stepplan_v2"} if go_worker_production else {}),
             }, separators=(",", ":"))
             counts = row["usage_tokens"]
             # Prefer the protocol-level response id (chatcmpl-...), fall
@@ -1638,7 +1685,8 @@ class Handler(BaseHTTPRequestHandler):
         upstream_start = time.monotonic()
         inbound_ms = int((upstream_start - inbound_start) * 1000)
         try:
-            worker_opt = {"go_worker_demo": worker_socket} if worker_socket else {}
+            worker_opt = ({"go_worker_production": go_worker_production} if go_worker_production
+                          else {"go_worker_demo": worker_socket} if worker_socket else {})
             with adapter.chat(req, obs, **worker_opt) as payload:
                 # Non-streaming: the full response arrived with the
                 # `with` entry. Streaming: the stream is ready; the
@@ -4140,6 +4188,13 @@ def main():
         output_limits = parse_output_limits(os.environ.get("KIVASTEP_OUTPUT_LIMITS", "{}"))
     except ValueError:
         p.error("invalid KIVASTEP_OUTPUT_LIMITS: expected JSON mapping from Step Plan model to output cap")
+    member_id = os.environ.get("KIVASTEP_GO_CHAT_CANARY_MEMBER_ID", "").strip()
+    try:
+        canary = GoWorkerCanary(member_id) if member_id else None
+    except ValueError:
+        # A canary typo must never take the existing gateway offline.
+        canary = None
+        print("invalid Go chat canary configuration; Python transport retained", flush=True)
     os.umask(0o077)
     a.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     password = a.admin_password_file.read_text().strip()
@@ -4151,11 +4206,13 @@ def main():
         except BlockingIOError:
             p.error("another gateway owns this state")
         with App(a.port, a.state, password, a.upstream_key_file, output_limits=output_limits,
-                  key_encryption_file=a.key_encryption_file) as server:
+                 key_encryption_file=a.key_encryption_file, go_worker_canary=canary) as server:
             port = server.server_port
             print(f"gateway admin http://127.0.0.1:{port}/admin [PROD REAL]", flush=True)
             if a.ready_file:
                 a.ready_file.write_text(str(port), encoding="ascii")
+            if canary is not None:
+                server.install_go_worker_drain_reporter()
             server.serve_forever()
 
 

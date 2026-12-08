@@ -9,14 +9,27 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
 // Launch with go test -c when AF_UNIX itself is restricted by a test
 // sandbox. This binary cannot access production and is never shipped.
+const fixtureV2Hello = "kivastep/step-plan/offline-test-only/chat/v2"
+
 func TestWireFixtureWorkerProcess(t *testing.T) {
+	runFixtureWorkerProcess(t, false)
+}
+
+func TestWireFixtureV2WorkerProcess(t *testing.T) {
+	runFixtureWorkerProcess(t, true)
+}
+
+func runFixtureWorkerProcess(t *testing.T, v2 bool) {
+	t.Helper()
 	ready := os.Getenv("KIVASTEP_WIRE_TEST_READY")
 	if ready == "" {
 		t.Skip("standalone Python fixture starts this subprocess")
@@ -37,11 +50,27 @@ func TestWireFixtureWorkerProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	var l net.Listener
+	unixPath := os.Getenv("KIVASTEP_WIRE_TEST_UNIX")
+	if unixPath != "" {
+		info, statErr := os.Lstat(filepath.Dir(unixPath))
+		if !filepath.IsAbs(unixPath) || statErr != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+			t.Fatal("fixture socket path must be in its private temporary directory")
+		}
+		syscall.Umask(0077)
+		l, err = net.Listen("unix", unixPath)
+	} else {
+		l, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
+	if unixPath != "" {
+		if err := os.Chmod(unixPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(ready, []byte(l.Addr().String()), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +79,20 @@ func TestWireFixtureWorkerProcess(t *testing.T) {
 		if err != nil {
 			return
 		}
-		go tr.ServeDemoWorker(c)
+		if unixPath != "" {
+			unix, ok := c.(*net.UnixConn)
+			if !ok || !sameUID(unix) {
+				_ = c.Close()
+				continue
+			}
+		}
+		if v2 {
+			// Distinct test handshake from production; unmodified production
+			// clients will not send credentials to this binary.
+			go serveWorker(c, fixtureV2Hello, tr.transport, "")
+		} else {
+			go tr.ServeDemoWorker(c)
+		}
 	}
 }
 
@@ -107,5 +149,19 @@ func TestWorkerChannelCloseCancelsOrigin(t *testing.T) {
 				t.Fatal("worker did not cancel blocked origin on IPC close")
 			}
 		})
+	}
+}
+
+func TestDemoDoesNotAcknowledgeV2(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	go (&LocalTransport{}).ServeDemoWorker(s)
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	if err := writeWire(c, wireHello, []byte(productionHello)); err != nil {
+		t.Fatal(err)
+	}
+	k, payload, err := readWire(c, 128)
+	if err != nil || k != wireFailure || string(payload) != "go_worker_ipc_failure" {
+		t.Fatalf("v1 demo did not fail closed: kind %d error %v", k, err)
 	}
 }

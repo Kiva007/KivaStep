@@ -13,15 +13,20 @@ import (
 	"time"
 )
 
-const localUpstreamPath = "/step_plan/v1/chat/completions"
+const upstreamChatPath = "/step_plan/v1/chat/completions"
+const stepPlanEndpoint = "https://api.stepfun.com" + upstreamChatPath
 
 var errUpstreamTimeout = errors.New("upstream deadline exceeded")
 
 // LocalTransport is intentionally safe for the isolated milestone: it cannot
 // dial an arbitrary hostname, consult HTTP_PROXY, follow redirects, or retry.
 type LocalTransport struct {
+	transport *chatTransport
+	key       string
+}
+
+type chatTransport struct {
 	endpoint    string
-	key         string
 	step5First  time.Duration
 	idle        time.Duration
 	dialTimeout time.Duration
@@ -60,9 +65,11 @@ func NewLocalTransport(cfg LocalTransportConfig) (*LocalTransport, error) {
 		tlsCfg = cfg.TLS.Clone()
 	}
 	return &LocalTransport{
-		endpoint: (&url.URL{Scheme: "https", Host: cfg.Authority, Path: localUpstreamPath}).String(),
-		key:      cfg.MockKey, step5First: cfg.FirstEvent, idle: cfg.Idle,
-		dialTimeout: cfg.Connect, tlsConfig: tlsCfg,
+		key: cfg.MockKey,
+		transport: &chatTransport{
+			endpoint:   (&url.URL{Scheme: "https", Host: cfg.Authority, Path: upstreamChatPath}).String(),
+			step5First: cfg.FirstEvent, idle: cfg.Idle, dialTimeout: cfg.Connect, tlsConfig: tlsCfg,
+		},
 	}, nil
 }
 
@@ -76,6 +83,10 @@ type session struct {
 }
 
 func (t *LocalTransport) open(parent context.Context, body []byte, step5 bool) (*session, error) {
+	return t.transport.open(parent, body, step5, t.key)
+}
+
+func (t *chatTransport) open(parent context.Context, body []byte, step5 bool, key string) (*session, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	s := &session{ctx: ctx, cancel: cancel, idle: t.idle}
 	timeout := t.idle
@@ -105,8 +116,8 @@ func (t *LocalTransport) open(parent context.Context, body []byte, step5 bool) (
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if t.key != "" {
-		req.Header.Set("Authorization", "Bearer "+t.key)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	s.resp, err = client.Do(req)
 	if err != nil {

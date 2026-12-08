@@ -238,7 +238,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "{\"status\":\"ok\",\"mode\":\"isolated-go-demo\"}\n")
 		return
 	}
-	if r.Method != http.MethodPost || (r.URL.Path != localUpstreamPath && r.URL.Path != "/v1/chat/completions") {
+	if r.Method != http.MethodPost || (r.URL.Path != upstreamChatPath && r.URL.Path != "/v1/chat/completions") {
 		httpError(w, 404, "not_found")
 		return
 	}

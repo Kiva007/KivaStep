@@ -1,9 +1,11 @@
-"""Isolated Chat Completions transport worker protocol (version 1).
+"""Versioned Chat Completions transport bridge; Python owns the ledger.
 
-This module cannot select an official upstream, obtain/send a provider Key, or
-write the Python ledger. Its only intended caller is the injected demo path.
+Demo v1 never includes a provider Key. Production v2 sends the already-resolved
+Key only after private same-UID Unix peer validation and the worker's explicit
+production protocol acknowledgement.
 """
 from contextlib import contextmanager
+from dataclasses import dataclass
 import io
 import json
 import os
@@ -14,7 +16,12 @@ import struct
 from urllib.error import HTTPError
 
 
-START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE = range(1, 8)
+START, NEXT, HEADERS, DATA, END, FAILURE, HTTP_FAILURE, HELLO, HELLO_ACK = range(1, 10)
+_PROD_HELLO = b"kivastep/step-plan/production/chat/v2"
+_PROD_SOCKET = "/run/kivastep-go/chat.sock"
+_PROD_MARKER = "/run/kivastep-go-switch/enabled"
+_MEMBER_ID = re.compile(r"[a-f0-9]{16}")
+_CREDENTIAL = re.compile(r"[A-Za-z0-9_.+=/-]{20,512}")
 _HEADER = struct.Struct("!BI")
 _PEER = struct.Struct("3i")
 _MAX_START = 16 * 1024 * 1024 + 64 * 1024
@@ -30,6 +37,38 @@ class GoWorkerFailure(OSError):
     def __init__(self, reason="go_worker_ipc_failure"):
         self.reason = reason if reason in _FAILURES else "go_worker_ipc_failure"
         super().__init__(self.reason)
+
+
+def _operator_enabled(marker_path, *, uid=0):
+    # The operator owns both the regular enable marker and its directory.
+    # A symlink, mode drift, non-root owner, unavailable file or directory
+    # is equivalent to OFF. No path components come from member requests.
+    try:
+        directory = os.lstat(os.path.dirname(marker_path))
+        marker = os.lstat(marker_path)
+    except OSError:
+        return False
+    return (stat.S_ISDIR(directory.st_mode) and directory.st_uid == uid
+            and not (stat.S_IMODE(directory.st_mode) & 0o022)
+            and stat.S_ISREG(marker.st_mode) and marker.st_uid == uid
+            and marker.st_nlink == 1 and not (stat.S_IMODE(marker.st_mode) & 0o022))
+
+
+@dataclass(frozen=True, slots=True)
+class GoWorkerCanary:
+    member_id: str
+    socket_path: str = _PROD_SOCKET
+    marker_path: str = _PROD_MARKER
+
+    def __post_init__(self):
+        if (not isinstance(self.member_id, str) or not _MEMBER_ID.fullmatch(self.member_id)
+                or not os.path.isabs(self.socket_path) or not os.path.isabs(self.marker_path)):
+            raise ValueError("invalid Go worker canary configuration")
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("stream") is True
+                and payload.get("model") in ("step-5", "step-5-preview")
+                and _operator_enabled(self.marker_path))
 
 
 def _connect(path):
@@ -104,22 +143,44 @@ def _metadata(body):
     return metadata["status"], request_id
 
 
-@contextmanager
-def open_worker(path, model, payload, timeout):
-    """One socket per request. Never falls back after possible dispatch."""
-    wire = json.dumps({"version": 1, "model": model, "body": payload},
-                      allow_nan=False, separators=(",", ":")).encode()
+def _start_wire(model, payload, credential):
+    envelope = {"version": 2 if credential is not None else 1, "model": model, "body": payload}
+    if credential is not None:
+        if not isinstance(credential, str) or not _CREDENTIAL.fullmatch(credential):
+            raise GoWorkerFailure()
+        envelope["credential"] = credential
+    try:
+        # Avoid doubling near-limit CJK requests at the internal boundary.
+        # Preserve escaped surrogate values for the original JSON parser.
+        wire = json.dumps(envelope, allow_nan=False, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8", "backslashreplace")
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise GoWorkerFailure() from exc
     if len(wire) > _MAX_START:
         raise GoWorkerFailure()
+    return wire
+
+
+@contextmanager
+def open_worker(path, model, payload, timeout, *, credential=None):
+    """One private socket per admission. No replay after possible dispatch."""
     try:
         conn = _connect(path)
     except (OSError, ValueError) as exc:
         raise GoWorkerFailure() from exc
     with conn:
-        # Worker classifies real upstream deadlines. This independent guard
-        # covers a missing/broken IPC peer and must not masquerade as one.
+        if credential is not None:
+            # The initial message contains no prompt, member Key, or provider
+            # credential. An old demo/misconfigured listener cannot expose it.
+            conn.settimeout(3)
+            _socket_send(conn, HELLO, _PROD_HELLO)
+            _, ack = _receive(conn, {HELLO_ACK: 128})
+            if ack != _PROD_HELLO:
+                raise GoWorkerFailure()
+        # The worker owns upstream deadlines. IPC timeout/EOF is distinctly
+        # not provider timeout and not proof of downstream cancellation.
         conn.settimeout(timeout + 10)
-        _socket_send(conn, START, wire)
+        _socket_send(conn, START, _start_wire(model, payload, credential))
         msg, head = _receive(conn, {HEADERS: _MAX_META, FAILURE: 64,
                                     HTTP_FAILURE: _MAX_META + 1 + _MAX_REPLY})
         if msg == HTTP_FAILURE:
@@ -129,7 +190,7 @@ def open_worker(path, model, payload, timeout):
             status, _ = _metadata(raw)
             if not 300 <= status <= 599:
                 raise GoWorkerFailure()
-            raise HTTPError("go-worker-demo", status, "upstream HTTP error", {}, io.BytesIO(body))
+            raise HTTPError("go-worker", status, "upstream HTTP error", {}, io.BytesIO(body))
         status, request_id = _metadata(head)
         if not 200 <= status < 300:
             raise GoWorkerFailure()
