@@ -19,21 +19,38 @@ func nonnegative(n *int64) *int64 {
 }
 
 func (l *ledger) patchTiming(ctx context.Context, requestID string, value ioTiming) error {
+	_, err := l.writeTiming(ctx, requestID, value, false)
+	return err
+}
+
+func (l *ledger) writeTiming(ctx context.Context, requestID string, value ioTiming, onlyUnset bool) (bool, error) {
 	in, out := nonnegative(value.inbound), nonnegative(value.outbound)
 	if in == nil && out == nil {
-		return nil // Python avoids opening any write transaction.
+		return false, nil // Python avoids opening any write transaction.
 	}
 	t, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer t.Rollback()
-	_, err = t.ExecContext(ctx, `UPDATE requests SET inbound_ms=COALESCE(?,inbound_ms),
-outbound_ms=COALESCE(?,outbound_ms) WHERE id=?`, in, out, requestID)
-	if err != nil {
-		return err
+	q := `UPDATE requests SET inbound_ms=COALESCE(?,inbound_ms),outbound_ms=COALESCE(?,outbound_ms) WHERE id=?`
+	args := []any{in, out, requestID}
+	if onlyUnset {
+		// Private RPC v1 permits no evidence replacement after an
+		// ambiguous acknowledgement. All supplied fields must be unset.
+		q += " AND (? IS NULL OR inbound_ms IS NULL) AND (? IS NULL OR outbound_ms IS NULL)"
+		args = append(args, in, out)
 	}
-	return t.Commit()
+	result, err := t.ExecContext(ctx, q, args...)
+	if err != nil {
+		return false, err
+	}
+	written, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	err = t.Commit()
+	return written == 1 && err == nil, err
 }
 
 type probeSnapshot struct {
@@ -47,24 +64,39 @@ type probeSnapshot struct {
 // missing amount, apply a charge, check timestamps, merge, or retain old
 // snapshot fields. Python permits signed integer fields, including negatives.
 func (l *ledger) replaceProbe(ctx context.Context, requestID string, p probeSnapshot) error {
+	_, err := l.writeProbe(ctx, requestID, p, false)
+	return err
+}
+
+func (l *ledger) writeProbe(ctx context.Context, requestID string, p probeSnapshot, onlyUnset bool) (bool, error) {
 	p.status = keepPattern(p.status, reasonPattern)
 	if p.otherCredits != nil && math.IsNaN(*p.otherCredits) {
 		p.otherCredits = nil
 	}
 	t, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer t.Rollback()
-	const query = `UPDATE requests SET probe_pre_remaining=?,probe_post_remaining=?,
+	query := `UPDATE requests SET probe_pre_remaining=?,probe_post_remaining=?,
 probe_pre_observed_at_ms=?,probe_post_observed_at_ms=?,probe_delta=?,probe_other_credits=?,
 probe_status=? WHERE id=?`
-	_, err = t.ExecContext(ctx, query, p.preRemaining, p.postRemaining, p.preObservedAtMS,
+	if onlyUnset {
+		query += ` AND probe_pre_remaining IS NULL AND probe_post_remaining IS NULL
+AND probe_pre_observed_at_ms IS NULL AND probe_post_observed_at_ms IS NULL AND probe_delta IS NULL
+AND probe_other_credits IS NULL AND probe_status IS NULL`
+	}
+	result, err := t.ExecContext(ctx, query, p.preRemaining, p.postRemaining, p.preObservedAtMS,
 		p.postObservedAtMS, p.delta, p.otherCredits, p.status, requestID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return t.Commit()
+	written, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	err = t.Commit()
+	return written == 1 && err == nil, err
 }
 
 var errFrameKind = errors.New("invalid frame kind")

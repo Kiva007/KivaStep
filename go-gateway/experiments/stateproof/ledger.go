@@ -177,6 +177,20 @@ func (l *ledger) reserve(ctx context.Context, r reservation) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	_, err = l.reserveIdentified(ctx, r, id, false)
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// reserveIdentified returns the persisted Key row identity, not the token.
+// The synthetic RPC selects an existing UUID deterministically. A repeated
+// operation must never look like a fresh reservation after quota/Key changes.
+func (l *ledger) reserveIdentified(ctx context.Context, r reservation, id string, checkExisting bool) (string, error) {
+	if r.credits < 1 || r.credits > integerMax {
+		return "", errInput
+	}
 	// Historical behavior: sample period before BEGIN IMMEDIATE, UTC at
 	// insertion. Crossing midnight while waiting retains the old period.
 	period := l.now().In(l.shTZ).Format("2006-01")
@@ -200,6 +214,16 @@ AND k.enabled=1 AND m.enabled=1 AND m.deleted=0`
 	}
 	if err != nil {
 		return "", err
+	}
+	if checkExisting {
+		var same string
+		switch err = tx.QueryRowContext(ctx, "SELECT id FROM requests WHERE id=?", id).Scan(&same); err {
+		case nil:
+			return "", errReservationClaimed
+		case sql.ErrNoRows:
+		default:
+			return "", err
+		}
 	}
 	const used = `SELECT COALESCE(SUM(CASE WHEN status='settled' THEN consumed
 WHEN status IN ('inflight','unknown') THEN reserved ELSE 0 END),0) FROM requests WHERE period=? AND `
@@ -232,7 +256,7 @@ VALUES (?,?,?,?,?,'inflight',?,?,?,?,?)`
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
-	return id, nil
+	return keyID, nil
 }
 
 type final struct {
