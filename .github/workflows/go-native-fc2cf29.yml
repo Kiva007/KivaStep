@@ -129,7 +129,55 @@ jobs:
           assert any("native Python" in gate and "zero skips" in gate for gate in report["verified_gates"])
           PY
           printf 'Native Unix + TLS fixture acceptance passed for %s.\n' "$CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
-          printf 'Not tested: exact production-worker drain, systemd, Nginx or live upstream.\n' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Native fixture test is not deploy approval.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the staged worker drain without sending credentials or Start
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$RUNNER_TEMP/kiva-fixture-evidence"
+          worker="$evidence/kivastep-stepplan-worker"
+          expected="$(/usr/bin/python3 -I -B -c \
+            'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"]["kivastep-stepplan-worker"])' \
+            "$evidence/report.json")"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f "$worker" && ! -L "$worker" ]]
+          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status
+
+          # New namespaces first; only this private tmpfs receives the hardcoded /run path.
+          # The immutable copy is byte-for-byte from THIS run, not an independent rebuild.
+          sudo -n /usr/bin/unshare --mount --propagation private --net -- /bin/bash -euo pipefail -c '
+            test "$(stat -Lc %i /proc/self/ns/mnt)" != "$1"
+            test "$(stat -Lc %i /proc/self/ns/net)" != "$2"
+            test "$(/usr/sbin/ip -o link show | wc -l)" -eq 1
+            test -z "$(/usr/sbin/ip route show default)"
+            test -z "$(/usr/sbin/ip -6 route show default)"
+            /usr/bin/mount -t tmpfs -o mode=0755,nodev,nosuid,size=32m tmpfs /run
+            test "$(/usr/bin/findmnt -n --mountpoint /run -o FSTYPE)" = tmpfs
+            /usr/bin/install -d -m 0700 -o "$3" -g "$4" /run/kivastep-go
+            printf "%s\n" fixture > /run/kivastep-go/.kivastep-acceptance-sentinel
+            /usr/bin/chmod 0444 /run/kivastep-go/.kivastep-acceptance-sentinel
+            /usr/bin/install -m 0555 -- "$5" /run/fixture-worker
+            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status
+            /usr/bin/setpriv --reuid "$3" --regid "$4" --clear-groups \
+              --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+              /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC \
+              /usr/bin/timeout --kill-after=5s 30s \
+              /usr/bin/python3 -I -B "$7" /run/fixture-worker "$2"
+            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status
+          ' kiva-drain "$(stat -Lc %i /proc/self/ns/mnt)" "$(stat -Lc %i /proc/self/ns/net)" \
+            "$(id -u)" "$(id -g)" "$worker" "$expected" \
+            "$GITHUB_WORKSPACE/harness/go-gateway/deploy/acceptance_worker_drain.py" \
+            2>&1 | tee "$evidence/production-binary-drain.log"
+
+          grep -Fx 'PASS binary private socket/peer, SIGUSR1 1→0→0, SIGTERM drained; no Start sent' \
+            "$evidence/production-binary-drain.log"
+          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status
+          printf 'worker_digest_before_and_after=%s\n' "$expected" >> "$evidence/production-binary-drain.log"
+          printf 'Staged Go worker: credential-free drain passed (same-invocation SHA256 %s).\n' \
+            "$expected" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Not tested: target service/systemd, Nginx, public domain, or live upstream.\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload only sanitized reports and test logs
         if: always()
@@ -144,3 +192,4 @@ jobs:
             ${{ runner.temp }}/kiva-fixture-evidence/go-tests.jsonl
             ${{ runner.temp }}/kiva-fixture-evidence/go-vet.log
             ${{ runner.temp }}/kiva-fixture-evidence/python-native.log
+            ${{ runner.temp }}/kiva-fixture-evidence/production-binary-drain.log

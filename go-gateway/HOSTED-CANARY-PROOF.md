@@ -1,7 +1,9 @@
 # Optional hosted fixture proof (not deployment approval)
 
 GitHub Actions is enabled for this repository (previous push runs are visible
-in Actions). No run exists for the fc2cf29 candidate itself. A new manual
+in Actions). The first hosted fixture proof passed using workflow revision
+87929766be30fb853ca8da166f1c19c86db90ebc (job 48181931947).
+A new manual
 workflow_dispatch requires the file on the default branch; do **not** change
 main just to run this proof. A maintainer may review this proposal and push
 only the proposal commit to the dedicated verify/go-native-fc2cf29 branch
@@ -29,11 +31,20 @@ marker and Python drain reporter, TLS fixtures, unchanged-policy tests and zero
 skips are strict gates. Only named synthetic reports/logs are retained for
 seven days, not binaries, keys, test CAs or fixture databases.
 
-A successful hosted run replaces a sandbox refusal with independent **native
-fixture evidence only**. Exact production-worker SIGUSR1 drain, systemd
-confinement, Nginx ingress, deployment procedure and natural upstream
-evidence are still separate and pending. No GHA workflow was published or
-triggered while preparing this proposal.
+The follow-up adds a second step to the **same job**, using the SHA256 in that
+run's harness report. It verifies the staged build and private root-owned
+copy before and after execution; no rebuild and no claim of matching older
+runner bytes. A disposable mount/network namespace protects the fixed /run
+path and has no external routes. Only the pinned credential-free v2 Hello is
+sent; the helper checks peer/mode, SIGUSR1 counts 1→0→0, and SIGTERM drain.
+No Start, key, or generation bytes are sent. Namespace/setup failure fails
+the step; do not retry outside isolation. A separate named drain log, never
+the binary, is uploaded.
+
+This would add exact-binary fixture evidence only. Target systemd namespace,
+Nginx/public ingress/routing and real-domain TLS, deployment procedure, and
+natural upstream evidence still remain separate. The follow-up was not
+published or triggered while preparing this proposal.
 
 Primary references: [running workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow),
 [push filters](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushbranchestagsbranches-ignoretags-ignore),
