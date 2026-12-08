@@ -116,6 +116,7 @@ from audio_chat import (
 )
 from ledger import INT_MAX_BUDGET, Rejected
 from realtime_usage import RealtimeObservation
+from stepfun_worker import GoWorkerFailure, open_realtime_fixture
 from realtime_ws import (
     WSClosed,
     WSError,
@@ -212,7 +213,7 @@ def _error_event(code, message=""):
                       "message": message or code}}
 
 
-def handle_realtime(handler, mid, token, upstream_key, upstream_url=None):
+def handle_realtime(handler, mid, token, upstream_key, upstream_url=None, *, go_worker_realtime_candidate=None):
     """Entry point from Handler.do_GET. Performs the server-side
     WebSocket handshake, then runs one realtime session in this
     handler thread. Raises Rejected(400) when the request is not a
@@ -244,7 +245,8 @@ def handle_realtime(handler, mid, token, upstream_key, upstream_url=None):
     client_ws = WSConnection(handler.connection, mask_outgoing=False,
                              recv_timeout=IDLE_TIMEOUT_S)
     session = RealtimeSession(handler, mid, token, upstream_key,
-                              handler.server.ledger, upstream_url)
+                              handler.server.ledger, upstream_url,
+                              go_worker_realtime_candidate=go_worker_realtime_candidate)
     session.run(client_ws)
 
 
@@ -252,13 +254,14 @@ class RealtimeSession:
     """One manual single-round realtime session (one WebSocket)."""
 
     def __init__(self, handler, mid, token, upstream_key, ledger,
-                 upstream_url=None):
+                 upstream_url=None, *, go_worker_realtime_candidate=None):
         self.handler = handler
         self.mid = mid
         self.token = token
         self.upstream_key = upstream_key
         self.ledger = ledger
         self.upstream_url = upstream_url or UPSTREAM_REALTIME_URL
+        self.go_worker_realtime_candidate = go_worker_realtime_candidate
         self.client_ws = None
         self.upstream_ws = None
         self.obs = RealtimeObservation()
@@ -562,9 +565,13 @@ class RealtimeSession:
         #    A non-101 (including any redirect) is an error, never
         #    followed, and no frame is ever sent to a bare /v1 URL.
         try:
-            self.upstream_ws = connect_upstream(
-                self.upstream_url, self.upstream_key, timeout=15.0)
-        except WSError:
+            if self.go_worker_realtime_candidate is not None:
+                sock = open_realtime_fixture(self.go_worker_realtime_candidate, self.upstream_key)
+                self.upstream_ws = WSConnection(sock, mask_outgoing=True, recv_timeout=15.0)
+            else:
+                self.upstream_ws = connect_upstream(
+                    self.upstream_url, self.upstream_key, timeout=15.0)
+        except (WSError, GoWorkerFailure):
             self._send_client_error("realtime_upstream_unavailable")
             return
         try:

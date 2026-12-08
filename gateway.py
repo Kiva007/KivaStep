@@ -966,11 +966,12 @@ class App(ThreadingHTTPServer):
                  key_encryption_file=KEY_ENCRYPTION_FILE, go_worker_demo=None,
                  go_worker_canary=None, go_worker_nonstream_candidate=None,
                  go_worker_messages_stream_candidate=None, go_worker_messages_nonstream_candidate=None,
-                 go_worker_tts_candidate=None, go_worker_asr_candidate=None):
+                 go_worker_tts_candidate=None, go_worker_asr_candidate=None,
+                 go_worker_audio_chat_candidate=None, go_worker_realtime_candidate=None):
         if go_worker_demo is not None and any(c is not None for c in (
                 go_worker_canary, go_worker_nonstream_candidate, go_worker_messages_stream_candidate,
                 go_worker_messages_nonstream_candidate, go_worker_tts_candidate,
-                go_worker_asr_candidate)):
+                go_worker_asr_candidate, go_worker_audio_chat_candidate, go_worker_realtime_candidate)):
             raise ValueError("demo and production worker cannot share a gateway")
         self.go_worker_demo = go_worker_demo
         self._go_worker_canary = go_worker_canary
@@ -980,6 +981,8 @@ class App(ThreadingHTTPServer):
         self._go_worker_messages_nonstream_candidate = go_worker_messages_nonstream_candidate
         self._go_worker_tts_candidate = go_worker_tts_candidate
         self._go_worker_asr_candidate = go_worker_asr_candidate
+        self._go_worker_audio_chat_candidate = go_worker_audio_chat_candidate
+        self._go_worker_realtime_candidate = go_worker_realtime_candidate
         self._go_worker_lock = threading.Lock()
         self._go_worker_selected_active = 0
         self.output_limits = MappingProxyType(dict(output_limits or {}))
@@ -992,9 +995,13 @@ class App(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
 
     @contextmanager
-    def go_worker_admission(self, member_id, payload, *, messages=False, tts=False, asr=False):
+    def go_worker_admission(self, member_id, payload, *, messages=False, tts=False, asr=False, realtime=False):
         streamed = payload.get("stream") is True
-        if asr:
+        if realtime:
+            # Phase 3D transport fixture only; no CLI or environment gate.
+            canary = self._go_worker_realtime_candidate
+            option = "go_worker_realtime_candidate"
+        elif asr:
             # Phase 3B isolation injection only. No production CLI/env hook.
             canary = self._go_worker_asr_candidate
             option = "go_worker_asr_candidate"
@@ -1007,6 +1014,10 @@ class App(ThreadingHTTPServer):
             canary = (self._go_worker_messages_stream_candidate if streamed
                       else self._go_worker_messages_nonstream_candidate)
             option = "go_worker_messages_candidate"
+        elif payload.get("model") == AUDIO_MODEL:
+            # Phase 3C isolation injection only, after ordinary audio gray admission.
+            canary = self._go_worker_audio_chat_candidate
+            option = "go_worker_audio_chat_candidate"
         else:
             canary = self._go_worker_canary if streamed else self._go_worker_nonstream_candidate
             option = "go_worker_production" if streamed else "go_worker_nonstream_candidate"
@@ -1349,7 +1360,9 @@ class Handler(BaseHTTPRequestHandler):
                     key = read_upstream_key(self.server.upstream_key_file)
                     if key is None:
                         raise Rejected(502, "upstream_key_not_set")
-                    handle_realtime(self, mid, token, key)
+                    with self.server.go_worker_admission(mid, {"model": "stepaudio-2.5-realtime"},
+                                                         realtime=True) as worker_opt:
+                        handle_realtime(self, mid, token, key, **worker_opt)
                 finally:
                     self.server.limiter.release(mid)
                     self.close_connection = True
@@ -1494,7 +1507,7 @@ class Handler(BaseHTTPRequestHandler):
             self.error(exc.code, exc.error, ask_admin=(exc.error == "admin_login_required"))
 
     def chat(self, req, mid, rid, include_usage, received_at=None, *, go_worker_production=None,
-             go_worker_nonstream_candidate=None):
+             go_worker_nonstream_candidate=None, go_worker_audio_chat_candidate=None):
         """Real upstream via B2 StepPlan. settle exactly once per request.
 
         - Non-stream: complete only when the full JSON object arrived with a
@@ -1625,7 +1638,8 @@ class Handler(BaseHTTPRequestHandler):
                                     else UPSTREAM_TIMEOUT * 1000)),
                 "msg_hashes": prompt_msg_hashes(req.get("messages")),
                 "msg_count": len(req.get("messages") or []),
-                **({"chat_transport": "go_stepplan_nonstream_v3"} if go_worker_nonstream_candidate
+                **({"chat_transport": "go_stepplan_audio_chat_v8"} if go_worker_audio_chat_candidate
+                   else {"chat_transport": "go_stepplan_nonstream_v3"} if go_worker_nonstream_candidate
                    else {"chat_transport": "go_stepplan_v2"} if go_worker_production else {}),
             }, separators=(",", ":"))
             counts = row["usage_tokens"]
@@ -1716,7 +1730,9 @@ class Handler(BaseHTTPRequestHandler):
         upstream_start = time.monotonic()
         inbound_ms = int((upstream_start - inbound_start) * 1000)
         try:
-            worker_opt = ({"go_worker_nonstream_candidate": go_worker_nonstream_candidate}
+            worker_opt = ({"go_worker_audio_chat_candidate": go_worker_audio_chat_candidate}
+                          if go_worker_audio_chat_candidate
+                          else {"go_worker_nonstream_candidate": go_worker_nonstream_candidate}
                           if go_worker_nonstream_candidate
                           else {"go_worker_production": go_worker_production} if go_worker_production
                           else {"go_worker_demo": worker_socket} if worker_socket else {})

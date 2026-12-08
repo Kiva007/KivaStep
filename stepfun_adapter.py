@@ -716,7 +716,7 @@ class StepPlan:
 
     @contextmanager
     def chat(self, body, observation, *, go_worker_demo=None, go_worker_production=None,
-             go_worker_nonstream_candidate=None):
+             go_worker_nonstream_candidate=None, go_worker_audio_chat_candidate=None):
         # The caller must already have persisted a unique Credit reservation.
         # No automatic model fallback, redirects or application-level retries.
         payload = dict(body)
@@ -747,12 +747,21 @@ class StepPlan:
         if streamed:
             observation.is_stream = True
             payload["stream_options"] = dict(payload.get("stream_options") or {}, include_usage=True)
-        if go_worker_nonstream_candidate is not None:
-            if streamed or ns_deadline is None or payload.get("model") not in PEAK_MODELS:
-                raise ValueError("isolated nonstream worker requires Step-5/Preview JSON")
-            with open_worker(go_worker_nonstream_candidate, payload["model"], payload,
-                             self.nonstream_deadline, credential=self._credential,
-                             operation="chat_nonstream") as (request_id, complete_body):
+        if go_worker_audio_chat_candidate is not None or go_worker_nonstream_candidate is not None:
+            if go_worker_audio_chat_candidate is not None:
+                if go_worker_nonstream_candidate is not None or payload.get("model") != "stepaudio-2.5-chat":
+                    raise ValueError("isolated audio-chat worker requires StepAudio Chat JSON")
+                worker, operation = go_worker_audio_chat_candidate, "audio_chat"
+                # Exact serialized bytes as in _open(), including non-ASCII escaping.
+                wire_payload = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+            else:
+                if payload.get("model") not in PEAK_MODELS:
+                    raise ValueError("isolated nonstream worker requires Step-5/Preview JSON")
+                worker, operation, wire_payload = go_worker_nonstream_candidate, "chat_nonstream", payload
+            if streamed or ns_deadline is None:
+                raise ValueError("isolated worker requires nonstream Chat deadline")
+            with open_worker(worker, payload["model"], wire_payload, self.nonstream_deadline,
+                             credential=self._credential, operation=operation) as (request_id, complete_body):
                 observation.timing["headers_at"] = time.monotonic()
                 observation.request_header_id = request_id
                 # Same raw-byte parsing and object check as _json, no

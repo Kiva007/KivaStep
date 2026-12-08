@@ -24,6 +24,10 @@ _PROD_MESSAGES_STREAM_HELLO = b"kivastep/step-plan/production/messages_stream/v4
 _PROD_MESSAGES_NONSTREAM_HELLO = b"kivastep/step-plan/production/messages_nonstream/v5"
 _PROD_TTS_HELLO = b"kivastep/step-plan/production/tts/v6"
 _PROD_ASR_HELLO = b"kivastep/step-plan/production/asr/v7"
+_AUDIO_CHAT_FIXTURE_HELLO = b"kivastep/step-plan/offline-test-only/audio_chat/v8"
+_AUDIO_FIXTURE_KEYS = frozenset(("synthetic-provider-fixture-not-a-secret",
+                                     "rotated-provider-fixture-not-a-secret"))
+_REALTIME_FIXTURE_HELLO = b"kivastep/step-plan/offline-test-only/realtime_wss/v9"
 _TTS_IPC_SLACK = 10
 _ASR_IPC_SLACK = 10
 _MAX_AUDIO = 8 * 1024 * 1024
@@ -130,6 +134,25 @@ class GoASRCandidate(GoWorkerCanary):
                 and _operator_enabled(self.marker_path))
 
 
+@dataclass(frozen=True, slots=True)
+class GoAudioChatCandidate(GoWorkerCanary):
+    marker_path: str = "/run/kivastep-go-switch/audio-chat-fixture-enabled"
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("stream", False) is False
+                and payload.get("model") == "stepaudio-2.5-chat"
+                and _operator_enabled(self.marker_path))
+
+
+@dataclass(frozen=True, slots=True)
+class GoRealtimeCandidate(GoWorkerCanary):
+    marker_path: str = "/run/kivastep-go-switch/realtime-fixture-enabled"
+
+    def choose(self, member_id, payload):
+        return (member_id == self.member_id and payload.get("model") == "stepaudio-2.5-realtime"
+                and _operator_enabled(self.marker_path))
+
+
 def _connect(path):
     if not os.path.isabs(path) or not hasattr(socket, "SO_PEERCRED"):
         raise GoWorkerFailure()
@@ -219,6 +242,7 @@ def _operation_wire(operation):
         "messages_nonstream": (5, _PROD_MESSAGES_NONSTREAM_HELLO),
         "tts": (6, _PROD_TTS_HELLO),
         "asr": (7, _PROD_ASR_HELLO),
+        "audio_chat": (8, _AUDIO_CHAT_FIXTURE_HELLO),
     }.get(operation)
 
 
@@ -290,8 +314,8 @@ def _start_wire(model, payload, credential, operation=None):
     operation_wire = _operation_wire(operation)
     version = operation_wire[0] if operation_wire is not None else 2 if credential is not None else 1
     envelope = {"version": version, "model": model}
-    if operation in ("tts", "asr"):
-        maximum = _MAX_ASR_UPLOAD if operation == "asr" else 64 * 1024
+    if operation in ("tts", "asr", "audio_chat"):
+        maximum = {"asr": _MAX_ASR_UPLOAD, "tts": 64 * 1024, "audio_chat": 16 * 1024 * 1024 + 4096}[operation]
         if not isinstance(payload, bytes) or len(payload) > maximum or not payload.startswith(b"{"):
             raise GoWorkerFailure()
     else:
@@ -309,7 +333,7 @@ def _start_wire(model, payload, credential, operation=None):
                           separators=(",", ":")).encode("utf-8", "backslashreplace")
     except (UnicodeError, ValueError, RecursionError) as exc:
         raise GoWorkerFailure() from exc
-    if operation in ("tts", "asr"):
+    if operation in ("tts", "asr", "audio_chat"):
         # Preserve Python prepare()'s already encoded JSON octets rather
         # than parse/reserialize them into a different upstream body.
         wire = wire[:-1] + b',"body":' + payload + b"}"
@@ -324,6 +348,8 @@ def open_worker(path, model, payload, timeout, *, credential=None, operation=Non
     operation_wire = _operation_wire(operation)
     if operation is not None and (operation_wire is None or credential is None):
         raise GoWorkerFailure()
+    if operation == "audio_chat" and credential not in _AUDIO_FIXTURE_KEYS:
+        raise GoWorkerFailure()  # An isolation listener can never receive a real credential.
     try:
         conn = _connect(path)
     except (OSError, ValueError) as exc:
@@ -373,7 +399,7 @@ def open_worker(path, model, payload, timeout, *, credential=None, operation=Non
             yield request_id, _RemoteMessagesLines(conn, content_type)
             return
 
-        if operation in ("chat_nonstream", "messages_nonstream"):
+        if operation in ("chat_nonstream", "messages_nonstream", "audio_chat"):
             def complete_body():
                 _, body = _receive(conn, {JSON_RESULT: _MAX_REPLY, FAILURE: 64})
                 return body
@@ -392,3 +418,34 @@ def open_worker(path, model, payload, timeout, *, credential=None, operation=Non
                 yield data
 
         yield request_id, frames()
+
+
+def open_realtime_fixture(path, credential):
+    """Transfer a private socket to Python WSConnection after verified WSS.
+
+    After HEADERS (empty ready ack), bytes are raw WebSocket wire, so the
+    existing Python frame/control/timeout/parser rules still apply.
+    """
+    if credential not in _AUDIO_FIXTURE_KEYS:
+        raise GoWorkerFailure()
+    try:
+        conn = _connect(path)
+    except (OSError, ValueError) as exc:
+        raise GoWorkerFailure() from exc
+    try:
+        conn.settimeout(3)
+        _socket_send(conn, HELLO, _REALTIME_FIXTURE_HELLO)
+        _, ack = _receive(conn, {HELLO_ACK: 128})
+        if ack != _REALTIME_FIXTURE_HELLO:
+            raise GoWorkerFailure()
+        _socket_send(conn, START, json.dumps({"version": 9, "credential": credential},
+                                             separators=(",", ":")).encode("ascii"))
+        # TCP connect, TLS, Upgrade write and Upgrade read each have a 15s
+        # bound in the baseline; this is just the IPC guard above those.
+        conn.settimeout(65)
+        _receive(conn, {HEADERS: 0, FAILURE: 64})
+        conn.settimeout(15)
+        return conn
+    except BaseException:
+        conn.close()
+        raise

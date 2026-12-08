@@ -30,8 +30,8 @@ func (w *StepPlanWorker) ServeUnix(conn *net.UnixConn) {
 		_ = conn.Close()
 		return
 	}
-	// Messages/TTS/ASR remain isolated candidates. The live binary
-	// must not negotiate v4/v5/v6/v7 until separately reviewed.
+	// Messages/TTS/ASR/Audio Chat/Realtime remain isolated candidates. The live binary
+	// must not negotiate v4/v5/v6/v7/v8/v9 until separately reviewed.
 	serveWorker(conn, productionHello, w.transport, "", workerOperations{
 		chatNonstream: productionNonstreamHello,
 	})

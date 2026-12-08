@@ -100,6 +100,7 @@ type workerOperations struct {
 	messagesNonstream string
 	tts               string
 	asr               string
+	audioChat         string
 }
 
 var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.+=/-]{20,512}$`)
@@ -135,6 +136,8 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 			approved, version, operation = challenge, 6, "tts"
 		case ops.asr != "" && challenge == ops.asr && transport.asrEndpoint != "" && transport.asrTimeout > 0:
 			approved, version, operation = challenge, 7, "asr"
+		case ops.audioChat != "" && challenge == ops.audioChat && transport.nonstreamDeadline > 0:
+			approved, version, operation = challenge, 8, "audio_chat"
 		}
 		if err != nil || kind != wireHello || string(got) != approved {
 			fail("go_worker_ipc_failure")
@@ -174,9 +177,14 @@ func serveWorker(conn net.Conn, hello string, transport *chatTransport, fixtureK
 	}
 	messages := version == 4 || version == 5
 	tts, asr := version == 6, version == 7
-	nonstream := version == 3 || version == 5
+	audioChat := version == 8
+	nonstream := version == 3 || version == 5 || audioChat
 	modelAllowed := start.Model == "step-5"
-	if tts {
+	if audioChat {
+		// The fixture protocol cannot be used to operate with a real key.
+		modelAllowed = start.Model == "stepaudio-2.5-chat" &&
+			isSyntheticAudioKey(key)
+	} else if tts {
 		modelAllowed = start.Model == "stepaudio-2.5-tts" && len(start.Body) <= 64<<10
 	} else if messages {
 		modelAllowed = modelAllowed || start.Model == "step-3.7-flash"
