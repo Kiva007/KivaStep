@@ -1,0 +1,146 @@
+name: Go native Unix fixture proof (fc2cf29 only)
+
+# Reviewing/pushing this workflow is the opt-in. Never put it on main to run it.
+on:
+  push:
+    branches: ['verify/go-native-fc2cf29']
+    paths: ['.github/workflows/go-native-fc2cf29.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  native-canary-fixture:
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-native-fc2cf29' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CANDIDATE_SHA: fc2cf293021627f8703f9a41fd50a70174b1ef9b
+      HARNESS_SHA: 5db56a66ae9776b0ae2669d8b709295d6df312ea
+      HARNESS_TREE: a057fa1dd3393f9a2d58dc32db38da21cd2e0a2f
+      GO_VERSION: '1.26.10'
+      GO_ARCHIVE_SHA: ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+    steps:
+      - name: Candidate pinned checkout (read-only)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: Kiva007/KivaStep
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+
+      - name: Separate pinned harness checkout (read-only)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: Kiva007/KivaStep
+          ref: ${{ env.HARNESS_SHA }}
+          path: harness
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+
+      - name: Record provenance and provision fixture toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          meta="$RUNNER_TEMP/kiva-fixture-meta"
+          mkdir "$meta"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
+          test "$(git -C harness rev-parse 'HEAD^{tree}')" = "$HARNESS_TREE"
+          test -z "$(git -C harness status --porcelain=v1 --untracked-files=all)"
+          for tree in candidate harness; do
+            if git -C "$tree" config --local --get-regexp \
+                '^(http\..*\.extraheader|credential\..*|includeif\..*\.path)$' >/dev/null; then
+              echo "Unexpected persisted checkout credentials" >&2
+              exit 1
+            fi
+          done
+          {
+            printf 'workflow_sha=%s\ncandidate_sha=%s\nharness_sha=%s\nharness_tree=%s\n' \
+              "$GITHUB_SHA" "$CANDIDATE_SHA" "$HARNESS_SHA" "$HARNESS_TREE"
+            printf 'runner_image=%s\nrunner_image_version=%s\n' "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}"
+            sha256sum harness/go-gateway/deploy/acceptance*.py
+          } > "$meta/provenance.txt"
+
+          # Ubuntu archive signatures/hash chain verify Python and its dependencies.
+          # Install latest security packages in the distro line; no PyPI/requirements install.
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends \
+            python3 python3-minimal python3.12 python3.12-minimal libpython3.12-stdlib \
+            python3-cryptography openssl iproute2 util-linux gcc libc6-dev
+          dpkg-query -W -f='${Package}=${Version}\n' python3 python3.12 python3.12-minimal \
+            libpython3.12-stdlib python3-cryptography openssl gcc libc6-dev \
+            >> "$meta/provenance.txt"
+          /usr/bin/python3 -I -B -c \
+            'import cryptography, sys; assert sys.version_info[:2] == (3, 12); print(sys.version.split()[0], cryptography.__version__)'
+
+          test "$(uname -m)" = x86_64
+          sdk="$(mktemp -d)"
+          trap 'rm -f "$sdk/go.tgz"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --max-time 120 \
+            "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "$sdk/go.tgz"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA" "$sdk/go.tgz" | sha256sum --strict --check
+          tar -xzf "$sdk/go.tgz" -C "$sdk"
+          test "$("$sdk/go/bin/go" version)" = "go version go${GO_VERSION} linux/amd64"
+          printf '%s\n' "$sdk/go/bin" > "$meta/go-bin-path"
+          printf 'go=go%s linux/amd64\ngo_archive_sha256=%s\n' "$GO_VERSION" "$GO_ARCHIVE_SHA" \
+            >> "$meta/provenance.txt"
+
+      - name: Run exact canary harness as non-root in loopback-only network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          meta="$RUNNER_TEMP/kiva-fixture-meta"
+          export_path="$(cat "$meta/go-bin-path"):/usr/bin:/bin"
+          # Namespace setup alone is privileged. No test inherits GitHub credentials,
+          # caller proxies, capabilities or a route outside loopback. Fail closed.
+          sudo -n /usr/bin/unshare --net -- /bin/bash -euo pipefail -c '
+            test "$(readlink /proc/self/ns/net)" != "$1"
+            /usr/sbin/ip link set lo up
+            test "$(/usr/sbin/ip -o link show | wc -l)" -eq 1
+            test -z "$(/usr/sbin/ip route show default)"
+            test -z "$(/usr/sbin/ip -6 route show default)"
+            exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups \
+              --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+              /usr/bin/env -i PATH="$4" LANG=C.UTF-8 TZ=UTC \
+              /usr/bin/python3 -I -B "$5" --checkout "$6" --expect-sha "$7" \
+              --profile canary --evidence "$8"
+          ' kiva-fixture "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$export_path" \
+            "$GITHUB_WORKSPACE/harness/go-gateway/deploy/acceptance-host.py" \
+            "$GITHUB_WORKSPACE/candidate" "$CANDIDATE_SHA" "$RUNNER_TEMP/kiva-fixture-evidence"
+
+          # Skips fail the harness; assert passage and provenance also survived.
+          /usr/bin/python3 -I -B - "$RUNNER_TEMP/kiva-fixture-evidence/report.json" "$CANDIDATE_SHA" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              report = json.load(f)
+          assert report["candidate_sha"] == sys.argv[2]
+          assert report["profile"] == "canary"
+          assert report["result"] == "selected isolation gates passed (not deploy approval)"
+          assert any("native Python" in gate and "zero skips" in gate for gate in report["verified_gates"])
+          PY
+          printf 'Native Unix + TLS fixture acceptance passed for %s.\n' "$CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Not tested: exact production-worker drain, systemd, Nginx or live upstream.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload only sanitized reports and test logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: go-native-fc2cf29-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/kiva-fixture-meta/provenance.txt
+            ${{ runner.temp }}/kiva-fixture-evidence/report.json
+            ${{ runner.temp }}/kiva-fixture-evidence/go-tests.jsonl
+            ${{ runner.temp }}/kiva-fixture-evidence/go-vet.log
+            ${{ runner.temp }}/kiva-fixture-evidence/python-native.log
