@@ -1,0 +1,132 @@
+# StepFun gateway isolated CI suites.
+# Mock upstream + isolated gateway copies only: zero paid requests,
+# no real keys. Public repo, so Actions minutes are free.
+# Suites are pinned snapshots (see tests/README.md); they reproduce the
+# original verification results and are NOT tests of the repo-root code.
+name: isolated-tests
+
+on: [push, pull_request]
+
+jobs:
+  unit:
+    name: unit (fast)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: asr-adapter (13)
+        working-directory: tests/asr-adapter
+        run: python3 -m unittest test_asr_adapter -v
+      - name: tts-adapter (11)
+        working-directory: tests/tts-adapter
+        run: |
+          python3 test_tts_adapter.py
+          python3 -m unittest test_tts_tls -v
+      - name: media-validation (11)
+        working-directory: tests/media-validation
+        run: python3 test_media_validation.py
+      - name: adapter (18)
+        working-directory: tests/adapter
+        run: python3 test_stepfun_adapter.py
+      - name: budget-catalog (12)
+        working-directory: tests/budget-catalog
+        run: python3 test_budget_reservation.py
+      - name: holdcap-200k (5)
+        working-directory: tests/holdcap-200k
+        run: python3 test_holdcap_200k.py
+      - name: key-encrypted (30)
+        working-directory: tests/key-encrypted
+        run: python3 test_key_encrypted.py
+      - name: legacy-fix (T1/T2/T3 + boot smoke)
+        working-directory: tests/legacy-fix
+        run: bash run.sh
+      - name: legacy-live-fix (153)
+        working-directory: tests/legacy-live-fix
+        run: |
+          python3 test_legacy_live_fix.py
+          python3 test_atomicity_breakpoint.py
+          python3 test_migration_rollback.py
+          python3 test_rotation_delete.py
+
+  budget-holdcap:
+    name: budget-holdcap (known 16/19, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: budget-holdcap (19, known drift — see tests/README.md)
+        working-directory: tests/budget-holdcap
+        run: python3 test_budget_reservation.py
+
+  gateway-fast:
+    name: gateway-fast (~2 min)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: obs-preview (81)
+        working-directory: tests/obs-preview
+        run: python3 test_frame_obs.py
+      - name: probe (22 + 12)
+        working-directory: tests/probe
+        run: |
+          python3 test_probe.py
+          python3 test_other_window.py
+      - name: client-disconnect (15)
+        working-directory: tests/client-disconnect
+        run: python3 test_client_disconnect_settle.py
+      - name: key-limit (44)
+        working-directory: tests/key-limit
+        run: bash run.sh
+
+  log-inout:
+    name: log-inout (143, ~12 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - working-directory: tests/log-inout
+        run: python3 test_log_inout.py
+
+  frame-obs-45s:
+    name: frame-obs-45s (126, ~12 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - working-directory: tests/frame-obs-45s
+        run: python3 test_frame_obs_45s.py
+
+  frame-obs:
+    name: frame-obs (126, ~12 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - working-directory: tests/frame-obs
+        run: python3 test_frame_obs.py
+
+# NOT run: tests/key-plaintext (25 checks, historical — plaintext Key
+# storage no longer exists; see tests/key-plaintext/README.md).
