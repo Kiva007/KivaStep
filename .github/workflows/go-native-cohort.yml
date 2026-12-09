@@ -1,0 +1,237 @@
+name: Go native Unix acceptance (cohort candidate)
+
+# Reviewing/pushing this workflow is the opt-in. Never put it on main to run it.
+on:
+  push:
+    branches: ['refactor/go-chat-canary-cohort']
+    paths: ['.github/workflows/go-native-cohort.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  native-canary-fixture:
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/refactor/go-chat-canary-cohort' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      REVIEWED_SHA: 48b801c3868a83f29eba00b2b6fc1b257b733751
+      CANDIDATE_SHA: ${{ github.sha }}
+      HARNESS_SHA: 5db56a66ae9776b0ae2669d8b709295d6df312ea
+      HARNESS_TREE: a057fa1dd3393f9a2d58dc32db38da21cd2e0a2f
+      GO_VERSION: '1.26.10'
+      GO_ARCHIVE_SHA: ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+    steps:
+      - name: Exact workflow head checkout (read-only)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: Kiva007/KivaStep
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 2
+          submodules: false
+          lfs: false
+
+      - name: Separate pinned harness checkout (read-only)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: Kiva007/KivaStep
+          ref: ${{ env.HARNESS_SHA }}
+          path: harness
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+
+      - name: Record provenance and provision fixture toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          meta="$RUNNER_TEMP/kiva-fixture-meta"
+          mkdir "$meta"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git -C candidate rev-parse HEAD^)" = "$REVIEWED_SHA"
+          test "$(git -C candidate diff --name-status "$REVIEWED_SHA" HEAD)" = "$(printf 'A\t.github/workflows/go-native-cohort.yml')"
+          printf 'This run tests branch head %s; all files except the added workflow match reviewed %s.\n' "$CANDIDATE_SHA" "$REVIEWED_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
+          test "$(git -C harness rev-parse 'HEAD^{tree}')" = "$HARNESS_TREE"
+          test -z "$(git -C harness status --porcelain=v1 --untracked-files=all)"
+          for tree in candidate harness; do
+            if git -C "$tree" config --local --get-regexp \
+                '^(http\..*\.extraheader|credential\..*|includeif\..*\.path)$' >/dev/null; then
+              echo "Unexpected persisted checkout credentials" >&2
+              exit 1
+            fi
+          done
+          {
+            printf 'workflow_sha=%s\ncandidate_sha=%s\nharness_sha=%s\nharness_tree=%s\n' \
+              "$GITHUB_SHA" "$CANDIDATE_SHA" "$HARNESS_SHA" "$HARNESS_TREE"
+            printf 'runner_image=%s\nrunner_image_version=%s\n' "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}"
+            sha256sum harness/go-gateway/deploy/acceptance*.py
+          } > "$meta/provenance.txt"
+
+          # Ubuntu archive signatures/hash chain verify Python and its dependencies.
+          # Install latest security packages in the distro line; no PyPI/requirements install.
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends \
+            python3 python3-minimal python3.12 python3.12-minimal libpython3.12-stdlib \
+            python3-cryptography openssl iproute2 util-linux gcc libc6-dev
+          dpkg-query -W -f='${Package}=${Version}\n' python3 python3.12 python3.12-minimal \
+            libpython3.12-stdlib python3-cryptography openssl gcc libc6-dev \
+            >> "$meta/provenance.txt"
+          /usr/bin/python3 -I -B -c \
+            'import cryptography, sys; assert sys.version_info[:2] == (3, 12); print(sys.version.split()[0], cryptography.__version__)'
+
+          test "$(uname -m)" = x86_64
+          sdk="$(mktemp -d)"
+          trap 'rm -f "$sdk/go.tgz"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --max-time 120 \
+            "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "$sdk/go.tgz"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA" "$sdk/go.tgz" | sha256sum --strict --check
+          tar -xzf "$sdk/go.tgz" -C "$sdk"
+          test "$("$sdk/go/bin/go" version)" = "go version go${GO_VERSION} linux/amd64"
+          printf '%s\n' "$sdk/go/bin" > "$meta/go-bin-path"
+          printf 'go=go%s linux/amd64\ngo_archive_sha256=%s\n' "$GO_VERSION" "$GO_ARCHIVE_SHA" \
+            >> "$meta/provenance.txt"
+
+      - name: Run exact canary harness as non-root in loopback-only network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          meta="$RUNNER_TEMP/kiva-fixture-meta"
+          export_path="$(cat "$meta/go-bin-path"):/usr/bin:/bin"
+          # Namespace setup alone is privileged. No test inherits GitHub credentials,
+          # caller proxies, capabilities or a route outside loopback. Fail closed.
+          sudo -n /usr/bin/unshare --net -- /bin/bash -euo pipefail -c '
+            test "$(readlink /proc/self/ns/net)" != "$1"
+            /usr/sbin/ip link set lo up
+            test "$(/usr/sbin/ip -o link show | wc -l)" -eq 1
+            test -z "$(/usr/sbin/ip route show default)"
+            test -z "$(/usr/sbin/ip -6 route show default)"
+            exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups \
+              --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+              /usr/bin/env -i PATH="$4" LANG=C.UTF-8 TZ=UTC \
+              /usr/bin/python3 -I -B "$5" --checkout "$6" --expect-sha "$7" \
+              --profile canary --evidence "$8"
+          ' kiva-fixture "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$export_path" \
+            "$GITHUB_WORKSPACE/harness/go-gateway/deploy/acceptance-host.py" \
+            "$GITHUB_WORKSPACE/candidate" "$CANDIDATE_SHA" "$RUNNER_TEMP/kiva-fixture-evidence"
+
+          # Skips fail the harness; assert passage and provenance also survived.
+          /usr/bin/python3 -I -B - "$RUNNER_TEMP/kiva-fixture-evidence/report.json" "$CANDIDATE_SHA" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              report = json.load(f)
+          assert report["candidate_sha"] == sys.argv[2]
+          assert report["profile"] == "canary"
+          assert report["result"] == "selected isolation gates passed (not deploy approval)"
+          assert any("native Python" in gate and "zero skips" in gate for gate in report["verified_gates"])
+          PY
+          printf 'Native Unix + TLS fixture acceptance passed for %s.\n' "$CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Native fixture test is not deploy approval.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the staged worker drain without sending credentials or Start
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$RUNNER_TEMP/kiva-fixture-evidence"
+          worker="$evidence/kivastep-stepplan-worker"
+          drain_log="$evidence/production-binary-drain.log"
+          printf 'GATE staged-artifact-preflight\n' | tee "$drain_log"
+          fail() { printf 'FAIL %s\n' "$1" | tee -a "$drain_log" >&2; exit 1; }
+          expected="$(/usr/bin/python3 -I -B -c \
+            'import json,sys; print(json.load(open(sys.argv[1]))["binary_sha256"]["kivastep-stepplan-worker"])' \
+            "$evidence/report.json")" || fail report-digest-read
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail report-digest-format
+          [[ -f "$worker" && ! -L "$worker" ]] || fail staged-artifact-not-regular
+          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status \
+            || fail staged-artifact-pre-digest
+          printf 'PASS staged-artifact-pre-digest\n' | tee -a "$drain_log"
+
+          # New namespaces first; only this private tmpfs receives the hardcoded /run path.
+          # The immutable copy is byte-for-byte from THIS run, not an independent rebuild.
+          sudo -n /usr/bin/unshare --mount --propagation private --net -- /bin/bash -euo pipefail -c '
+            fail() { printf "FAIL %s\n" "$1" >&2; exit 1; }
+            current_mnt="$(stat -Lc %i /proc/self/ns/mnt)" || fail mount-namespace-stat
+            current_net="$(stat -Lc %i /proc/self/ns/net)" || fail network-namespace-stat
+            test "$current_mnt" != "$1" || fail mount-namespace-not-private
+            test "$current_net" != "$2" || fail network-namespace-not-private
+            printf "PASS distinct-mount-and-network-namespaces\n"
+            links="$(/usr/sbin/ip -o link show | wc -l)" || fail interface-list
+            test "$links" -eq 1 || fail non-isolated-interface-count
+            routes4="$(/usr/sbin/ip route show default)" || fail ipv4-route-list
+            routes6="$(/usr/sbin/ip -6 route show default)" || fail ipv6-route-list
+            test -z "$routes4" || fail ipv4-default-route-present
+            test -z "$routes6" || fail ipv6-default-route-present
+            printf "PASS isolated-network-preflight\n"
+            old_device="$(stat -c %d /run)" || fail original-run-device-stat
+            /usr/bin/mount -t tmpfs -o mode=0755,nodev,nosuid,size=32m tmpfs /run || fail private-run-mount
+            # Query the visible filesystem, not all mount table records for /run.
+            run_type="$(stat -f -c %T /run)" || fail visible-run-filesystem-stat
+            run_device="$(stat -c %d /run)" || fail visible-run-device-stat
+            test "$run_type" = tmpfs || fail visible-run-filesystem-not-tmpfs
+            test "$run_device" != "$old_device" || fail run-device-did-not-change
+            printf "PASS distinct-private-run-tmpfs\n"
+            /usr/bin/install -d -m 0700 -o "$3" -g "$4" /run/kivastep-go || fail private-runtime-directory
+            printf "%s\n" fixture > /run/kivastep-go/.kivastep-acceptance-sentinel || fail private-runtime-sentinel
+            /usr/bin/chmod 0444 /run/kivastep-go/.kivastep-acceptance-sentinel || fail private-runtime-sentinel-mode
+            /usr/bin/install -m 0555 -- "$5" /run/fixture-worker || fail immutable-copy
+            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status \
+              || fail private-copy-pre-digest
+            printf "PASS private-artifact-pre-digest; starting credential-free drain helper\n"
+            /usr/bin/setpriv --reuid "$3" --regid "$4" --clear-groups \
+              --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+              /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC \
+              /usr/bin/timeout --kill-after=5s 30s \
+              /usr/bin/python3 -I -B "$7" /run/fixture-worker "$2" || fail credential-free-drain-helper
+            printf "%s  %s\n" "$6" /run/fixture-worker | /usr/bin/sha256sum --check --strict --status \
+              || fail private-copy-post-digest
+          ' kiva-drain "$(stat -Lc %i /proc/self/ns/mnt)" "$(stat -Lc %i /proc/self/ns/net)" \
+            "$(id -u)" "$(id -g)" "$worker" "$expected" \
+            "$GITHUB_WORKSPACE/harness/go-gateway/deploy/acceptance_worker_drain.py" \
+            2>&1 | tee -a "$drain_log" || fail private-namespace-worker-drain
+
+          grep -Fx 'PASS binary private socket/peer, SIGUSR1 1→0→0, SIGTERM drained; no Start sent' \
+            "$drain_log" || fail credential-free-drain-evidence-missing
+          printf '%s  %s\n' "$expected" "$worker" | sha256sum --check --strict --status \
+            || fail staged-artifact-post-digest
+          printf 'worker_digest_before_and_after=%s\n' "$expected" >> "$drain_log"
+          printf 'Staged Go worker: credential-free drain passed (same-invocation SHA256 %s).\n' \
+            "$expected" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Not tested: target service/systemd, Nginx, public domain, or live upstream.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize exact failing synthetic Python cases
+        if: failure()
+        shell: bash
+        run: |
+          /usr/bin/python3 -I -B - "$RUNNER_TEMP/kiva-fixture-evidence/python-native.log" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          p = Path(sys.argv[1])
+          if p.is_file():
+              for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                  if re.match(r"^(?:FAIL:|ERROR:|GATE FAILURE:|Ran \d+ tests|FAILED \(|OK$)", line):
+                      print(line[:400])
+          PY
+
+      - name: Upload only sanitized reports and test logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: go-native-cohort-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/kiva-fixture-meta/provenance.txt
+            ${{ runner.temp }}/kiva-fixture-evidence/report.json
+            ${{ runner.temp }}/kiva-fixture-evidence/go-tests.jsonl
+            ${{ runner.temp }}/kiva-fixture-evidence/go-vet.log
+            ${{ runner.temp }}/kiva-fixture-evidence/python-native.log
+            ${{ runner.temp }}/kiva-fixture-evidence/production-binary-drain.log
