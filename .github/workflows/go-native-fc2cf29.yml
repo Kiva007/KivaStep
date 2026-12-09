@@ -202,6 +202,21 @@ jobs:
             "$expected" >> "$GITHUB_STEP_SUMMARY"
           printf 'Not tested: target service/systemd, Nginx, public domain, or live upstream.\n' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Summarize exact failing synthetic Python cases
+        if: failure()
+        shell: bash
+        run: |
+          /usr/bin/python3 -I -B - "$RUNNER_TEMP/kiva-fixture-evidence/python-native.log" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          p = Path(sys.argv[1])
+          if p.is_file():
+              for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                  if re.match(r"^(?:FAIL:|ERROR:|GATE FAILURE:|Ran \d+ tests|FAILED \(|OK$)", line):
+                      print(line[:400])
+          PY
+
       - name: Upload only sanitized reports and test logs
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
