@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CANDIDATE_SHA: 97c2476912d7906890af8ed2c3e0d9441a9e445d
+      CANDIDATE_SHA: 48b801c3868a83f29eba00b2b6fc1b257b733751
       HARNESS_SHA: 5db56a66ae9776b0ae2669d8b709295d6df312ea
       HARNESS_TREE: a057fa1dd3393f9a2d58dc32db38da21cd2e0a2f
       GO_VERSION: '1.26.10'
