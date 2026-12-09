@@ -151,21 +151,23 @@ def render_model_analytics(usage):
 {inputs}<div class="ks-chart-switch">{labels}</div>{sections}</div></section>"""
 
 
-def overview_metrics(db, clock=None):
-    """Read-only admin metrics. The date window is based on recorded request start."""
+def overview_metrics(db, clock=None, *, member_id=None):
+    """Read-only metrics, restricted to one member unless called by the admin view."""
     clock = clock or datetime.now(timezone.utc)
     period = clock.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
     floor = (clock - timedelta(hours=24)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     ceiling = clock.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    member_filter = " AND r.member_id=?" if member_id is not None else ""
+    scope = (member_id,) if member_id is not None else ()
     monthly = db.execute("""SELECT SUM(r.consumed) AS credits,
         SUM(r.prompt_tokens) AS input, SUM(r.completion_tokens) AS output,
         SUM(c.cached_input_tokens) AS cached
         FROM requests r LEFT JOIN request_cache c ON c.request_id=r.id
-        WHERE r.period=? AND r.status='settled'""", (period,)).fetchone()
+        WHERE r.period=? AND r.status='settled'""" + member_filter, (period, *scope)).fetchone()
     requests = db.execute("""SELECT model,status,settle_reason,prompt_tokens,completion_tokens,
-        ttft_ms,latency_ms,inbound_ms,outbound_ms FROM requests
-        WHERE status IN ('settled','unknown') AND datetime(at)>=? AND datetime(at)<=?""",
-        (floor, ceiling)).fetchall()
+        ttft_ms,latency_ms,inbound_ms,outbound_ms FROM requests r
+        WHERE status IN ('settled','unknown') AND datetime(at)>=? AND datetime(at)<=?""" + member_filter,
+        (floor, ceiling, *scope)).fetchall()
     successful = [r for r in requests if r["status"] == "settled"]
     token_samples = [r["prompt_tokens"] + r["completion_tokens"] for r in successful
                      if r["prompt_tokens"] is not None and r["completion_tokens"] is not None]
@@ -184,7 +186,7 @@ def overview_metrics(db, clock=None):
     return {
         "credits": monthly["credits"] or 0, "input": monthly["input"], "output": monthly["output"],
         "cached": monthly["cached"],
-        "rpm": len(successful) / 1440,
+        "rpm": len(successful) / 1440, "successful_24h": len(successful),
         "tpm": sum(token_samples) / 1440 if token_samples else (0 if not successful else None),
         "input_p90": p90([r["inbound_ms"] for r in successful if r["inbound_ms"] is not None]),
         "output_p90": p90([r["outbound_ms"] for r in successful if r["outbound_ms"] is not None]),

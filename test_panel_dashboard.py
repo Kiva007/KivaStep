@@ -38,16 +38,23 @@ class PanelDashboardTests(unittest.TestCase):
         with sqlite3.connect(":memory:") as db:
             db.row_factory = sqlite3.Row
             db.executescript("""CREATE TABLE requests (id,period,consumed,status,prompt_tokens,
-                   completion_tokens,model,settle_reason,ttft_ms,latency_ms,inbound_ms,outbound_ms,at);
+                   completion_tokens,model,settle_reason,ttft_ms,latency_ms,inbound_ms,outbound_ms,at,member_id);
                 CREATE TABLE request_cache (request_id,cached_input_tokens);""")
-            db.executemany("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-                ("a", "2026-12", 100, "settled", 920, 80, "step-5", "stream_done_usage", 1500, 2500, 30, 50, "2026-11-30T16:00:00+00:00"),
-                ("b", "2026-12", 200, "settled", 890, 110, "step-5", "complete_usage", 2500, 2500, 60, 100, "2026-11-30T17:00:00+00:00"),
-                ("c", "2026-12", None, "unknown", None, None, "step-5", "upstream_timeout", None, 5000, 600, 2000, "2026-11-30T18:00:00+00:00"),
-                ("d", "2026-11", 999, "settled", 500, 100, "step-5", "stream_done_usage", 30, 300, 70, 100, "2026-11-29T15:59:59+00:00"),
+            db.executemany("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+                ("a", "2026-12", 100, "settled", 920, 80, "step-5", "stream_done_usage", 1500, 2500, 30, 50, "2026-11-30T16:00:00+00:00", "owner"),
+                ("b", "2026-12", 200, "settled", 890, 110, "step-5", "complete_usage", 2500, 2500, 60, 100, "2026-11-30T17:00:00+00:00", "other"),
+                ("c", "2026-12", None, "unknown", None, None, "step-5", "upstream_timeout", None, 5000, 600, 2000, "2026-11-30T18:00:00+00:00", "other"),
+                ("d", "2026-11", 999, "settled", 500, 100, "step-5", "stream_done_usage", 30, 300, 70, 100, "2026-11-29T15:59:59+00:00", "owner"),
             ])
             db.execute("INSERT INTO request_cache VALUES ('a',300)")
-            m = overview_metrics(db, datetime(2026,12,1,15,59,tzinfo=timezone.utc))
+            now = datetime(2026,12,1,15,59,tzinfo=timezone.utc)
+            m = overview_metrics(db, now)
+            own = overview_metrics(db, now, member_id="owner")
+            empty = overview_metrics(db, now, member_id="no-rows")
+        self.assertEqual((own["credits"], own["input"], own["output"], own["cached"]), (100, 920, 80, 300))
+        self.assertEqual((own["successful_24h"], own["input_p90"], own["output_p90"], own["unknown"]), (1, 30, 50, 0))
+        self.assertEqual(own["performance"], [("step-5", 1500, 80.0, 1)])
+        self.assertEqual((empty["successful_24h"], empty["input_p90"], empty["performance"]), (0, None, []))
         self.assertEqual((m["credits"],m["input"],m["output"],m["cached"]), (300,1810,190,300))
         self.assertEqual(m["tpm"], 2000/1440)
         self.assertEqual(m["rpm"], 2/1440)

@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
     key_path = tmp / "upstream.key"
     key_path.write_text(first_key)
     with gateway.App(0, str(tmp / "preview.sqlite"), password, key_path, key_encryption_file=enc) as app:
-        mids = [app.ledger.create(f"演示成员 {i+1}", 900_000_000, f"demo{i}", member_pw)
+        mids = [app.ledger.create(f"演示成员 {i+1}", 900_000_000, f"demo{i}", member_pw, concurrency_limit=5)
                 for i in range(3)]
         for days, series in ((4,[("step-5",11_200_000)]),
                               (3,[("step-5",114_100_000),("step-3.7-flash",800_000)]),
@@ -116,8 +116,30 @@ with tempfile.TemporaryDirectory() as tmp:
             cleared,_=request("/admin/members",fields={"csrf":csrf,"action":"clear_upstream_key"})
             assert not key_path.exists() and "设置上游密钥后可查看套餐额度" in cleared and 'data-auto-open="1"' in cleared
             calls=len(state["calls"])
+            my_id, other_id = mids[0][0], mids[1][0]
+            assert app.limiter.try_acquire(my_id, 5)
+            assert app.limiter.try_acquire(other_id, 5)
+            assert app.limiter.counts()["global"] == 2
+            for view, title in (("overview", "我的用量"), ("keys", "我的 API Key"),
+                                ("connection", "接入与模型"), ("logs", "使用日志")):
+                page,_=request(f"/admin?view={view}","demo0",member_pw)
+                assert '<header class="ks-page-head' not in page, view
+                assert f'<h1 id="ks-page-name" class="ks-page-name">{title}</h1>' in page, view
+                assert f'<title>KivaStep · {title}</title>' in page, view
+                assert 'aria-labelledby="ks-page-name"' in page, view
+                assert "全局" not in page, view
+                if view == "overview":
+                    assert "我的调用" in page and "1 / 5" in page and "2 / 8" not in page
+                    assert "入站 P90 0.09 s · 出站 P90 0.04 s<br>近 24 小时已结算 2 笔" in page
+                    assert "我的模型性能" in page and "Anthropic SDK Base URL" in page
+                    assert "step-3.5-flash" not in page and "上游额度" not in page
+            admin_live,_=request("/admin")
+            assert "2 / 8" in admin_live
+            app.limiter.release(my_id)
+            app.limiter.release(other_id)
+            print("Member titles: 4/4; member and admin concurrency isolation passed.")
             member,_=request("/admin?view=upstream","demo0",member_pw)
-            assert '<header class="ks-page-head">' in member
+            assert '<header class="ks-page-head' not in member
             assert 'id="quota"' not in member and 'id="ks-manage-upstream"' not in member and len(state["calls"])==calls
             try:
                 request("/admin/members","demo0",member_pw,{"csrf":csrf,"action":"clear_upstream_key"})

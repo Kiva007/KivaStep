@@ -2498,9 +2498,8 @@ class Handler(BaseHTTPRequestHandler):
         query = query or {}
         if view == "overview":
             data["model_usage"] = ledger.model_usage(member_id)
-            if member_id is None:
-                with ledger.connection() as db:
-                    data["overview_metrics"] = overview_metrics(db)
+            with ledger.connection() as db:
+                data["overview_metrics"] = overview_metrics(db, member_id=member_id)
         elif view == "members" and member_id is None:
             msort = query.get("msort", ["name"])[0]
             mdir = query.get("mdir", ["asc"])[0]
@@ -2575,12 +2574,10 @@ class Handler(BaseHTTPRequestHandler):
         member = data["members"][0] if data["members"] else None
         if member is None:
             raise Rejected(404, "member_not_found")
-        counts = self.server.limiter.counts()
         nonce = secrets.token_urlsafe(16)
         page = render_user(member, data, self.server.issue_csrf("member:" + mid),
-                           new_token, nonce=nonce,
-                           inflight=counts["per_member"].get(mid, 0),
-                           global_inflight=counts["global"], view=view, panel_path=self.panel_path())
+                           new_token, nonce=nonce, inflight=self.server.limiter.counts_for(mid),
+                           view=view, panel_path=self.panel_path())
         self.raw(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
 
     def admin_page(self, new_token=None, upstream_result=None, *, view="overview", query=None):
@@ -2890,6 +2887,14 @@ th a.ks-sort:hover { text-decoration:underline; }
 .ks-chart-axis { display:flex; flex-direction:column; justify-content:space-between; text-align:right; line-height:1; }
 .ks-chart-plot { display:block; width:100%; height:100%; overflow:visible; }
 
+ 
+.ks-member .ks-member-kpis {grid-template-columns:repeat(3,minmax(0,1fr));}
+.ks-member-kpis details {margin-top:5px;font-size:.8rem;color:var(--muted);}
+.ks-member-kpis summary {cursor:pointer;font-weight:650;}
+.ks-member-kpis details dl {display:grid;grid-template-columns:1fr auto;column-gap:12px;row-gap:4px;margin:8px 0 0;}
+.ks-member-kpis details dd {margin:0;text-align:right;font-variant-numeric:tabular-nums;}
+.ks-member-kpis .ks-kpi-note {line-height:1.5;}
+@container panel (max-width:720px) {.ks-member .ks-member-kpis {grid-template-columns: minmax(0,1fr);}}
 .ks-design-shell { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
 .ks-design-shell .ks-kpi { align-items:flex-start; min-width:0; }
 .ks-design-shell .ks-kpi > div:last-child { min-width:0; }
@@ -3655,7 +3660,9 @@ def panel_refresh_script(nonce):
             "if(drawers){var nd=doc.getElementById('ks-request-drawers');"
             "if(nd){drawers.innerHTML=nd.innerHTML;}}"
             "if(kpis){var nk=doc.getElementById('ks-kpis');"
-            "if(nk){kpis.innerHTML=nk.innerHTML;}}"
+            "if(nk){var openDetails=kpis.querySelector('#ks-my-budget-details[open]');"
+            "kpis.innerHTML=nk.innerHTML;var detail=kpis.querySelector('#ks-my-budget-details');"
+            "if(openDetails&&detail){detail.open=true;}}}"
             "})"
             ".catch(function(){})"
             ".finally(function(){busy=false;if(btn){btn.disabled=false;}});"
@@ -3665,7 +3672,7 @@ def panel_refresh_script(nonce):
             "})();</script>")
 
 
-def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflight=0, nonce="", *, view="overview", panel_path="/admin"):
+def render_user(member, data, csrf="", new_token=None, inflight=0, nonce="", *, view="overview", panel_path="/admin"):
     """Member panel: own budget/usage, own Keys, and own calls only."""
     esc = lambda v: html.escape(str(v), quote=True)
     hidden = f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
@@ -3718,7 +3725,7 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
     sidebar = panel_sidebar("成员面板导航", PANEL_MEMBER_LINKS, view, panel_path,
                             account=panel_account(member["name"], member["id"], path=panel_path))
     if view == "keys":
-        title, description = "我的 API Key", "管理用于调用网关的个人 Key。"
+        title = "我的 API Key"
         content = f"""<section id="keys"><div class="ks-section-head"><h2>{panel_icon("key")}我的 Key</h2></div>
 <p>新建和作废立即生效。新建的 Key 明文会显示一次；之后仍可从表里复制全文。限额修改立即生效，无需重启；空限额表示不限额，只受成员预算约束。限额按预留做准入、按实际结算。</p>
 <form class="ks-key-form" method="post" action="/user/keys">{hidden}
@@ -3729,7 +3736,7 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
 <div class="ks-table-scroll" tabindex="0" role="region" aria-label="我的 Key（可横向滚动）"><table><thead><tr><th>{panel_select_all("ks-bulk-mykeys")}</th><th>名称</th><th>Key（前缀）</th><th>限额 / 已用</th><th>{panel_sort_link(panel_path, "keys", {}, "ksort", "kdir", data.get("ksort", "created"), data.get("kdir", "asc"), "created", "创建时间")}</th><th>{panel_sort_link(panel_path, "keys", {}, "ksort", "kdir", data.get("ksort", "created"), data.get("kdir", "asc"), "status", "状态")}</th><th>操作</th></tr></thead>
 <tbody>{''.join(key_rows) or '<tr><td class="ks-empty" colspan="7">没有 Key</td></tr>'}</tbody></table></div></section>{''.join(key_dialogs)}"""
     elif view == "logs":
-        title, description = "使用日志", "查看本人调用、结算和缓存记录。"
+        title = "使用日志"
         history = data["history"]
         log_extra = {}
         for field in ("model", "key", "client", "status"):
@@ -3745,32 +3752,43 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, global_inflig
 <tbody>{''.join(rows) or '<tr><td colspan="15">没有调用</td></tr>'}</tbody></table></div>
 {panel_log_pager(history, panel_path)}<div id="ks-request-drawers">{request_drawers}</div></section>"""
     elif view == "connection":
-        title, description = "接入与模型", "查看客户端配置、请求地址和模型目录。"
+        title = "接入与模型"
         content = panel_connection()
     else:
-        title, description = "我的用量", "查看月度预算和最近 7 天的模型使用数据。"
-        status_badge = f'<span class="ks-status {status_class}">{status}</span>'
-        concurrency_note = f"当前在途 {inflight} · 全局 {global_inflight} / 8"
-        content = f"""<section id="budget"><div class="ks-section-head"><h2>{panel_icon("calendar")}我的月度预算</h2></div>
-<p>周期 {esc(data['period'])}，单位为 Credits。所有 Key 共用成员并发上限。</p>
-<div class="ks-kpis" id="ks-kpis">
-{panel_metric(panel_icon("activity"), "状态", status_badge, tone="green")}
-{panel_metric(panel_icon("layers"), "月预算", f"{member['budget']:,}")}
-{panel_metric(panel_icon("check"), "已结算", f"{member['consumed']:,}", tone="green")}
-{panel_metric(panel_icon("clock"), "待核对保留", f"{member['held_unknown']:,}", tone="amber")}
-{panel_metric(panel_icon("reload"), "在途", f"{member['inflight']:,}")}
-{panel_metric(ring, "可用预算", f"{rem_pct:.1f}%<br>{remaining:,}", pct_note, tone="green")}
-{panel_metric(panel_icon("layers"), "并发上限", member["concurrency_limit"], concurrency_note)}
-</div></section>
+        title = "我的用量"
+        metrics = data.get("overview_metrics", {})
+        compact = lambda n: panel_overview_credits(n) if n is not None else "—"
+        period = esc(data["period"])
+        details = (f'<details id="ks-my-budget-details"><summary>额度明细</summary><dl><dt>可用</dt><dd>{remaining:,}</dd>'
+                   f'<dt>月预算</dt><dd>{member["budget"]:,}</dd><dt>已结算</dt><dd>{member["consumed"]:,}</dd>'
+                   f'<dt>待核对预留</dt><dd>{member["held_unknown"]:,}</dd><dt>在途预留</dt><dd>{member["inflight"]:,}</dd></dl></details>')
+        state_note = ' · <span class="ks-status off">停用</span>' if not member["enabled"] else ""
+        quota_card = panel_metric(ring, "我的额度",
+            f'{compact(remaining)} <small>Credits</small>',
+            f'{rem_pct:.1f}% 可用 · {period}{state_note}{details}', tone="green")
+        counts = [metrics.get(k) for k in ("input", "output")]
+        known = sum(v for v in counts if v is not None) if any(v is not None for v in counts) else None
+        token = lambda n: panel_compact_tokens(n) if n is not None and n < 1_000_000 else (f"{n/1_000_000:,.1f}".removesuffix(".0") + "M" if n is not None else "—")
+        token_card = panel_metric(panel_icon("layers"), "本月 Tokens", token(known),
+            f'输入 {token(counts[0])}（其中缓存 {token(metrics.get("cached"))}）<br>输出 {token(counts[1])}')
+        seconds = lambda key: f'{metrics[key]/1000:.2f} s' if metrics.get(key) is not None else "—"
+        calls = metrics.get("successful_24h", 0)
+        call_card = panel_metric(panel_icon("activity"), "我的调用",
+            f'{inflight} / {member["concurrency_limit"]} <small>并发</small>',
+            f'入站 P90 {seconds("input_p90")} · 出站 P90 {seconds("output_p90")}<br>近 24 小时已结算 {calls:,} 笔')
+        performance = panel_model_performance(metrics.get("performance", ())).replace(">模型性能</h2>",">我的模型性能</h2>")
+        content = f"""<div class="ks-design-shell ks-member-kpis" id="ks-kpis" aria-label="我的用量概览">{quota_card}{token_card}{call_card}</div>
 <div class="ks-overview-grid">
-{render_model_analytics(data.get("model_usage"))}
-{panel_api_preview(panel_path)}
+<div class="ks-design-left">{render_model_analytics(data.get("model_usage"))}{performance}</div>
+<aside class="ks-overview-aside" aria-label="API 接入">{panel_api_preview(panel_path, anthropic=True)}
+<section><div class="ks-section-head"><h2>{panel_icon("activity")}服务连通性</h2></div>
+<p><strong>网关面板</strong> · 已连接<br><strong>Step Plan 推理</strong> · 不在此处主动测试</p></section></aside>
 </div>"""
     refresh_script = panel_refresh_script(nonce) if view in ("logs", "overview") else ""
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>KivaStep · {title}</title><link rel="icon" href="/favicon.ico"><style nonce="{nonce}">{PANEL_STYLE}</style>
-<div class="ks-shell ks-member">{sidebar}<main class="ks-main" id="top">
-<header class="ks-page-head"><div><h1>{title}</h1><p>{description}</p></div></header>
+<div class="ks-shell ks-member">{sidebar}<main class="ks-main" id="top" aria-labelledby="ks-page-name">
+<h1 id="ks-page-name" class="ks-page-name">{title}</h1>
 {token_box}{content}</main></div>{bfcache_script(nonce)}{refresh_script}</html>"""
 
 
