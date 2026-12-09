@@ -3,9 +3,10 @@
 Build the worker, then set KIVASTEP_TEST_GO_WORKER to the binary's absolute
 path. Without this opt-in, the Python-only default test suite skips this file.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -413,6 +414,14 @@ class GoWorkerParity(unittest.TestCase):
 
 
 
+def publish_fixture_roster(path, data):
+    temporary = path.with_name("cohort.next")
+    temporary.write_bytes(data)
+    temporary.chmod(0o444)
+    temporary.replace(path)
+
+
+
 class CanaryGateUnit(unittest.TestCase):
     def test_default_and_marker_fail_closed(self):
         self.assertIsNone(gateway.App.__init__.__kwdefaults__["go_worker_canary"])
@@ -483,6 +492,121 @@ class CanaryGateUnit(unittest.TestCase):
                     self.assertEqual(app._go_worker_selected_active, 2)
                 self.assertEqual(app._go_worker_selected_active, 1)
             self.assertEqual(app._go_worker_selected_active, 0)
+
+    def test_hot_roster_mode_requires_an_explicit_unambiguous_opt_in(self):
+        factory = stepfun_worker.GoWorkerCanary.from_env
+        hot = "KIVASTEP_GO_CHAT_CANARY_HOT_ROSTER"
+        singular = "KIVASTEP_GO_CHAT_CANARY_MEMBER_ID"
+        plural = "KIVASTEP_GO_CHAT_CANARY_MEMBER_IDS"
+        self.assertIsNone(factory({hot: ""}))
+        self.assertIsInstance(factory({hot: "1", singular: "", plural: ""}),
+                              stepfun_worker.HotGoWorkerCanary)
+        for env in ({hot: v} for v in ("0", " 1", "1 ", "true")):
+            with self.assertRaises(ValueError):
+                factory(env)
+        for source in (singular, plural):
+            for value in ("a" * 16, " "):
+                with self.assertRaises(ValueError):
+                    factory({hot: "1", source: value})
+
+    def test_hot_roster_validation_and_audit_deduplication(self):
+        a, b, c = ("a" * 16, "b" * 16, "c" * 16)
+        body = {"stream": True, "model": "step-5"}
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, redirect_stderr(out):
+            roster = Path(d) / "cohort.ids"
+            policy = stepfun_worker.HotGoWorkerCanary(roster_path=roster, operator_uid=os.geteuid())
+            with patch.object(stepfun_worker, "_operator_enabled", return_value=True):
+                self.assertFalse(policy.choose(a, body))
+                self.assertFalse(policy.choose(a, body))
+                publish_fixture_roster(roster, f"{a},{b}\n".encode())
+                self.assertTrue(policy.choose(a, body))
+                self.assertTrue(policy.choose(b, body))
+                publish_fixture_roster(roster, f"{b},{c}\n".encode())  # same cardinality, new membership
+                self.assertFalse(policy.choose(a, body))
+                self.assertTrue(policy.choose(c, body))
+                for broken in (b"", b"\n", b"\xff", b"x" * 4353, f"{a},\n".encode(),
+                               f"{a},{a}".encode(), f" {b},{c}".encode(), f"{b},{c}\r\n".encode(),
+                               f"{b},{c}\n\n".encode()):
+                    publish_fixture_roster(roster, broken)
+                    self.assertFalse(policy.choose(c, body))
+                publish_fixture_roster(roster, b.encode())
+                self.assertTrue(policy.choose(b, body))
+                roster.unlink()
+                self.assertFalse(policy.choose(b, body))
+        self.assertEqual(out.getvalue().splitlines(), [
+            "go_chat_hot_roster revision=1 state=missing members=0",
+            "go_chat_hot_roster revision=2 state=valid members=2",
+            "go_chat_hot_roster revision=3 state=valid members=2",
+            "go_chat_hot_roster revision=4 state=invalid members=0",
+            "go_chat_hot_roster revision=5 state=valid members=1",
+            "go_chat_hot_roster revision=6 state=missing members=0",
+        ])
+
+    def test_hot_roster_rejects_untrusted_objects_without_blocking(self):
+        a = "a" * 16
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d) / "operator"
+            directory.mkdir(mode=0o755)
+            roster = directory / "cohort.ids"
+            uid = os.geteuid()
+            snapshot = stepfun_worker._roster_snapshot
+            publish_fixture_roster(roster, a.encode())
+            self.assertEqual(snapshot(roster, uid), ("valid", frozenset({a})))
+            self.assertEqual(snapshot(roster, uid + 1), ("unsafe", frozenset()))
+            roster.chmod(0o644)  # owner write bit alone is unsafe in roster file mode
+            self.assertEqual(snapshot(roster, uid), ("unsafe", frozenset()))
+            roster.chmod(0o444)
+            alias = directory / "other-link"
+            os.link(roster, alias)
+            self.assertEqual(snapshot(roster, uid), ("unsafe", frozenset()))
+            alias.unlink()
+            directory.chmod(0o777)
+            self.assertEqual(snapshot(roster, uid), ("unsafe", frozenset()))
+            directory.chmod(0o755)
+            dir_symlink = Path(d) / "dir-symlink"
+            dir_symlink.symlink_to(directory, target_is_directory=True)
+            self.assertEqual(snapshot(dir_symlink / roster.name, uid), ("unavailable", frozenset()))
+            roster.replace(alias)
+            roster.symlink_to(alias)
+            self.assertEqual(snapshot(roster, uid), ("unavailable", frozenset()))
+            roster.unlink()
+            os.mkfifo(roster, 0o444)  # no writer; open must never wait for one
+            self.assertEqual(snapshot(roster, uid), ("unsafe", frozenset()))
+
+    def test_hot_roster_marker_and_selection_accounting(self):
+        a, b = ("a" * 16, "b" * 16)
+        payload = {"stream": True, "model": "step-5-preview"}
+        with tempfile.TemporaryDirectory() as d, redirect_stderr(io.StringIO()):
+            roster = Path(d) / "cohort.ids"
+            marker = Path(d) / "enabled"
+            app = object.__new__(gateway.App)
+            app._go_worker_canary = stepfun_worker.HotGoWorkerCanary(
+                roster_path=roster, marker_path=marker, operator_uid=os.geteuid())
+            app._go_worker_lock = Lock()
+            app._go_worker_selected_active = 0
+            actual_marker = stepfun_worker._operator_enabled
+            with patch.object(stepfun_worker, "_operator_enabled",
+                              side_effect=lambda path: actual_marker(path, uid=os.geteuid())):
+                publish_fixture_roster(roster, a.encode())
+                with app.go_worker_admission(a, payload) as closed:
+                    self.assertIsNone(closed)
+                marker.touch(mode=0o444)
+                with app.go_worker_admission(a, payload) as pinned:
+                    self.assertIsNotNone(pinned)
+                    publish_fixture_roster(roster, b.encode())
+                    with app.go_worker_admission(a, payload) as removed:
+                        self.assertIsNone(removed)
+                    with app.go_worker_admission(b, payload) as added:
+                        self.assertEqual(added, pinned)
+                        self.assertEqual(app._go_worker_selected_active, 2)
+                        marker.unlink()
+                        for member in (a, b):
+                            with app.go_worker_admission(member, payload) as closed:
+                                self.assertIsNone(closed)
+                        self.assertEqual(app._go_worker_selected_active, 2)
+                    self.assertEqual(app._go_worker_selected_active, 1)
+                self.assertEqual(app._go_worker_selected_active, 0)
 
     def test_v2_challenge_failure_does_not_send_credential_or_prompt(self):
         class WrongPeer:
@@ -628,6 +752,55 @@ class CanaryV2Parity(unittest.TestCase):
             transports = [json.loads(row["timing_json"]).get("chat_transport") for row in rows]
             self.assertCountEqual(transports, [None, "go_stepplan_v2"])
             self.assertEqual(len(upstream.arrivals), 2)
+
+    def test_hot_roster_swap_in_one_gateway_preserves_active_http_and_one_settlement(self):
+        with self.phase(True, "gated-inflight", v2=True) as (app, member, token, upstream, _):
+            newcomer, newcomer_token = app.ledger.create("hot-entry-fixture", 1_000_000)
+            old = app._go_worker_canary
+            roster = upstream.marker.with_name("cohort.ids")
+            app._go_worker_canary = stepfun_worker.HotGoWorkerCanary(
+                roster_path=roster, marker_path=upstream.marker, socket_path=old.socket_path,
+                operator_uid=os.geteuid())
+            first = []
+            with redirect_stderr(io.StringIO()):
+                # Missing starts on Python. Valid publication keeps the same process.
+                self.assertEqual(self.request_complete(app, token)[0], 200)
+                upstream.started.clear()
+                publish_fixture_roster(roster, member.encode())
+                upstream.auth_file.write_text(ROTATED_KEY)
+                run = threading.Thread(target=lambda: first.append(self.request_complete(app, token)), daemon=True)
+                run.start()
+                try:
+                    self.assertTrue(upstream.started.wait(1))
+                    self.assertEqual(app._go_worker_selected_active, 1)
+                    publish_fixture_roster(roster, newcomer.encode())
+                    upstream.auth_file.write_text(KEY)
+                    for key in (token, newcomer_token):
+                        status, body = self.request_complete(app, key)
+                        self.assertEqual(status, 200)
+                        self.assertIn(b"[DONE]", body)
+                    self.assertEqual(app._go_worker_selected_active, 1)
+                finally:
+                    upstream.resume.set()
+                    run.join(2)
+                publish_fixture_roster(roster, f"{newcomer},{newcomer}".encode())
+                self.assertEqual(self.request_complete(app, newcomer_token)[0], 200)
+                publish_fixture_roster(roster, newcomer.encode())
+                self.assertEqual(self.request_complete(app, newcomer_token)[0], 200)
+            self.assertFalse(run.is_alive())
+            self.assertEqual(first[0][0], 200)
+            self.assertIn(b"[DONE]", first[0][1])
+            self.assertEqual(app._go_worker_selected_active, 0)
+            rows = [app.ledger.summary(who)["recent"] for who in (member, newcomer)]
+            self.assertEqual([len(group) for group in rows], [3, 3])
+            self.assertCountEqual([json.loads(r["timing_json"]).get("chat_transport") for r in rows[0]],
+                                  [None, "go_stepplan_v2", None])
+            self.assertCountEqual([json.loads(r["timing_json"]).get("chat_transport") for r in rows[1]],
+                                  ["go_stepplan_v2", None, "go_stepplan_v2"])
+            self.assertEqual(len(upstream.arrivals), 6)
+            self.assertEqual(len({r["id"] for group in rows for r in group}), 6)
+            self.assertTrue(all((r["status"], r["consumed"]) == ("settled", 394)
+                                for group in rows for r in group))
 
     def test_wrong_worker_or_missing_after_selection_never_falls_back(self):
         for missing in (False, True):

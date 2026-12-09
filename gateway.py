@@ -42,7 +42,7 @@ from messages_usage import MessagesObservation
 from model_catalog_view import render_model_catalog
 from panel_analytics import overview_metrics, render_model_analytics
 from realtime_route import handle_realtime
-from stepfun_worker import GoWorkerCanary, GoWorkerFailure
+from stepfun_worker import GoWorkerCanary, GoWorkerFailure, HotGoWorkerCanary
 from stepfun_adapter import PLAN_PRICES, Observation, StepPlan, bucket_delta, quota_snapshot, quote, tokens
 
 MODELS = tuple(PLAN_PRICES)
@@ -4222,12 +4222,14 @@ def main():
             p.error("another gateway owns this state")
         with App(a.port, a.state, password, a.upstream_key_file, output_limits=output_limits,
                  key_encryption_file=a.key_encryption_file, go_worker_canary=canary) as server:
+            if isinstance(canary, HotGoWorkerCanary):
+                canary.observe_roster()
+            if canary is not None:
+                server.install_go_worker_drain_reporter()
             port = server.server_port
             print(f"gateway admin http://127.0.0.1:{port}/admin [PROD REAL]", flush=True)
             if a.ready_file:
                 a.ready_file.write_text(str(port), encoding="ascii")
-            if canary is not None:
-                server.install_go_worker_drain_reporter()
             server.serve_forever()
 
 

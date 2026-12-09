@@ -53,12 +53,62 @@ origin, retry, or fallback after selecting Go.
   empty entries, duplicates or wildcards. Both variables nonempty or malformed
   input disables Go selection entirely and logs a generic warning, not IDs.
   Both unset/empty means off. There is no all-members default, and the protected
-  runtime marker is still required. A cohort change requires a drained Python
-  restart with the marker absent, not a Go worker restart.
+  runtime marker is still required. Static cohort changes require a drained
+  Python restart with the marker absent, not a Go worker restart. For routine
+  changes use the opt-in hot roster mode below.
   Initial Python reload/restart must use the existing zero-inflight,
   maintenance-gated workflow; do not race new arrivals. Recheck health,
   Python serving and panel with gate still off. No paid smoke unless approved
   separately. Do not expose the worker as a new public route.
+
+## Hot roster (no restart after opt-in)
+
+- To install and enter this mode, use the same authorized, drained deployment
+  with the runtime marker absent. Set `KIVASTEP_GO_CHAT_CANARY_HOT_ROSTER=1`.
+  Unset both static selectors (`...MEMBER_ID`, `...MEMBER_IDS`), or leave
+  them strictly empty. A nonempty static selector (even whitespace) alongside
+  hot mode, or any other nonempty hot-mode value, disables Go selection.
+  After the restart, check only these three values on the running Python
+  MainPID, without dumping process environment or member IDs. Check that this
+  startup has no invalid-canary warning. Do not signal Python with SIGUSR1
+  unless canary configuration successfully loaded.
+- The roster is `/run/kivastep-go-switch/cohort.ids`: ASCII comma-separated
+  lowercase 16-hex member IDs, optionally followed by a single LF, at most
+  256 IDs. No whitespace, CRLF, empty fields, duplicates or wildcards. Make it
+  a root-owned, single-link regular file with no write bits, mode 0444 recommended; keep the
+  root-owned directory mode 0755. Never use a symlink, mount redirection or
+  an editor that rewrites the live file in place. The gateway opens the file
+  for each eligible request; a missing, malformed or untrusted roster is
+  Python-only, never the previous good roster or a static fallback. A reboot
+  clears the runtime roster and marker unless the operator provisions them
+  again. There is no implicit all-member roster.
+- On the approved operator path, write a private temporary file in that same
+  directory, validate the entire proposed roster against this contract, set
+  owner/mode before publication, and atomically rename over `cohort.ids`
+  (same filesystem). Do not pass member IDs in a logged command line. Audit
+  each publication separately in the privileged change record: operator,
+  timestamp, approval reference, target, member count and publication result.
+  Keep IDs only in the authorized private approval/roster, not in the journal.
+  This audit is required even with no requests. Gateway journal transitions
+  describe the snapshot actually observed by eligible admissions and omit
+  member IDs and request content; intermediate revisions without an admission
+  may not be observed there.
+- The marker is independent. While it is open, a published roster affects
+  only new admissions, without restarting or signaling either process.
+  Already selected requests stay pinned through completion. To revoke all new
+  Go admissions, remove the marker immediately. To change a list, publish
+  another complete approved roster; to take the roster offline, atomically
+  remove the roster file or close the marker. Do not restart the worker or
+  edit request/ledger rows in either operation.
+- Target-host verification must use temporary fixture paths and identities,
+  mock TLS, and a stable gateway PID. With the marker open, publish A,B then
+  B,C; prove A goes Python, C joins Go, B stays Go, and an outsider never
+  joins. Hold a selected A request during publication; it must finish on Go
+  once. Replace with malformed, duplicate and missing rosters, confirm all
+  new calls go Python, then restore a clean roster without restart. Assert
+  generic audit transitions without IDs and no duplicate dispatch/settlement.
+  Retain the existing 75-second first-event Nginx and marker/drain checks.
+  No paid request is part of this acceptance.
 
 ## Enable; pause and drain
 

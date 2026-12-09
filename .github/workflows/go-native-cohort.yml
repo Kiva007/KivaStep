@@ -1,9 +1,9 @@
-name: Go native Unix acceptance (cohort candidate)
+name: Go native Unix acceptance (hot cohort)
 
 # Reviewing/pushing this workflow is the opt-in. Never put it on main to run it.
 on:
   push:
-    branches: ['refactor/go-chat-canary-cohort']
+    branches: ['refactor/go-chat-canary-hot-roster']
     paths: ['.github/workflows/go-native-cohort.yml']
 
 permissions:
@@ -11,11 +11,11 @@ permissions:
 
 jobs:
   native-canary-fixture:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/refactor/go-chat-canary-cohort' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/refactor/go-chat-canary-hot-roster' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      REVIEWED_SHA: 48b801c3868a83f29eba00b2b6fc1b257b733751
+      REVIEWED_SHA: 21edb957f69919c6d84fd5c9fd47587797f7dc5e
       CANDIDATE_SHA: ${{ github.sha }}
       HARNESS_SHA: 5db56a66ae9776b0ae2669d8b709295d6df312ea
       HARNESS_TREE: a057fa1dd3393f9a2d58dc32db38da21cd2e0a2f
@@ -53,8 +53,9 @@ jobs:
           mkdir "$meta"
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
           test "$(git -C candidate rev-parse HEAD^)" = "$REVIEWED_SHA"
-          test "$(git -C candidate diff --name-status "$REVIEWED_SHA" HEAD)" = "$(printf 'A\t.github/workflows/go-native-cohort.yml')"
-          printf 'This run tests branch head %s; all files except the added workflow match reviewed %s.\n' "$CANDIDATE_SHA" "$REVIEWED_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          expected="$(printf '%s\n' .github/workflows/go-native-cohort.yml gateway.py go-gateway/deploy/CANARY-RUNBOOK.md stepfun_worker.py test_go_chat_worker.py)"
+          test "$(git -C candidate diff --name-only "$REVIEWED_SHA" HEAD)" = "$expected"
+          printf 'This run tests hot cohort branch head %s, based on %s; changed paths match the allowlist.\n' "$CANDIDATE_SHA" "$REVIEWED_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
           test "$(git -C harness rev-parse 'HEAD^{tree}')" = "$HARNESS_TREE"
           test -z "$(git -C harness status --porcelain=v1 --untracked-files=all)"
@@ -225,7 +226,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: go-native-cohort-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          name: go-native-hot-cohort-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           retention-days: 7
           if-no-files-found: error
           path: |
