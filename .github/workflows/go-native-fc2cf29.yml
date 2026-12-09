@@ -1,4 +1,4 @@
-name: Go native Unix fixture proof (fc2cf29 only)
+name: Go native Unix fixture proof (current production baseline)
 
 # Reviewing/pushing this workflow is the opt-in. Never put it on main to run it.
 on:
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CANDIDATE_SHA: fc2cf293021627f8703f9a41fd50a70174b1ef9b
+      CANDIDATE_SHA: 213efb8f351b4715900d36fb0da3d14e2004abc1
       HARNESS_SHA: 5db56a66ae9776b0ae2669d8b709295d6df312ea
       HARNESS_TREE: a057fa1dd3393f9a2d58dc32db38da21cd2e0a2f
       GO_VERSION: '1.26.10'
