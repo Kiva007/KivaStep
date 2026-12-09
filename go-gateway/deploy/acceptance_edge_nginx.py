@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional fc2cf29 native Unix + Nginx SSE edge proof; no real routes."""
+"""Optional 213efb8 native Unix + Nginx SSE edge proof; no real routes."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import http.client
@@ -16,7 +16,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-CANDIDATE = "fc2cf293021627f8703f9a41fd50a70174b1ef9b"
+CANDIDATE = "213efb8f351b4715900d36fb0da3d14e2004abc1"
 PUBLIC = "/step_plan/v1/chat/completions"
 KEY = "synthetic-provider-fixture-not-a-secret"
 HELLO = b"kivastep/step-plan/offline-test-only/chat/v2"

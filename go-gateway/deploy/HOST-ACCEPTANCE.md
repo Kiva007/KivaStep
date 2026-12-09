@@ -100,10 +100,10 @@ proxies or different client deadlines), check the matching isolated entry
 separately. Never overwrite or reload the real configuration for this test.
 
 On the separate non-root Linux isolation VM, with Nginx preinstalled and
-trusted Go in PATH, run the harness against the clean pinned candidate:
+trusted Go in PATH, run the harness against the clean pinned candidate 213efb8f351b4715900d36fb0da3d14e2004abc1:
 
     python3 -I -B /path/to/harness/acceptance_edge_nginx.py \
-      --checkout /path/to/clean-fc2cf29-worktree \
+      --checkout /path/to/clean-213efb8-worktree \
       --proxy-read-seconds <reviewed-seconds> --proxy-send-seconds <reviewed-seconds> \
       --proxy-buffering <on-or-off> --proxy-request-buffering <on-or-off>
 
