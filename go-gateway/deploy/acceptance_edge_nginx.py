@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional 48b801c native Unix + Nginx SSE edge proof; no real routes."""
+"""Optional hot cohort native Unix + Nginx SSE edge proof; no real routes."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import http.client
@@ -16,7 +16,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-CANDIDATE = "48b801c3868a83f29eba00b2b6fc1b257b733751"
+CANDIDATE = "085e09a14892805db2cdd11abee9fe71d68c1d9a"
 PUBLIC = "/step_plan/v1/chat/completions"
 KEY = "synthetic-provider-fixture-not-a-secret"
 HELLO = b"kivastep/step-plan/offline-test-only/chat/v2"
@@ -233,7 +233,14 @@ def main():
         require(app.server_address[0] == "127.0.0.1", "candidate ingress is not loopback")
         direct, direct_token = app.ledger.create("edge native Python", 1_000_000)
         selected, selected_token = app.ledger.create("edge native Go", 1_000_000)
-        app._go_worker_canary = stepfun_worker.GoWorkerCanary(selected, str(unix), str(marker))
+        roster = root / "cohort.ids"
+        staged = root / "cohort.next"
+        staged.write_text(selected + "\n", encoding="ascii")
+        staged.chmod(0o444)
+        staged.replace(roster)
+        app._go_worker_canary = stepfun_worker.HotGoWorkerCanary(
+            roster_path=roster, socket_path=str(unix), marker_path=marker,
+            operator_uid=os.geteuid())
         with socket.socket() as pick:
             pick.bind(("127.0.0.1", 0))
             port = pick.getsockname()[1]
