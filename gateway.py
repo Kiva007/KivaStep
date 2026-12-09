@@ -4204,9 +4204,8 @@ def main():
         output_limits = parse_output_limits(os.environ.get("KIVASTEP_OUTPUT_LIMITS", "{}"))
     except ValueError:
         p.error("invalid KIVASTEP_OUTPUT_LIMITS: expected JSON mapping from Step Plan model to output cap")
-    member_id = os.environ.get("KIVASTEP_GO_CHAT_CANARY_MEMBER_ID", "").strip()
     try:
-        canary = GoWorkerCanary(member_id) if member_id else None
+        canary = GoWorkerCanary.from_env(os.environ)
     except ValueError:
         # A canary typo must never take the existing gateway offline.
         canary = None

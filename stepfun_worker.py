@@ -5,7 +5,7 @@ Key only after private same-UID Unix peer validation and the worker's explicit
 production protocol acknowledgement.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import json
 import os
@@ -56,17 +56,38 @@ def _operator_enabled(marker_path, *, uid=0):
 
 @dataclass(frozen=True, slots=True)
 class GoWorkerCanary:
-    member_id: str
+    member_id: str | None = field(default=None, repr=False)
     socket_path: str = _PROD_SOCKET
     marker_path: str = _PROD_MARKER
+    member_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
+    _cohort: frozenset[str] = field(init=False, repr=False)
 
     def __post_init__(self):
-        if (not isinstance(self.member_id, str) or not _MEMBER_ID.fullmatch(self.member_id)
+        members = (self.member_id,) if self.member_id is not None else self.member_ids
+        if (not isinstance(self.member_ids, tuple)
+                or (self.member_id is not None and self.member_ids)
+                or not members
+                or not all(isinstance(v, str) and _MEMBER_ID.fullmatch(v) for v in members)
+                or len(set(members)) != len(members)
                 or not os.path.isabs(self.socket_path) or not os.path.isabs(self.marker_path)):
             raise ValueError("invalid Go worker canary configuration")
+        object.__setattr__(self, "_cohort", frozenset(members))
+
+    @classmethod
+    def from_env(cls, env):
+        legacy = env.get("KIVASTEP_GO_CHAT_CANARY_MEMBER_ID", "")
+        cohort = env.get("KIVASTEP_GO_CHAT_CANARY_MEMBER_IDS", "")
+        if legacy and cohort:
+            raise ValueError("conflicting Go worker canary settings")
+        if cohort:
+            # No trimming or empty entries. Reject the entire setting on
+            # malformed/duplicate IDs, never select a valid-looking subset.
+            return cls(member_ids=tuple(cohort.split(",")))
+        legacy = legacy.strip()  # preserve the existing singular setting
+        return cls(legacy) if legacy else None
 
     def choose(self, member_id, payload):
-        return (member_id == self.member_id and payload.get("stream") is True
+        return (member_id in self._cohort and payload.get("stream") is True
                 and payload.get("model") in ("step-5", "step-5-preview")
                 and _operator_enabled(self.marker_path))
 

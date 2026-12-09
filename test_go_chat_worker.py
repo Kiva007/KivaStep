@@ -433,6 +433,57 @@ class CanaryGateUnit(unittest.TestCase):
             marker.symlink_to(Path(d) / "target")
             self.assertFalse(stepfun_worker._operator_enabled(str(marker), uid=os.geteuid()))
 
+    def test_member_cohort_environment_is_strict_and_keeps_legacy_setting(self):
+        singular = "KIVASTEP_GO_CHAT_CANARY_MEMBER_ID"
+        plural = "KIVASTEP_GO_CHAT_CANARY_MEMBER_IDS"
+        a, b = "a" * 16, "b" * 16
+        select = stepfun_worker.GoWorkerCanary.from_env
+        for env in ({}, {singular: "", plural: ""}, {singular: " \t"}):
+            self.assertIsNone(select(env))
+        payload = {"stream": True, "model": "step-5"}
+        with patch.object(stepfun_worker, "_operator_enabled", return_value=True):
+            self.assertTrue(select({singular: " " + a + " ", plural: ""}).choose(a, payload))
+            self.assertTrue(select({singular: "", plural: a}).choose(a, payload))
+        bad = [{singular: a, plural: b}, {singular: " ", plural: b}, {singular: a + "," + b}]
+        bad += [{plural: v} for v in (a + "," + a, a + ",", "," + a, a + ",," + b,
+                                       a + ", " + b, " " + a, a + "\n", " ", a.upper(), "all", "*", b[:-1])]
+        for env in bad:
+            with self.assertRaises(ValueError) as err:
+                select(env)
+            self.assertNotIn(a, str(err.exception))
+            self.assertNotIn(b, str(err.exception))
+
+    def test_cohort_admission_scope_and_global_marker_drains_both(self):
+        a, b, outsider = "a" * 16, "b" * 16, "c" * 16
+        app = object.__new__(gateway.App)
+        app._go_worker_canary = stepfun_worker.GoWorkerCanary.from_env(
+            {"KIVASTEP_GO_CHAT_CANARY_MEMBER_IDS": a + "," + b})
+        app._go_worker_lock = Lock()
+        app._go_worker_selected_active = 0
+        guarded = {"stream": True, "model": "step-5"}
+        preview = {"stream": True, "model": "step-5-preview"}
+        with patch.object(stepfun_worker, "_operator_enabled", return_value=True) as marker:
+            with app.go_worker_admission(outsider, {**guarded, "member_id": a}) as selected:
+                self.assertIsNone(selected)
+            for payload in ({"model": "step-5", "stream": False},
+                            {"model": "step-5", "stream": 1},
+                            {"model": "step-3.7-flash", "stream": True}):
+                with app.go_worker_admission(a, payload) as selected:
+                    self.assertIsNone(selected)
+            self.assertEqual(app._go_worker_selected_active, 0)
+            with app.go_worker_admission(a, guarded) as first:
+                with app.go_worker_admission(b, preview) as second:
+                    self.assertEqual(first, app._go_worker_canary.socket_path)
+                    self.assertEqual(second, first)
+                    self.assertEqual(app._go_worker_selected_active, 2)
+                    marker.return_value = False
+                    for member in (a, b):
+                        with app.go_worker_admission(member, guarded) as selected:
+                            self.assertIsNone(selected)
+                    self.assertEqual(app._go_worker_selected_active, 2)
+                self.assertEqual(app._go_worker_selected_active, 1)
+            self.assertEqual(app._go_worker_selected_active, 0)
+
     def test_v2_challenge_failure_does_not_send_credential_or_prompt(self):
         class WrongPeer:
             def __init__(self):
@@ -490,6 +541,29 @@ class CanaryV2Parity(unittest.TestCase):
             return response.status, response.read()
         finally:
             conn.close()
+
+    def test_two_member_cohort_keeps_member_rows_and_outsider_separate(self):
+        with self.phase(True, "normal", v2=True) as (app, member, token, upstream, _):
+            other, other_token = app.ledger.create("second selected fixture", 1_000_000)
+            outsider, outsider_token = app.ledger.create("not selected fixture", 1_000_000)
+            prior = app._go_worker_canary
+            app._go_worker_canary = stepfun_worker.GoWorkerCanary(
+                socket_path=prior.socket_path, marker_path=prior.marker_path, member_ids=(member, other))
+            seen = set()
+            for who, key, selected in ((member, token, True), (other, other_token, True),
+                                       (outsider, outsider_token, False)):
+                self.assertEqual(app.ledger.summary(who)["recent"], [])
+                status, body = self.request_complete(app, key)
+                self.assertEqual(status, 200)
+                self.assertIn(b"[DONE]", body)
+                row, = app.ledger.summary(who)["recent"]
+                self.assertNotIn(row["id"], seen)
+                seen.add(row["id"])
+                self.assertEqual((row["status"], row["consumed"]), ("settled", 394))
+                self.assertEqual(json.loads(row["timing_json"]).get("chat_transport"),
+                                 "go_stepplan_v2" if selected else None)
+            self.assertEqual(len(upstream.arrivals), 3)
+            self.assertEqual(app._go_worker_selected_active, 0)
 
     def test_current_request_key_is_shared_for_probe_before_after_and_inference(self):
         with self.phase(True, "normal", v2=True, patch_probes=True) as (app, member, token, upstream, _):

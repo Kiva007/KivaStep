@@ -46,9 +46,15 @@ origin, retry, or fallback after selecting Go.
   user** and verified sandbox. Inspect process active, private socket owner
   and modes, no TCP listener, and no unexpected output. Worker readiness only
   confirms socket bind, not an official model call.
-- Configure the Python gateway with exactly one confirmed stable member ID
-  (16 lowercase hexadecimal digits) via KIVASTEP_GO_CHAT_CANARY_MEMBER_ID.
-  An absent/empty setting is off; the runtime marker is still required.
+- Configure only explicitly approved stable member IDs. Keep
+  `KIVASTEP_GO_CHAT_CANARY_MEMBER_ID` for a single ID, or unset it and set
+  `KIVASTEP_GO_CHAT_CANARY_MEMBER_IDS` to a comma-separated list of IDs.
+  Each ID is 16 lowercase hexadecimal digits. The list accepts no spaces,
+  empty entries, duplicates or wildcards. Both variables nonempty or malformed
+  input disables Go selection entirely and logs a generic warning, not IDs.
+  Both unset/empty means off. There is no all-members default, and the protected
+  runtime marker is still required. A cohort change requires a drained Python
+  restart with the marker absent, not a Go worker restart.
   Initial Python reload/restart must use the existing zero-inflight,
   maintenance-gated workflow; do not race new arrivals. Recheck health,
   Python serving and panel with gate still off. No paid smoke unless approved
@@ -59,7 +65,7 @@ origin, retry, or fallback after selecting Go.
 - Only after the gated approval and isolation evidence, a root operator can
   create the protected regular file with
   `install -o root -g root -m 0444 /dev/null /run/kivastep-go-switch/enabled`.
-  Only that member's Step-5/Preview Chat **streaming** admissions are selected.
+  Only listed members' Step-5/Preview Chat **streaming** admissions are selected.
   An in-flight request pins transport once, uses the same resolved Key for
   inference and both probes, and never retries through Python.
 - Observe natural authorized canary traffic. Require linkage of the client
@@ -70,7 +76,7 @@ origin, retry, or fallback after selecting Go.
   "client disconnected" or proof of no dispatch. No ledger updates or paid
   duplicates are justified simply by a transport ambiguity.
 - For instant new-request rollback, remove only the marker, as root:
-  `rm -f /run/kivastep-go-switch/enabled`. This affects new selections, not
+  `rm -f /run/kivastep-go-switch/enabled`. This closes the whole cohort to new selections, not
   already admitted Go work. Leave both processes up while draining.
 - As operator signal the **main** process of each resolved unit with
   `systemctl kill --kill-whom=main -s SIGUSR1 <unit>`. Only signal Python
