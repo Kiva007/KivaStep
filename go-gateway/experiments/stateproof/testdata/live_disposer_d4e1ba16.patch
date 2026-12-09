@@ -1,0 +1,97 @@
+--- a/auto_dispose_unknown.py
++++ b/auto_dispose_unknown.py
+@@ -22,6 +22,7 @@
+   - Note: the shared bucket mixes other requests, so a probe delta is corroboration,
+     not a per-request invoice; the owner explicitly chose this rule over Dot's
+     2026-12-06 'probe is corroboration only' caution.
++Timeout handling follows the deployed probe policy.
+ Auto-settle (strict, chat step-5 only):
+   - settle_reason == 'client_disconnect'
+   - complete last usage frame (input/output/cached)
+@@ -31,6 +32,16 @@
+   - frame price is flat (no peak multiplier: the Step Plan subscription is
+     peak-exempt, owner 2026-12-08 — 12-04 peak test billed 1x, 931 production
+     rows confirm probe/flat-price median 1.000 in every hour)
++Auto-settle (timeout probe branch, chat step-5 only):
++  - settle_reason == 'upstream_timeout'
++  - probe_delta > 0 and probe_status == 'ok'
++  - last usage frame has cached == 0 (stream cut before the terminal frame,
++    so the frame price is known untrustworthy — owner 2026-12-08 23:16)
++  - no frame conflicts
++  - probe window provably exclusive: probe_other_credits == 0, no other
++    request started inside [at, at+latency], no other row shares the exact
++    probe window
++  - settle at the probe delta (prompt/completion NULL, no request_cache insert)
+ Auto-release (any model):
+   - probe_delta is None AND no frame observations AND upstream_request_id is None
+   - probe_delta == 0 AND probe_status == 'ok' AND no frames AND no upstream id
+@@ -40,7 +51,7 @@
+ Exit 0 on success (even if some rows were left for review); non-zero on error.
+ """
+ import hashlib, math, os, shutil, sqlite3, sys
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from decimal import Decimal
+ 
+ DB = sys.argv[1] if len(sys.argv) > 1 else "/var/lib/kivastep-prod/state.sqlite"
+@@ -69,7 +80,7 @@
+     rows = con.execute(
+         "SELECT rowid, id, at, member_id, model, reserved, settle_reason, "
+         "probe_delta, probe_status, upstream_request_id, "
+-        "probe_pre_remaining, probe_post_remaining "
++        "probe_pre_remaining, probe_post_remaining, latency_ms, probe_other_credits "
+         "FROM requests WHERE status='unknown' ORDER BY rowid").fetchall()
+     if not rows:
+         print("no unknown rows")
+@@ -119,6 +130,51 @@
+             review.append((rowid, "no usage frames, probe inconclusive"))
+             print(f"row {rowid}: REVIEW no usage frames, probe inconclusive")
+             continue
++        # --- rows WITH frames, upstream_timeout: the frame price is known
++        # untrustworthy (stream cut before the terminal frame, so cached stays
++        # 0 in every observed frame and the frame price charges the whole
++        # input at 7/token instead of 0.70/token — see deployed timeout policy;
++        # proved from frame sequences). The probe decides, but ONLY when its
++        # window is provably exclusive: probe_other_credits == 0, no other
++        # request started inside [at, at+latency], and no other row shares
++        # the exact probe window. Settle these
++        # directly, do not ask per row. Settle at the probe delta,
++        # prompt/completion NULL, no request_cache insert. ---
++        if (r["model"] == "step-5" and r["settle_reason"] == "upstream_timeout"
++                and r["probe_delta"] is not None and r["probe_delta"] > 0
++                and r["probe_status"] == "ok"):
++            fr = con.execute(
++                "SELECT usage_input, usage_output, usage_cached FROM frame_observations "
++                "WHERE request_id=? AND kind='usage' ORDER BY frame_no DESC LIMIT 1",
++                (uuid,)).fetchone()
++            nconf = con.execute(
++                "SELECT COUNT(*) FROM frame_observations WHERE request_id=? AND conflict_code IS NOT NULL",
++                (uuid,)).fetchone()[0]
++            exclusive = True
++            if r["probe_other_credits"] != 0:
++                exclusive = False
++            if exclusive and r["probe_pre_remaining"] is not None and r["probe_post_remaining"] is not None:
++                shared = con.execute(
++                    "SELECT COUNT(*) FROM requests WHERE id != ? "
++                    "AND probe_pre_remaining=? AND probe_post_remaining=?",
++                    (uuid, r["probe_pre_remaining"], r["probe_post_remaining"])).fetchone()[0]
++                if shared:
++                    exclusive = False
++            if exclusive and r["latency_ms"] is not None:
++                start = datetime.fromisoformat(r["at"].replace("Z", "+00:00"))
++                end = start + timedelta(milliseconds=r["latency_ms"])
++                overlap = con.execute(
++                    "SELECT COUNT(*) FROM requests WHERE id != ? AND at >= ? AND at <= ?",
++                    (uuid, r["at"], end.isoformat())).fetchone()[0]
++                if overlap:
++                    exclusive = False
++            if fr and fr["usage_cached"] == 0 and nconf == 0 and exclusive:
++                settle.append((rowid, uuid, None, None, None, r["probe_delta"]))
++                print(f"row {rowid}: SETTLE {r['probe_delta']} (probe, timeout, exclusive window)")
++                continue
++            review.append((rowid, "upstream_timeout but probe window/frame evidence not exclusive"))
++            print(f"row {rowid}: REVIEW timeout, window/frame evidence not exclusive")
++            continue
+         # --- rows WITH frames: chat step-5 client_disconnect, frame+probe agree ---
+         if r["model"] == "step-5" and r["settle_reason"] == "client_disconnect":
+             fr = con.execute(
