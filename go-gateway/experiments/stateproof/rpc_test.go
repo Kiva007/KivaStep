@@ -367,6 +367,99 @@ func TestStateRPCLostAckAfterProcessExit(t *testing.T) {
 	}
 }
 
+func TestStateRPCLostReserveAckAfterKeyChange(t *testing.T) {
+	for _, change := range []string{"revoke", "rotate"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := context.Background()
+			s, dir := rpcFixture(t, 2*time.Second)
+			m := testReq("b", "member-a", "ksm_fixture_a", 30)
+			var baseline int
+			if err := s.state.db.QueryRowContext(ctx, "SELECT count(*) FROM requests").Scan(&baseline); err != nil {
+				t.Fatal(err)
+			}
+
+			// Drop the connection after commit but before the sole dispatch grant
+			// can reach the caller.
+			client, server := net.Pipe()
+			defer client.Close()
+			applied := make(chan struct{})
+			s.afterApply = func() {
+				close(applied)
+				_ = server.Close()
+			}
+			_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+			go s.serve(server)
+			if _, err := rpcTransfer(client, "reserve", m); !errors.Is(err, io.EOF) {
+				t.Fatalf("wanted lost reply after commit, got %v", err)
+			}
+			select {
+			case <-applied:
+			default:
+				t.Fatal("reply lost before committed reserve")
+			}
+
+			reopened, err := openSynthetic(ctx, dir, defaultBusy, s.state.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkHold := func() {
+				t.Helper()
+				var status, member, key string
+				var hold int64
+				var consumed *int64
+				err := reopened.db.QueryRowContext(ctx, "SELECT status,member_id,key_id,reserved,consumed FROM requests WHERE id=?", m.ID).
+					Scan(&status, &member, &key, &hold, &consumed)
+				if err != nil || status != "inflight" || member != m.Member || key != "key-a" || hold != m.Hold || consumed != nil {
+					t.Fatalf("trusted ledger did not retain original in-flight hold: %v", err)
+				}
+				var total int
+				if err := reopened.db.QueryRowContext(ctx, "SELECT count(*) FROM requests").Scan(&total); err != nil || total != baseline+1 {
+					t.Fatalf("expected exactly one new reservation, observed %d: %v", total-baseline, err)
+				}
+			}
+			checkHold()
+
+			admin, err := newAdminProof(reopened, bytes.Repeat([]byte{7}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner := principal{isAdmin: true}
+			replacement := m
+			replacement.Token = "ksm_fixture_b"
+			if change == "rotate" {
+				// Reissue an allowlisted fixture token under a fresh Key ID through
+				// real rotation, so lookup reaches the row-binding check.
+				if err := admin.keyDelete(ctx, owner, "key-b"); err != nil {
+					t.Fatal(err)
+				}
+				admin.generateToken = func() (string, error) { return replacement.Token, nil }
+				rotated, err := admin.memberRotate(ctx, owner, m.Member)
+				if err != nil || rotated.id == "" || rotated.id == "key-a" || rotated.id == "key-b" {
+					t.Fatalf("fixture failed to issue a distinct rotated Key: %v", err)
+				}
+			} else if err := admin.keyRevoke(ctx, owner, "key-a"); err != nil {
+				t.Fatal(err)
+			}
+
+			recovered, err := newStateRPC(reopened, fixtureRPCSeal, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rpcExpect(t, rpcCall(t, recovered, "auth", map[string]string{"token": m.Token}), "error", "invalid_member_key")
+			valid := rpcCall(t, recovered, "auth", map[string]string{"token": replacement.Token})
+			rpcExpect(t, valid, "authenticated", "")
+			if valid.Member != m.Member || valid.Lease != "" || valid.State != nil {
+				t.Fatal("replacement credential did not authenticate only as the same member")
+			}
+			rpcExpect(t, rpcCall(t, recovered, "lookup", m), "error", "not_found")
+			rpcExpect(t, rpcCall(t, recovered, "lookup", replacement), "error", "not_found")
+			rpcExpect(t, rpcCall(t, recovered, "reserve", m), "error", "invalid_member_key")
+			rpcExpect(t, rpcCall(t, recovered, "reserve", replacement), "error", "lookup_required")
+			checkHold()
+		})
+	}
+}
+
 func TestStateRPCCrashFixtureChild(t *testing.T) {
 	dir := os.Getenv("KIVASTEP_STATEPROOF_RPC_CRASH")
 	if dir == "" {
