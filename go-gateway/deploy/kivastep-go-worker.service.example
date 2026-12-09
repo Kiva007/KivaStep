@@ -1,0 +1,36 @@
+[Unit]
+Description=KivaStep private Step Plan transport worker (no ledger)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Confirm the existing Python gateway unit's service UID before installing.
+User=kivastep-b1
+Group=kivastep-b1
+ExecStart=/opt/kivastep-go/bin/kivastep-stepplan-worker
+RuntimeDirectory=kivastep-go
+RuntimeDirectoryMode=0700
+UMask=0077
+# Without absolute unavailability, the same UID could access Python state.
+# Check real paths and add any alternate credentials/state mounts.
+InaccessiblePaths=/var/lib/kivastep-prod /etc/kivastep-prod
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=ptraceable
+ProcSubset=pid
+SystemCallFilter=~@debug
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+LimitCORE=0
+Restart=on-failure
+TimeoutStopSec=120s
+
+[Install]
+WantedBy=multi-user.target

@@ -9,6 +9,8 @@ import time
 from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener, HTTPRedirectHandler
 from zoneinfo import ZoneInfo
 
+from stepfun_worker import open_worker
+
 ROOT = "https://api.stepfun.com/step_plan/v1/"
 MAX_JSON = 2**20
 MAX_EVENT = 2**16
@@ -713,7 +715,7 @@ class StepPlan:
             return quota_snapshot(self._json(response))
 
     @contextmanager
-    def chat(self, body, observation):
+    def chat(self, body, observation, *, go_worker_demo=None, go_worker_production=None):
         # The caller must already have persisted a unique Credit reservation.
         # No automatic model fallback, redirects or application-level retries.
         payload = dict(body)
@@ -744,6 +746,27 @@ class StepPlan:
         if streamed:
             observation.is_stream = True
             payload["stream_options"] = dict(payload.get("stream_options") or {}, include_usage=True)
+        worker = go_worker_production or go_worker_demo
+        if worker is not None:
+            if not streamed or first_event is None or payload.get("model") not in PEAK_MODELS:
+                raise ValueError("transport worker requires Step-5/Preview streaming")
+            # _credential is the same resolved value the HTTP handler uses
+            # for its pre/post probes; neither worker nor adapter rereads it.
+            credential = self._credential if go_worker_production is not None else None
+            with open_worker(worker, payload["model"], payload, first_event,
+                             credential=credential) as (request_id, frames):
+                observation.timing["headers_at"] = time.monotonic()
+                observation.request_header_id = request_id
+
+                def worker_frames():
+                    for data in frames:
+                        if observation.timing["first_event_at"] is None:
+                            observation.timing["first_event_at"] = time.monotonic()
+                        _observe_chat_data(observation, data)
+                        yield data
+
+                yield worker_frames()
+            return
         with self._open("chat/completions", payload) as response:
             observation.timing["headers_at"] = time.monotonic()
             if deadline is not None and time.monotonic() >= deadline:
@@ -930,6 +953,18 @@ def _record_done_frame(observation):
         "observed_at_ms": int(time.time() * 1000)})
 
 
+def _observe_chat_data(observation, data):
+    # Both transports must apply exactly the same Python usage and frame rules.
+    if data == b"[DONE]":
+        observation.saw_done = True
+        if observation.observe_frames:
+            _record_done_frame(observation)
+    elif observation.observe_frames:
+        _record_sse_frame(observation, data)
+    else:
+        observation.event(json.loads(data), cumulative=True)
+
+
 def sse_data(response, observation, first_event_deadline=None, idle_timeout=15):
     """Observe and yield each data item. Caller must persist state in finally.
 
@@ -974,17 +1009,10 @@ def sse_data(response, observation, first_event_deadline=None, idle_timeout=15):
                     if sock is not None:
                         sock.settimeout(idle_timeout)
                     first_pending = False
-                if data == b"[DONE]":
-                    observation.saw_done = True
-                    if observation.observe_frames:
-                        _record_done_frame(observation)
-                    yield data
-                    return
-                if observation.observe_frames:
-                    _record_sse_frame(observation, data)
-                else:
-                    observation.event(json.loads(data), cumulative=True)
+                _observe_chat_data(observation, data)
                 yield data
+                if data == b"[DONE]":
+                    return
             parts, size = [], 0
         elif line.startswith(b"data:"):
             data = line[5:]
