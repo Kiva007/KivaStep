@@ -3780,9 +3780,7 @@ def render_user(member, data, csrf="", new_token=None, inflight=0, nonce="", *, 
         content = f"""<div class="ks-design-shell ks-member-kpis" id="ks-kpis" aria-label="我的用量概览">{quota_card}{token_card}{call_card}</div>
 <div class="ks-overview-grid">
 <div class="ks-design-left">{render_model_analytics(data.get("model_usage"))}{performance}</div>
-<aside class="ks-overview-aside" aria-label="API 接入">{panel_api_preview(panel_path, anthropic=True)}
-<section><div class="ks-section-head"><h2>{panel_icon("activity")}服务连通性</h2></div>
-<p><strong>网关面板</strong> · 已连接<br><strong>Step Plan 推理</strong> · 不在此处主动测试</p></section></aside>
+<aside class="ks-overview-aside" aria-label="API 接入">{panel_api_preview(panel_path, anthropic=True)}</aside>
 </div>"""
     refresh_script = panel_refresh_script(nonce) if view in ("logs", "overview") else ""
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -3912,9 +3910,9 @@ def panel_overview_cards(metrics, settled, held, inflight, live):
 
     tokens = (metrics.get("input"), metrics.get("output"))
     known_tokens = sum(n for n in tokens if n is not None) if any(n is not None for n in tokens) else None
-    spend = panel_metric(panel_icon("database"), "本月已结算",
+    spend = panel_metric(panel_icon("database"), "本月 Credits",
                          panel_overview_credits(metrics.get("credits", settled)),
-                         f"Credits · 待核对 / 在途预留 {held:,} / {inflight:,}")
+                         f"待核对 {held:,}<br>在途预留 {inflight:,} / {MAX_HOLD_CREDITS:,}")
     usage = panel_metric(panel_icon("layers"), "本月 Tokens", token(known_tokens),
                          f'输入 {token(tokens[0])}（其中缓存 {token(metrics.get("cached"))}）<br>输出 {token(tokens[1])}',
                          tone="blue")

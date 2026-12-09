@@ -3,7 +3,7 @@ import sqlite3
 import unittest
 from datetime import datetime, timezone
 
-from gateway import panel_credits_cell, panel_overview_cards, panel_overview_credits, panel_upstream_card
+from gateway import panel_credits_cell, panel_overview_cards, panel_overview_credits, panel_upstream_card, render_user
 from panel_analytics import _axis_label, overview_metrics, render_model_analytics
 
 
@@ -61,5 +61,17 @@ class PanelDashboardTests(unittest.TestCase):
         self.assertEqual((m["input_p90"],m["output_p90"],m["unknown"]), (60,100,1))
         self.assertEqual(m["performance"], [("step-5",1500,80.0,1)])
         summary=panel_overview_cards(m,0,1_123_456,7,2)
-        self.assertIn("1,123,456 / 7", summary)
+        self.assertIn("待核对 1,123,456<br>在途预留 7 / 200,000", summary)
+        self.assertIn("本月 Credits", summary)
         self.assertIn("平均 TPM", summary)
+
+        member = {"id": "owner", "name": "fixture member", "budget": 123456, "consumed": 100,
+                  "held_unknown": 17, "inflight": 11, "enabled": 1, "concurrency_limit": 3}
+        page = render_user(member, {"recent": [], "period": "2026-12", "overview_metrics": own}, inflight=1)
+        self.assertNotIn("服务连通性", page)
+        self.assertIn("我的模型性能", page)
+        self.assertIn("1 / 3 <small>并发</small>", page)
+        self.assertIn("入站 P90 0.03 s · 出站 P90 0.05 s", page)
+        self.assertIn("近 24 小时已结算 1 笔", page)
+        self.assertNotIn("近 24 小时已结算 2 笔", page)
+        self.assertNotIn("待核对 1,123,456", page)

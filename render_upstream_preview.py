@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                   settle_reason="stream_done_usage")
                 app.ledger.record_io_timing(rid, inbound_ms=94, outbound_ms=38)
                 with app.ledger.connection(write=True) as db:
-                    db.execute("UPDATE requests SET at=? WHERE id=?", ((now-timedelta(days=days)).isoformat(timespec="seconds"),rid))
+                    db.execute("UPDATE requests SET at=? WHERE id=?", ((now-timedelta(days=days, seconds=5 if days else 0)).isoformat(timespec="seconds"),rid))
         server = threading.Thread(target=app.serve_forever,daemon=True)
         server.start()
         address = f"http://127.0.0.1:{app.server_port}"
@@ -83,6 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
             markup,_=request("/admin")
             assert first_key not in markup and "…6a2f" in markup
             assert markup.count('class="ks-kpi-label"')==4
+            assert "本月 Credits" in markup and "待核对 0<br>在途预留 0 / 200,000" in markup
             assert markup.index("模型数据分析")<markup.index("<h2",markup.index('class="ks-overview-aside"'))
             side=markup.split('class="ks-overview-aside"',1)[1]
             assert side.index("API 信息")<side.index("上游额度")
@@ -132,6 +133,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert "我的调用" in page and "1 / 5" in page and "2 / 8" not in page
                     assert "入站 P90 0.09 s · 出站 P90 0.04 s<br>近 24 小时已结算 2 笔" in page
                     assert "我的模型性能" in page and "Anthropic SDK Base URL" in page
+                    assert "服务连通性" not in page
                     assert "step-3.5-flash" not in page and "上游额度" not in page
             admin_live,_=request("/admin")
             assert "2 / 8" in admin_live
