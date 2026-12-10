@@ -151,16 +151,15 @@ func TestLegacyRotationCarryAfterGoHandoff(t *testing.T) {
 		a, dir := adminFixture(t)
 		ctx := context.Background()
 		admin := principal{isAdmin: true}
-		txn, err := a.state.db.BeginTx(ctx, nil)
+		fixedIDs(a, "go-carry-member", "go-carry-key")
+		fixedToken(a, "ksm_go_fixture_original_rotation")
+		mid, initial, err := a.memberCreate(ctx, admin, newMember{
+			name: "Rotation fixture", budget: 100, concurrency: 1,
+		})
 		mustError(t, err, nil)
-		defer txn.Rollback()
-		_, err = txn.ExecContext(ctx, "UPDATE member_keys SET enabled=0 WHERE member_id='member-a' AND id<>'key-a'")
-		mustError(t, err, nil)
-		_, err = txn.ExecContext(ctx, "UPDATE member_keys SET key_budget=50 WHERE id='key-a'")
-		mustError(t, err, nil)
-		mustError(t, txn.Commit(), nil)
+		mustError(t, a.keyEdit(ctx, admin, initial.id, "Capped rotation fixture", pointer(int64(50))), nil)
 		a.state.newID = func() (string, error) { return "rotation-history", nil }
-		id, err := a.state.reserve(ctx, rsv("member-a", "ksm_fixture_a", 40))
+		id, err := a.state.reserve(ctx, rsv(mid, initial.token, 40))
 		mustError(t, err, nil)
 		changed, err := a.state.finish(ctx, id, final{status: "settled", consumed: pointer(int64(40))})
 		mustError(t, err, nil)
@@ -169,9 +168,9 @@ func TestLegacyRotationCarryAfterGoHandoff(t *testing.T) {
 		}
 		fixedIDs(a, "go-first-rotation")
 		fixedToken(a, "ksm_go_fixture_first_rotation")
-		first, err := a.memberRotate(ctx, admin, "member-a")
+		first, err := a.memberRotate(ctx, admin, mid)
 		mustError(t, err, nil)
-		_, err = a.state.reserve(ctx, rsv("member-a", first.token, 15))
+		_, err = a.state.reserve(ctx, rsv(mid, first.token, 15))
 		mustError(t, err, keyBudget)
 		// Python opens this same synthetic DB and attempts another rotation.
 		run(t, dir)
