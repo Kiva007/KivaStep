@@ -129,3 +129,51 @@ func TestAuthorizedKeyCopyAndHashAuthAcrossImplementations(t *testing.T) {
 	if deniedCopy != "" { t.Fatal("foreign member received a fixture key") }
 	if member,err:=a.state.authenticate(ctx,"ksm_python_fixture_interop"); err!=nil || member!="member-a" { t.Fatal("Go failed to authenticate Python-issued key") }
 }
+
+// TestLegacyRotationCarryAfterGoHandoff characterizes the current Python
+// defect. It is not the required outcome after the rollback target is fixed.
+func TestLegacyRotationCarryAfterGoHandoff(t *testing.T) {
+	legacy := os.Getenv("KIVASTEP_LEGACY_LEDGER_FIXTURE")
+	if legacy == "" {
+		legacy = "../../../ledger.py"
+	}
+	run := func(t *testing.T, args ...string) {
+		t.Helper()
+		cmd := exec.Command("python3", append([]string{"-I", "-B", "testdata/legacy_rotation_carry.py", legacy}, args...)...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("pinned ledger rotation oracle: %v\n%s", err, output)
+		}
+	}
+	t.Run("legacy_twice_and_beijing_rollover", func(t *testing.T) {
+		run(t)
+	})
+	t.Run("go_first_rotation_python_second", func(t *testing.T) {
+		a, dir := adminFixture(t)
+		ctx := context.Background()
+		admin := principal{isAdmin: true}
+		txn, err := a.state.db.BeginTx(ctx, nil)
+		mustError(t, err, nil)
+		defer txn.Rollback()
+		_, err = txn.ExecContext(ctx, "UPDATE member_keys SET enabled=0 WHERE member_id='member-a' AND id<>'key-a'")
+		mustError(t, err, nil)
+		_, err = txn.ExecContext(ctx, "UPDATE member_keys SET key_budget=50 WHERE id='key-a'")
+		mustError(t, err, nil)
+		mustError(t, txn.Commit(), nil)
+		a.state.newID = func() (string, error) { return "rotation-history", nil }
+		id, err := a.state.reserve(ctx, rsv("member-a", "ksm_fixture_a", 40))
+		mustError(t, err, nil)
+		changed, err := a.state.finish(ctx, id, final{status: "settled", consumed: pointer(int64(40))})
+		mustError(t, err, nil)
+		if !changed {
+			t.Fatal("fixture charge missing")
+		}
+		fixedIDs(a, "go-first-rotation")
+		fixedToken(a, "ksm_go_fixture_first_rotation")
+		first, err := a.memberRotate(ctx, admin, "member-a")
+		mustError(t, err, nil)
+		_, err = a.state.reserve(ctx, rsv("member-a", first.token, 15))
+		mustError(t, err, keyBudget)
+		// Python opens this same synthetic DB and attempts another rotation.
+		run(t, dir)
+	})
+}
