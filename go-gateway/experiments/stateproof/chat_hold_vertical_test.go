@@ -69,19 +69,20 @@ func TestChatHoldOracleBudgetVertical(t *testing.T) {
 			})
 			mustError(t, err, nil)
 
-			admin, _ := adminFixture(t)
+			// The synthetic RPC whitelist permits only its predefined fixture
+			// identities. Unlike member-a, member-x has no seeded requests.
+			const member, memberToken = "member-x", "ksm_fixture_x"
+			state, _ := rpcFixture(t, 2*time.Second)
 			ctx := context.Background()
-			fixedIDs(admin, "hold-oracle-member", "hold-oracle-key")
-			fixedToken(admin, "ksm_hold_oracle_synthetic")
-			member, issued, err := admin.memberCreate(ctx, principal{isAdmin: true}, newMember{
-				name: "Hold oracle fixture", budget: tc.budget, concurrency: 1,
-			})
+			tx, err := state.state.db.BeginTx(ctx, nil)
 			mustError(t, err, nil)
-			state, err := newStateRPC(admin.state, fixtureRPCSeal, 2*time.Second)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(ctx, "UPDATE members SET budget=? WHERE id=?", tc.budget, member)
 			mustError(t, err, nil)
+			mustError(t, tx.Commit(), nil)
 			call := &sliceInvocation{id: strings.Repeat("a", 32)}
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body+tc.extension+"}"))
-			req.Header.Set("Authorization", "Bearer "+issued.token)
+			req.Header.Set("Authorization", "Bearer "+memberToken)
 			req.Header.Set("Content-Type", "application/json")
 			req = req.WithContext(context.WithValue(req.Context(), sliceContextKey{}, call))
 			out := httptest.NewRecorder()
@@ -89,7 +90,7 @@ func TestChatHoldOracleBudgetVertical(t *testing.T) {
 
 			if tc.hold > tc.budget {
 				var rows int
-				err = admin.state.db.QueryRowContext(ctx, "SELECT count(*) FROM requests WHERE member_id=?", member).Scan(&rows)
+				err = state.state.db.QueryRowContext(ctx, "SELECT count(*) FROM requests WHERE member_id=?", member).Scan(&rows)
 				if err != nil || rows != 0 || upstreamCalls.Load() != 0 ||
 					out.Code != 429 || !strings.Contains(out.Body.String(), "member_budget_exhausted") {
 					t.Fatalf("rejection mismatch: status=%d rows=%d calls=%d err=%v", out.Code, rows, upstreamCalls.Load(), err)
@@ -98,7 +99,7 @@ func TestChatHoldOracleBudgetVertical(t *testing.T) {
 			}
 			var hold, consumed int64
 			var status string
-			err = admin.state.db.QueryRowContext(ctx, "SELECT reserved,consumed,status FROM requests WHERE id=?", call.id).Scan(&hold, &consumed, &status)
+			err = state.state.db.QueryRowContext(ctx, "SELECT reserved,consumed,status FROM requests WHERE id=?", call.id).Scan(&hold, &consumed, &status)
 			if err != nil || hold != tc.hold || consumed != 394 || status != "settled" || upstreamCalls.Load() != 1 {
 				t.Fatalf("ledger mismatch: hold=%d consumed=%d status=%s calls=%d err=%v", hold, consumed, status, upstreamCalls.Load(), err)
 			}
