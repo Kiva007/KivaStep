@@ -225,10 +225,10 @@ func httpError(w http.ResponseWriter, status int, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": code, "code": code}})
 }
 
-// rejectBeforeBody does not drain an upload to preserve HTTP/1.x keep-alive.
+// rejectWithoutDraining does not drain an upload to preserve HTTP/1.x keep-alive.
 // net/http otherwise may synchronously discard a small unread body before
 // it writes the final error. HTTP/2 does not use this connection header.
-func rejectBeforeBody(w http.ResponseWriter, r *http.Request, status int, code string) {
+func rejectWithoutDraining(w http.ResponseWriter, r *http.Request, status int, code string) {
 	if r.ProtoMajor == 1 && r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")
 	}
@@ -267,30 +267,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	auth, valid := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !valid || auth == "" {
-		rejectBeforeBody(w, r, 401, "invalid_member_key")
+		rejectWithoutDraining(w, r, 401, "invalid_member_key")
 		return
 	}
 	if h.Ledger == nil {
-		rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		rejectWithoutDraining(w, r, 503, "ledger_unavailable")
 		return
 	}
 	member, err := h.Ledger.Authenticate(r.Context(), auth)
 	if err != nil {
 		var reject Reject
 		if errors.As(err, &reject) {
-			rejectBeforeBody(w, r, reject.Status, reject.Code)
+			rejectWithoutDraining(w, r, reject.Status, reject.Code)
 		} else {
-			rejectBeforeBody(w, r, 503, "ledger_unavailable")
+			rejectWithoutDraining(w, r, 503, "ledger_unavailable")
 		}
 		return
 	}
 	if member.ID == "" || member.ConcurrencyLimit <= 0 {
-		rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		rejectWithoutDraining(w, r, 503, "ledger_unavailable")
 		return
 	}
 	content, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || content != "application/json" {
-		rejectBeforeBody(w, r, 415, "expected_json")
+		rejectWithoutDraining(w, r, 415, "expected_json")
 		return
 	}
 	slots := h.Slots
@@ -299,20 +299,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	release := slots.TryAcquire(member)
 	if release == nil {
-		rejectBeforeBody(w, r, 429, "concurrency_limit_exceeded")
+		rejectWithoutDraining(w, r, 429, "concurrency_limit_exceeded")
 		return
 	}
 	// Keep the slot across request body read, dispatch, streaming and the
 	// settlement attempt. Every error path and disconnect releases it.
 	defer release()
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
-	if err != nil {
-		var tooLong *http.MaxBytesError
-		if errors.As(err, &tooLong) {
-			httpError(w, 413, "request_body_too_large")
-		} else {
-			httpError(w, 400, "invalid_body")
-		}
+	// net/http removes a recognized Transfer-Encoding header from the
+	// header map and exposes it as TransferEncoding. Do not read or reserve
+	// for chunked requests; Python's Chat endpoint requires a positive CL.
+	if len(r.TransferEncoding) != 0 || r.Header.Get("Transfer-Encoding") != "" {
+		rejectWithoutDraining(w, r, 400, "transfer_encoding_unsupported")
+		return
+	}
+	size := r.ContentLength
+	switch {
+	case size > maxBody:
+		rejectWithoutDraining(w, r, 413, "body_too_large")
+		return
+	case size <= 0:
+		rejectWithoutDraining(w, r, 400, "body_required")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, size))
+	if err != nil || int64(len(body)) != size {
+		rejectWithoutDraining(w, r, 400, "incomplete_body")
 		return
 	}
 	prep, rejection := validate(body, h.OutputLimits)

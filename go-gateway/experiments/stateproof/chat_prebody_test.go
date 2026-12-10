@@ -85,6 +85,11 @@ func assertNoNewChatHold(t *testing.T, state *stateRPC, sends *atomic.Int64) {
 
 func serveChatAdmission(h *chat.Handler, token, mediaType string, reader *countedChatBody) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "/v1/chat/completions", reader)
+	if reader, ok := reader.Reader.(*strings.Reader); ok {
+		r.ContentLength = int64(reader.Len())
+	} else {
+		r.ContentLength = 1 // the synthetic interrupted reader
+	}
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("Content-Type", mediaType)
 	r = r.WithContext(context.WithValue(r.Context(), sliceContextKey{}, &sliceInvocation{id: strings.Repeat("a", 32)}))
@@ -172,7 +177,7 @@ func TestChatReauthorizesInReserveAfterKeyChangesDuringBody(t *testing.T) {
 func TestChatBodyReadFailureReleasesSlot(t *testing.T) {
 	state, admission, handler, sends := newChatAdmission(t)
 	body := &countedChatBody{Reader: errChatReader{}}
-	assertChatReject(t, serveChatAdmission(handler, preBodyKey, "application/json", body), 400, "invalid_body")
+	assertChatReject(t, serveChatAdmission(handler, preBodyKey, "application/json", body), 400, "incomplete_body")
 	release := handler.Slots.TryAcquire(chat.AdmissionMember{ID: "member-a", ConcurrencyLimit: 1})
 	if release == nil || admission.reserves.Load() != 0 {
 		t.Fatal("body read failure leaked a slot or attempted reservation")
