@@ -213,6 +213,16 @@ func httpError(w http.ResponseWriter, status int, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": code, "code": code}})
 }
 
+// rejectBeforeBody does not drain an upload to preserve HTTP/1.x keep-alive.
+// net/http otherwise may synchronously discard a small unread body before
+// it writes the final error. HTTP/2 does not use this connection header.
+func rejectBeforeBody(w http.ResponseWriter, r *http.Request, status int, code string) {
+	if r.ProtoMajor == 1 && r.ContentLength != 0 {
+		w.Header().Set("Connection", "close")
+	}
+	httpError(w, status, code)
+}
+
 func elapsed(at time.Time) *int64 {
 	ms := time.Since(at).Milliseconds()
 	return &ms
@@ -245,12 +255,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	auth, valid := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !valid || auth == "" {
-		httpError(w, 401, "invalid_member_key")
+		rejectBeforeBody(w, r, 401, "invalid_member_key")
 		return
 	}
 	content, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || content != "application/json" {
-		httpError(w, 415, "expected_json")
+		rejectBeforeBody(w, r, 415, "expected_json")
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
