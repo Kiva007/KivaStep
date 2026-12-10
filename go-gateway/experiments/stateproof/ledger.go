@@ -118,17 +118,27 @@ func hash(token string) string {
 }
 
 func (l *ledger) authenticate(ctx context.Context, token string) (string, error) {
+	member, _, err := l.authenticateAdmission(ctx, token)
+	return member, err
+}
+
+// Read membership and the concurrency limit from one view of the Key/member.
+// The same member and original token must still pass reserveIdentified's
+// transactional check after request-body handling.
+func (l *ledger) authenticateAdmission(ctx context.Context, token string) (string, int, error) {
 	if !strings.HasPrefix(token, "ksm_") || utf8.RuneCountInString(token) > 80 || !utf8.ValidString(token) {
-		return "", denied
+		return "", 0, denied
 	}
-	const selectMember = `SELECT m.id FROM members m JOIN member_keys k ON k.member_id=m.id
+	const selectMember = `SELECT m.id,COALESCE(NULLIF(m.concurrency_limit,0),8)
+FROM members m JOIN member_keys k ON k.member_id=m.id
 WHERE k.key_hash=? AND k.enabled=1 AND m.enabled=1 AND m.deleted=0`
 	var member string
-	err := l.db.QueryRowContext(ctx, selectMember, hash(token)).Scan(&member)
+	var limit int
+	err := l.db.QueryRowContext(ctx, selectMember, hash(token)).Scan(&member, &limit)
 	if err == sql.ErrNoRows {
-		return "", denied
+		return "", 0, denied
 	}
-	return member, err
+	return member, limit, err
 }
 
 type reservation struct {

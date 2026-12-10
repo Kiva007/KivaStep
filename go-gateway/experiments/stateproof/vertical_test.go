@@ -44,6 +44,14 @@ func (a sliceAdmission) call(op string, payload any, want string) (stateResponse
 	return stateResponse{}, fmt.Errorf("synthetic state outcome %s/%s", res.Outcome, res.Code)
 }
 
+func (a sliceAdmission) Authenticate(ctx context.Context, token string) (chat.AdmissionMember, error) {
+	member, limit, err := a.state.state.authenticateAdmission(ctx, token)
+	if errors.Is(err, denied) {
+		return chat.AdmissionMember{}, chat.Reject{Status: 401, Code: "invalid_member_key"}
+	}
+	return chat.AdmissionMember{ID: member, ConcurrencyLimit: limit}, err
+}
+
 func (a sliceAdmission) Reserve(ctx context.Context, req chat.AdmissionRequest) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -52,11 +60,7 @@ func (a sliceAdmission) Reserve(ctx context.Context, req chat.AdmissionRequest) 
 	if !ok {
 		return "", errInput
 	}
-	auth, err := a.call("auth", map[string]string{"token": req.MemberToken}, "authenticated")
-	if err != nil {
-		return "", err
-	}
-	reserved, err := a.call("reserve", reserveMessage{ID: call.id, Member: auth.Member, Token: req.MemberToken, Model: req.Model, Hold: req.Hold}, "fresh_dispatch")
+	reserved, err := a.call("reserve", reserveMessage{ID: call.id, Member: req.MemberID, Token: req.MemberToken, Model: req.Model, Hold: req.Hold}, "fresh_dispatch")
 	if err != nil {
 		return "", err
 	} // only a fresh, unambiguous grant may dispatch

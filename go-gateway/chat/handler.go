@@ -18,11 +18,21 @@ import (
 // Admission and Finalize are deliberately injected. The demo implementation
 // is an in-memory fixture, not the eventual durable accounting authority.
 type Admission interface {
+	// Authenticate is a read-only preflight for membership and concurrency.
+	// It does not authorize dispatch: Reserve must recheck the same member
+	// and original token inside the transaction that creates the hold.
+	Authenticate(context.Context, string) (AdmissionMember, error)
 	Reserve(context.Context, AdmissionRequest) (string, error)
 	Finalize(context.Context, string, Result) error
 }
 
+type AdmissionMember struct {
+	ID               string
+	ConcurrencyLimit int
+}
+
 type AdmissionRequest struct {
+	MemberID    string
 	MemberToken string
 	Model       string
 	Hold        int64
@@ -65,6 +75,8 @@ const (
 type Handler struct {
 	Transport    *LocalTransport
 	Ledger       Admission
+	Slots        *Slots // share across sibling routes in one gateway
+	localSlots   Slots  // standalone Chat demo default
 	OutputLimits map[string]int64 // optional parity fixture caps, not official specifications
 }
 
@@ -85,10 +97,10 @@ func integer(v json.RawMessage) (int64, bool) {
 
 func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 	var p prepared
-	if !json.Valid(body) {
+	m, err := pythonChatObject(body)
+	if err != nil {
 		return p, Reject{400, "invalid_json"}
 	}
-	m, _ := obj(body)
 	p.model = stringValue(m["model"])
 	pr, ok := prices[p.model]
 	if !ok {
@@ -126,12 +138,13 @@ func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 	if !bytes.Equal(m["stream"], []byte("true")) {
 		return p, Reject{400, "nonstream_outside_demo_scope"}
 	}
+	options := map[string]json.RawMessage{}
 	if v, ok := m["stream_options"]; ok {
-		opts, ok := obj(v)
-		if !ok {
+		options, err = pythonChatObject(v)
+		if err != nil || options == nil {
 			return p, Reject{400, "invalid_stream_option"}
 		}
-		if v, ok := opts["include_usage"]; ok {
+		if v, ok := options["include_usage"]; ok {
 			if null(v) || json.Unmarshal(v, &p.usage) != nil {
 				return p, Reject{400, "invalid_stream_option"}
 			}
@@ -182,27 +195,19 @@ func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 			return p, Reject{400, "n_must_be_1"}
 		}
 	}
-	// The Go gateway must request usage regardless of whether it will
-	// display usage-only frames to the caller (existing StepPlan rule).
-	options, _ := obj(m["stream_options"])
-	if options == nil {
-		options = make(map[string]json.RawMessage)
-	}
-	options["include_usage"] = json.RawMessage("true")
-	m["stream_options"], _ = json.Marshal(options)
-	var err error
-	p.body, err = json.Marshal(m)
-	if err != nil {
-		return p, Reject{400, "invalid_json"}
-	}
-	// This is solely a demo admission fixture, not the Python byte-based
-	// hold contract (Go/Python JSON escaping can differ).
-	input := int64(len(p.body)+64) + 16*int64(len(messages)+len(tools))
+	// Reserve on the normalized client object, before the transport forces
+	// usage. The presence of the original stream_options affects the hold.
+	input := int64(rawChatObjectSize(m)+64) + 16*int64(len(messages)+len(tools))
 	if n >= maxHold*100/pr.output {
 		p.hold = maxHold
 	} else {
 		p.hold = min(maxHold, max(1, (input*pr.input+n*pr.output+99)/100))
 	}
+	// Always request settlement evidence upstream. Only the original
+	// include_usage preference (p.usage) controls client visibility.
+	options["include_usage"] = json.RawMessage("true")
+	m["stream_options"] = rawChatObject(options)
+	p.body = rawChatObject(m)
 	return p, Reject{}
 }
 
@@ -258,11 +263,41 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectBeforeBody(w, r, 401, "invalid_member_key")
 		return
 	}
+	if h.Ledger == nil {
+		rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		return
+	}
+	member, err := h.Ledger.Authenticate(r.Context(), auth)
+	if err != nil {
+		var reject Reject
+		if errors.As(err, &reject) {
+			rejectBeforeBody(w, r, reject.Status, reject.Code)
+		} else {
+			rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		}
+		return
+	}
+	if member.ID == "" || member.ConcurrencyLimit <= 0 {
+		rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		return
+	}
 	content, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || content != "application/json" {
 		rejectBeforeBody(w, r, 415, "expected_json")
 		return
 	}
+	slots := h.Slots
+	if slots == nil {
+		slots = &h.localSlots
+	}
+	release := slots.TryAcquire(member)
+	if release == nil {
+		rejectBeforeBody(w, r, 429, "concurrency_limit_exceeded")
+		return
+	}
+	// Keep the slot across request body read, dispatch, streaming and the
+	// settlement attempt. Every error path and disconnect releases it.
+	defer release()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		var tooLong *http.MaxBytesError
@@ -278,7 +313,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, rejection.Status, rejection.Code)
 		return
 	}
-	id, err := h.Ledger.Reserve(r.Context(), AdmissionRequest{MemberToken: auth, Model: prep.model, Hold: prep.hold})
+	id, err := h.Ledger.Reserve(r.Context(), AdmissionRequest{MemberID: member.ID, MemberToken: auth, Model: prep.model, Hold: prep.hold})
 	if err != nil {
 		var reject Reject
 		if errors.As(err, &reject) {
