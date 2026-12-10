@@ -1,4 +1,4 @@
-name: Nested Go synthetic rollback proof
+name: Go Chat admission and synthetic rollback proof
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: 3d59d78065f9c8695cea6a3d3a3a5d6df096fef7
+      REVIEWED_SHA: 167c50732c30484eb178f0fa156664c51876505f
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -31,7 +31,21 @@ jobs:
           path: legacy-oracle
           persist-credentials: false
           fetch-depth: 1
-          sparse-checkout: ledger.py
+          sparse-checkout: |
+            /gateway.py
+            /ledger.py
+            /stepfun_adapter.py
+            /stepfun_worker.py
+            /asr_adapter.py
+            /audio_chat.py
+            /tts_adapter.py
+            /media_validation.py
+            /messages_usage.py
+            /model_catalog_view.py
+            /panel_analytics.py
+            /realtime_route.py
+            /realtime_usage.py
+            /realtime_ws.py
           sparse-checkout-cone-mode: false
       - name: Verify inputs and provision dependencies
         shell: bash
@@ -84,13 +98,22 @@ jobs:
                 test \"\$(go env GOMOD)\" = \"\$PWD/go.mod\"
                 go test -race -timeout=3m -count=1 -json ./... | tee \"\$2/report/tests.jsonl\"
                 go vet ./... 2>&1 | tee \"\$2/report/vet.txt\"
+                (
+                  cd ../..
+                  go test -race -timeout=3m -count=1 -json ./... | tee \"\$2/report/root-tests.jsonl\"
+                  go vet ./... 2>&1 | tee \"\$2/report/root-vet.txt\"
+                  go build ./...
+                )
+                python3 -I -B testdata/live_chat_hold_oracle.py \"\$(dirname \"\$KIVASTEP_LEGACY_LEDGER_FIXTURE\")\" | tee \"\$2/report/python-chat-hold.json\"
               " nested-stateproof "$5" "$4"
           ' isolate "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$d" \
             "$GITHUB_WORKSPACE/candidate/go-gateway/experiments/stateproof" "$GITHUB_WORKSPACE/legacy-oracle/ledger.py"
-          python3 -I -B - "$d/report/tests.jsonl" <<'PY'
+          python3 -I -B - "$d/report/tests.jsonl" "$d/report/root-tests.jsonl" <<'PY'
           import json, sys
-          with open(sys.argv[1], encoding="utf-8") as f:
-              events = [json.loads(line) for line in f]
+          events = []
+          for filename in sys.argv[1:]:
+              with open(filename, encoding="utf-8") as f:
+                  events.extend(json.loads(line) for line in f)
           passed = {e.get("Test") for e in events if e["Action"] == "pass"}
           skipped = {e.get("Test") for e in events if e["Action"] == "skip"}
           requirements = {
@@ -101,13 +124,23 @@ jobs:
               "TestOldDisposerOnGoWrittenTimeoutRowsAfterHandoff",
               "TestChatHTTP1PreBodyRejections",
               "TestHTTP1UnreadBodyDrainControl",
+              "TestChatHoldOracleBudgetVertical",
+              "TestChatPreBodyAuthAndSharedMemberSlot",
+              "TestChatReauthorizesInReserveAfterKeyChangesDuringBody",
+              "TestChatBodyReadFailureReleasesSlot",
+              "TestChatHTTP1ActualBadKeyAndSaturatedMemberBeforeUpload",
+              "TestSyntheticChatTransportStateVertical",
+              "TestPythonChatHoldGoldens",
+              "TestPythonChatHoldOutputLimitsAndMalformedJSON",
+              "TestSlotsCombinedCapsAndIdempotentRelease",
+              "TestSlotsConcurrentAcquisition",
           }
           requirements.update(f"TestGoKeyDeletionSurvivesTwoLegacyStarts/{case}" for case in (
               "original_single", "original_bulk", "rotated_single", "rotated_bulk",
           ))
           assert not (requirements - passed), sorted(requirements - passed)
           assert not (requirements & skipped), sorted(requirements & skipped)
-          print("Named synthetic rollback tests passed (nested module); no deployment approval.")
+          print("Named admission and rollback tests passed; no deployment approval.")
           PY
       - name: Save fixture evidence
         if: always()
