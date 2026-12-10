@@ -76,7 +76,7 @@ func TestChatHTTP1PreBodyRejections(t *testing.T) {
 			ledger := &wireRejectLedger{}
 			// No transport is installed; these paths must not reach dispatch.
 			s := httptest.NewServer(&chat.Handler{Ledger: ledger})
-			defer s.Close()
+			t.Cleanup(s.Close)
 			conn, br := openRejectSocket(t, s, c.headers)
 			if c.sendBody {
 				if _, err := io.WriteString(conn, "{}"); err != nil {
@@ -98,7 +98,7 @@ func TestHTTP1UnreadBodyDrainControl(t *testing.T) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = fmt.Fprint(w, "synthetic rejection")
 	}))
-	defer s.Close()
+	t.Cleanup(s.Close)
 	conn, br := openRejectSocket(t, s, "")
 	// Ensure the untouched-body handler was reached before observing delay.
 	select {
