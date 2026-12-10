@@ -24,3 +24,26 @@ counted as a competing start. These characterize the legacy implementation;
 the cases do not establish that every synthetic combination is reachable
 through the live gateway. This does not implement a Go disposer, exercise
 the reverse direction, or approve changing the settlement policy.
+
+## Go acceptance: recheck evidence after taking the write lock
+
+Run `python3 -I -B testdata/legacy_disposal_snapshot_race.py` here for the
+deterministic legacy characterization (isolated rollback-journal fixture).
+A qualifies for probe-only timeout settlement. B already exists outside A's
+start window, with no competing probe recorded. The hook commits B's identical
+probe window after the snapshot's SHA check passes and before the disposer opens
+its write connection. A still has status `unknown`. The pinned legacy oracle
+charges 127 in both this case and the unchanged-evidence control; reruns do not
+charge again. This demonstrates stale attribution in the fixture, not a
+production incident, and is separate from the backup SHA mismatch/abort case.
+
+For the Go disposer use a deterministic barrier at the same point. The
+unchanged control must settle once, using the probe only (NULL tokens, no cache
+row). With B's evidence committed before the lock, A must remain uncharged and
+marked for review. Re-read current status, frame/probe inputs and the
+exclusivity predicates in the same short owner write transaction that applies
+the result; a status-only compare-and-set cannot protect against this case.
+Do not keep the write lock open during snapshot creation. A timestamped backup
+file may survive a failed SHA check, so verify the backup result and the
+committed sentinel before treating it as usable. No Go disposer or production
+policy change is included in this test.
