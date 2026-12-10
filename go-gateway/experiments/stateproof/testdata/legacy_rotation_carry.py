@@ -127,7 +127,7 @@ if __name__ == "__main__":
         with frozen(oracle, BEFORE):
             legacy = open_marked(oracle, Path(sys.argv[2]))
             second_rotation(
-                oracle, legacy, "member-a", "ksm_go_fixture_first_rotation", "key-a"
+                oracle, legacy, "go-carry-member", "ksm_go_fixture_first_rotation", "go-carry-key"
             )
         print("Synthetic Go-to-legacy-Python rotation characterized.")
     else:
