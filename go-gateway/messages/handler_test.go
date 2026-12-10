@@ -319,14 +319,23 @@ func TestMessagesRouteClientCancelAndUpstreamTimeout(t *testing.T) {
 			name, wantReason, budget = "client_cancel", "client_disconnect", 2*time.Second
 		}
 		t.Run(name, func(t *testing.T) {
+			peerClosed := make(chan error, 1)
 			tr, posts := fixtureTransport(t, budget, func(w http.ResponseWriter, r *http.Request) {
+				// With Connection: close, net/http skips its keep-alive
+				// body drain. Read to EOF ourselves so the origin starts
+				// monitoring the socket for an actual peer disconnect.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Errorf("cannot consume fixture POST: %v", err)
+					return
+				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = io.WriteString(w, wire("message_start", start))
 				w.(http.Flusher).Flush()
 				select {
 				case <-r.Context().Done():
+					peerClosed <- r.Context().Err()
 				case <-time.After(4 * time.Second):
-					t.Error("upstream fixture was not closed after relay exit")
+					peerClosed <- nil
 				}
 			})
 			ledger := &routeLedger{budget: 200_000, finalNotify: make(chan struct{}, 1)}
@@ -357,6 +366,14 @@ func TestMessagesRouteClientCancelAndUpstreamTimeout(t *testing.T) {
 			case <-ledger.finalNotify:
 			case <-time.After(4 * time.Second):
 				t.Fatal("did not finalize canceled or timed out stream")
+			}
+			select {
+			case err := <-peerClosed:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("upstream fixture did not observe the peer close")
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("upstream fixture did not observe the peer close")
 			}
 			_, _, results := ledger.snapshot()
 			if posts.Load() != 1 || len(results) != 1 || results[0].Status != "unknown" ||
