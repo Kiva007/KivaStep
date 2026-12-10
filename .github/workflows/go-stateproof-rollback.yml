@@ -1,0 +1,115 @@
+name: Nested Go synthetic rollback proof
+
+on:
+  push:
+    branches: ['refactor/go-full-replacement-proof']
+    paths: ['.github/workflows/go-stateproof-rollback.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  stateproof:
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/refactor/go-full-replacement-proof' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      REVIEWED_SHA: 09244a913213642fcc411cb7a4378d47e9598fc5
+      LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
+      LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
+      GO_VERSION: '1.26.10'
+      GO_ARCHIVE_SHA: ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ env.LEGACY_SHA }}
+          path: legacy-oracle
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: ledger.py
+          sparse-checkout-cone-mode: false
+      - name: Verify inputs and provision dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD^)" = "$REVIEWED_SHA"
+          test "$(git -C candidate diff --name-only "$REVIEWED_SHA" HEAD)" = .github/workflows/go-stateproof-rollback.yml
+          test "$(git -C legacy-oracle rev-parse HEAD)" = "$LEGACY_SHA"
+          printf '%s  %s\n' "$LEGACY_LEDGER_SHA" "$PWD/legacy-oracle/ledger.py" | sha256sum --check --strict
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux patch
+          python3 -I -B -c 'import cryptography'
+          test "$(uname -m)" = x86_64
+          d="$RUNNER_TEMP/stateproof"
+          mkdir -p "$d/sdk" "$d/gopath" "$d/mod" "$d/cache" "$d/home" "$d/report"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "$d/go.tgz"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA" "$d/go.tgz" | sha256sum --check --strict
+          tar -xzf "$d/go.tgz" -C "$d/sdk"
+          export PATH="$d/sdk/go/bin:/usr/bin:/bin"
+          test "$(go version)" = "go version go${GO_VERSION} linux/amd64"
+          export HOME="$d/home" GOPATH="$d/gopath" GOMODCACHE="$d/mod" GOCACHE="$d/cache" GOWORK=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOENV=off
+          cd candidate/go-gateway/experiments/stateproof
+          test "$(go env GOMOD)" = "$PWD/go.mod"
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+          go mod download all
+          go list -deps -test ./... >/dev/null
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          printf 'candidate=%s\nlegacy=%s\nlegacy_ledger_sha=%s\ngo=go%s\n' "$GITHUB_SHA" "$LEGACY_SHA" "$LEGACY_LEDGER_SHA" "$GO_VERSION" > "$d/report/provenance.txt"
+      - name: Run nested module in a loopback-only network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/stateproof"
+          sudo -n /usr/bin/unshare --net -- /bin/bash -euo pipefail -c '
+            test "$(readlink /proc/self/ns/net)" != "$1"
+            /usr/sbin/ip link set lo up
+            test "$(/usr/sbin/ip -o link show | wc -l)" -eq 1
+            test -z "$(/usr/sbin/ip route show default)"
+            test -z "$(/usr/sbin/ip -6 route show default)"
+            exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
+              --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+              /usr/bin/env -i PATH="$4/sdk/go/bin:/usr/bin:/bin" HOME="$4/home" LANG=C.UTF-8 TZ=UTC \
+              GOPATH="$4/gopath" GOMODCACHE="$4/mod" GOCACHE="$4/cache" GOWORK=off GOTOOLCHAIN=local \
+              GOPROXY=off GOENV=off GOFLAGS=-mod=readonly KIVASTEP_LEGACY_LEDGER_FIXTURE="$6" \
+              /bin/bash -euo pipefail -c "
+                cd \"\$1\"
+                test \"\$(go env GOMOD)\" = \"\$PWD/go.mod\"
+                go test -race -count=1 -json ./... | tee \"\$2/report/tests.jsonl\"
+                go vet ./... 2>&1 | tee \"\$2/report/vet.txt\"
+              " nested-stateproof "$5" "$4"
+          ' isolate "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$d" \
+            "$GITHUB_WORKSPACE/candidate/go-gateway/experiments/stateproof" "$GITHUB_WORKSPACE/legacy-oracle/ledger.py"
+          python3 -I -B - "$d/report/tests.jsonl" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              events = [json.loads(line) for line in f]
+          passed = {e.get("Test") for e in events if e["Action"] == "pass"}
+          skipped = {e.get("Test") for e in events if e["Action"] == "skip"}
+          requirements = {
+              "TestGoKeyDeletionSurvivesTwoLegacyStarts",
+              "TestAuthorizedKeyCopyAndHashAuthAcrossImplementations",
+              "TestOldDisposerOnGoWrittenTimeoutRowsAfterHandoff",
+          }
+          requirements.update(f"TestGoKeyDeletionSurvivesTwoLegacyStarts/{case}" for case in (
+              "original_single", "original_bulk", "rotated_single", "rotated_bulk",
+          ))
+          assert not (requirements - passed), sorted(requirements - passed)
+          assert not (requirements & skipped), sorted(requirements & skipped)
+          print("Named synthetic rollback tests passed (nested module); no deployment approval.")
+          PY
+      - name: Save fixture evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: stateproof-rollback-${{ github.run_id }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/stateproof/report/
