@@ -85,10 +85,10 @@ func integer(v json.RawMessage) (int64, bool) {
 
 func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 	var p prepared
-	if !json.Valid(body) {
+	m, err := pythonChatObject(body)
+	if err != nil {
 		return p, Reject{400, "invalid_json"}
 	}
-	m, _ := obj(body)
 	p.model = stringValue(m["model"])
 	pr, ok := prices[p.model]
 	if !ok {
@@ -126,12 +126,13 @@ func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 	if !bytes.Equal(m["stream"], []byte("true")) {
 		return p, Reject{400, "nonstream_outside_demo_scope"}
 	}
+	options := map[string]json.RawMessage{}
 	if v, ok := m["stream_options"]; ok {
-		opts, ok := obj(v)
-		if !ok {
+		options, err = pythonChatObject(v)
+		if err != nil || options == nil {
 			return p, Reject{400, "invalid_stream_option"}
 		}
-		if v, ok := opts["include_usage"]; ok {
+		if v, ok := options["include_usage"]; ok {
 			if null(v) || json.Unmarshal(v, &p.usage) != nil {
 				return p, Reject{400, "invalid_stream_option"}
 			}
@@ -182,27 +183,19 @@ func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 			return p, Reject{400, "n_must_be_1"}
 		}
 	}
-	// The Go gateway must request usage regardless of whether it will
-	// display usage-only frames to the caller (existing StepPlan rule).
-	options, _ := obj(m["stream_options"])
-	if options == nil {
-		options = make(map[string]json.RawMessage)
-	}
-	options["include_usage"] = json.RawMessage("true")
-	m["stream_options"], _ = json.Marshal(options)
-	var err error
-	p.body, err = json.Marshal(m)
-	if err != nil {
-		return p, Reject{400, "invalid_json"}
-	}
-	// This is solely a demo admission fixture, not the Python byte-based
-	// hold contract (Go/Python JSON escaping can differ).
-	input := int64(len(p.body)+64) + 16*int64(len(messages)+len(tools))
+	// Reserve on the normalized client object, before the transport forces
+	// usage. The presence of the original stream_options affects the hold.
+	input := int64(rawChatObjectSize(m)+64) + 16*int64(len(messages)+len(tools))
 	if n >= maxHold*100/pr.output {
 		p.hold = maxHold
 	} else {
 		p.hold = min(maxHold, max(1, (input*pr.input+n*pr.output+99)/100))
 	}
+	// Always request settlement evidence upstream. Only the original
+	// include_usage preference (p.usage) controls client visibility.
+	options["include_usage"] = json.RawMessage("true")
+	m["stream_options"] = rawChatObject(options)
+	p.body = rawChatObject(m)
 	return p, Reject{}
 }
 
