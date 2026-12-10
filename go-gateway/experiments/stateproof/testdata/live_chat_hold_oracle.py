@@ -147,6 +147,59 @@ def main():
         reports[name] = {"bytes": size, "hold": hold, "client_usage": usage}
     report["stream_options"] = reports
 
+    # Numeric spelling affects the billed reservation. Capture the real
+    # adapter's serialized urllib Request immediately before any I/O.
+    numeric_wire = []
+    numeric_client = object.__new__(stepfun_adapter.StepPlan)
+    numeric_client.first_event_timeout = numeric_client.nonstream_deadline = None
+    numeric_client._credential = "synthetic-only"
+    numeric_client.timeout = 1
+
+    def capture_request(req, *, timeout):
+        numeric_wire.append(req.data)
+        raise StopBeforeNetwork
+
+    numeric_client._opener = SimpleNamespace(open=capture_request)
+    prefix = json.dumps(request, separators=(",", ":")).encode("ascii")[:-1]
+    numeric_vectors = (
+        ("unpadded_exp", b"1e-7", b"1e-07", float, 121, 1507),
+        ("padded_exp", b"1e-07", b"1e-07", float, 121, 1507),
+        ("integral_exp", b"1e0", b"1.0", float, 119, 1493),
+        ("fraction_zeros", b"1.00", b"1.0", float, 119, 1493),
+        ("exact_large_int", b"9007199254740993", b"9007199254740993", int, 132, 1584),
+    )
+    report["numbers"] = {}
+    for name, raw_number, expected_wire, expected_type, expected_size, expected_hold in numeric_vectors:
+        raw = prefix + b',"fixture_num":' + raw_number + b"}"
+        normalized, hold, usage = gateway.validated(raw, {})
+        encoded = json.dumps(normalized, ensure_ascii=True, allow_nan=False,
+                             separators=(",", ":")).encode("ascii")
+        check(type(normalized["fixture_num"]) is expected_type and
+              (len(encoded), hold, usage) == (expected_size, expected_hold, False),
+              f"numeric hold or type mismatch: {name}")
+        try:
+            with numeric_client.chat(normalized, SimpleNamespace(timing={})):
+                raise AssertionError("numeric transport interception did not fire")
+        except StopBeforeNetwork:
+            pass
+        serialized = numeric_wire.pop()
+        wire_json = json.loads(serialized)
+        check(type(wire_json["fixture_num"]) is expected_type and
+              b'"fixture_num":' + expected_wire + b"," in serialized and
+              wire_json["stream_options"] == {"include_usage": True},
+              f"numeric wire mismatch: {name}")
+        report["numbers"][name] = {"bytes": len(encoded), "hold": hold,
+                                   "wire_literal": expected_wire.decode("ascii")}
+
+    # U+007F is ASCII but Python's ensure_ascii still escapes it.
+    normalized, hold, usage = gateway.validated(
+        prefix.replace(b"fixture only", b"fixture only\\u007f") + b"}", {})
+    encoded = json.dumps(normalized, ensure_ascii=True, allow_nan=False,
+                         separators=(",", ":")).encode("ascii")
+    check((len(encoded), hold, usage) == (107, 1409, False) and b"\\u007f" in encoded,
+          "DEL escaping mismatch")
+    report["del_escape"] = {"bytes": len(encoded), "hold": hold}
+
     raw = {k: v for k, v in request.items() if k != "max_tokens"}
     limit_cases = (
         ("omitted", raw, 7, 1407),
@@ -193,6 +246,27 @@ def main():
                 check(db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 5,
                       "rejection wrote state")
             report["option_budget_admission"] = admitted
+            # A one-byte exponent difference flips this exact member-budget edge.
+            numeric_admission = []
+            for name, hold in [("unpad_control", 1500)] + [
+                (name, value["hold"]) for name, value in report["numbers"].items()
+            ]:
+                member, token = ledger.create(f"synthetic-numeric-{name}", 1500)
+                try:
+                    ledger.reserve(member, token, "step-5", hold)
+                except gateway.Rejected as exc:
+                    check((exc.code, exc.error) == (429, "member_budget_exhausted")
+                          and hold > 1500, f"unexpected numeric rejection: {name}")
+                else:
+                    check(hold <= 1500, f"unexpected numeric admission: {name}")
+                    numeric_admission.append(name)
+                with ledger.connection() as db:
+                    check(db.execute("SELECT count(*) FROM requests WHERE member_id=?",
+                                     (member,)).fetchone()[0] == int(hold <= 1500),
+                          f"numeric rejection wrote state: {name}")
+            check(numeric_admission == ["unpad_control", "integral_exp", "fraction_zeros"],
+                  "unexpected numeric budget crossings")
+            report["numeric_budget_1500_admitted"] = numeric_admission
     print(json.dumps(report, sort_keys=True))
 
 
