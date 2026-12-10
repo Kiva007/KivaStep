@@ -56,6 +56,7 @@ type Result struct {
 	Consumed         *int64 `json:"consumed,omitempty"`
 	HeadersMS        *int64 `json:"headers_ms"`
 	FirstEventMS     *int64 `json:"first_event_ms"`
+	TTFTMS           *int64 `json:"ttft_ms,omitempty"` // non-stream duration; no SSE first-event timestamp
 	LatencyMS        int64  `json:"latency_ms"`
 	SawDone          bool   `json:"saw_done"`
 	Frames           int    `json:"frames"`
@@ -73,18 +74,20 @@ const (
 )
 
 type Handler struct {
-	Transport    *LocalTransport
-	Ledger       Admission
-	Slots        *Slots // share across sibling routes in one gateway
-	localSlots   Slots  // standalone Chat demo default
-	OutputLimits map[string]int64 // optional parity fixture caps, not official specifications
+	Transport       *LocalTransport
+	Ledger          Admission
+	Slots           *Slots           // share across sibling routes in one gateway
+	localSlots      Slots            // standalone Chat demo default
+	OutputLimits    map[string]int64 // optional parity fixture caps, not official specifications
+	EnableNonstream bool             // opt in only for isolated loopback fixtures
 }
 
 type prepared struct {
-	model string
-	body  []byte
-	hold  int64
-	usage bool
+	model  string
+	body   []byte
+	hold   int64
+	usage  bool
+	stream bool
 }
 
 var functionName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -96,6 +99,10 @@ func integer(v json.RawMessage) (int64, bool) {
 }
 
 func validate(body []byte, limits map[string]int64) (prepared, Reject) {
+	return validateChat(body, limits, false)
+}
+
+func validateChat(body []byte, limits map[string]int64, allowNonstream bool) (prepared, Reject) {
 	var p prepared
 	m, err := pythonChatObject(body)
 	if err != nil {
@@ -135,7 +142,8 @@ func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 	if v, ok := m["stream"]; ok && !bytes.Equal(v, []byte("true")) && !bytes.Equal(v, []byte("false")) {
 		return p, Reject{400, "invalid_stream_option"}
 	}
-	if !bytes.Equal(m["stream"], []byte("true")) {
+	p.stream = bytes.Equal(m["stream"], []byte("true"))
+	if !p.stream && !allowNonstream {
 		return p, Reject{400, "nonstream_outside_demo_scope"}
 	}
 	options := map[string]json.RawMessage{}
@@ -203,10 +211,12 @@ func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 	} else {
 		p.hold = min(maxHold, max(1, (input*pr.input+n*pr.output+99)/100))
 	}
-	// Always request settlement evidence upstream. Only the original
-	// include_usage preference (p.usage) controls client visibility.
-	options["include_usage"] = json.RawMessage("true")
-	m["stream_options"] = rawChatObject(options)
+	// Only SSE forces usage. Non-stream responses supply terminal usage
+	// naturally and forward the original stream_options (or its absence).
+	if p.stream {
+		options["include_usage"] = json.RawMessage("true")
+		m["stream_options"] = rawChatObject(options)
+	}
 	p.body = rawChatObject(m)
 	return p, Reject{}
 }
@@ -319,7 +329,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectWithoutDraining(w, r, 400, "incomplete_body")
 		return
 	}
-	prep, rejection := validate(body, h.OutputLimits)
+	prep, rejection := validateChat(body, h.OutputLimits, h.EnableNonstream)
 	if rejection.Status != 0 {
 		httpError(w, rejection.Status, rejection.Code)
 		return
@@ -335,6 +345,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-Request-Id", id)
+	if !prep.stream {
+		h.serveNonstreamChat(w, r, id, prep)
+		return
+	}
 	o := observation{requested: prep.model}
 	res := Result{Status: "unknown", RequestedModel: prep.model}
 	finished := false
