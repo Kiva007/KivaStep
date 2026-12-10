@@ -1,4 +1,4 @@
-name: Go Chat admission and synthetic rollback proof
+name: Go scoped protocol wave and isolated ingress proof
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: 75e7cd52624294807e08ee208401b7c423f7a4a6
+      REVIEWED_SHA: e492cb8b9806a41b9e67150c9963eee977c87984
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -58,7 +58,7 @@ jobs:
           test "$(git -C legacy-oracle rev-parse HEAD)" = "$LEGACY_SHA"
           printf '%s  %s\n' "$LEGACY_LEDGER_SHA" "$PWD/legacy-oracle/ledger.py" | sha256sum --check --strict
           sudo apt-get -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux patch
+          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux patch nginx
           python3 -I -B -c 'import cryptography'
           test "$(uname -m)" = x86_64
           d="$RUNNER_TEMP/stateproof"
@@ -90,7 +90,7 @@ jobs:
             test -z "$(/usr/sbin/ip -6 route show default)"
             exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
               --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
-              /usr/bin/env -i PATH="$4/sdk/go/bin:/usr/bin:/bin" HOME="$4/home" LANG=C.UTF-8 TZ=UTC \
+              /usr/bin/env -i PATH="$4/sdk/go/bin:/usr/sbin:/usr/bin:/bin" KIVASTEP_RUN_NGINX_ADMISSION=1 HOME="$4/home" LANG=C.UTF-8 TZ=UTC \
               GOPATH="$4/gopath" GOMODCACHE="$4/mod" GOCACHE="$4/cache" GOWORK=off GOTOOLCHAIN=local \
               GOPROXY=off GOENV=off GOFLAGS=-mod=readonly KIVASTEP_LEGACY_LEDGER_FIXTURE="$6" \
               /bin/bash -euo pipefail -c "
@@ -125,6 +125,15 @@ jobs:
               "TestChatHTTP1PreBodyRejections",
               "TestHTTP1UnreadBodyDrainControl",
               "TestChatHoldOracleBudgetVertical",
+              "TestChatFramingBeforeBodyReadsAndAfterSlot",
+              "TestChatHTTP1FramingListener",
+              "TestPythonChatHoldWideEncoding",
+              "TestPythonChatHoldSurrogatePassAndMalformedEncoding",
+              "TestChatAdmissionThroughBufferedNginx",
+              "TestMessagesLosslessTerminalUsage",
+              "TestMessagesNonStreamingObservesOnlyCompleteResponse",
+              "TestCompleteChatNonstreamWholeBodyUsage",
+              "TestCompleteChatNonstreamDeadlineAcrossHeadersAndBody",
               "TestChatPreBodyAuthAndSharedMemberSlot",
               "TestChatReauthorizesInReserveAfterKeyChangesDuringBody",
               "TestChatBodyReadFailureReleasesSlot",
