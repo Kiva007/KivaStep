@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: c51befefdcfa73902ee53d2c1465689c34e4134b
+      REVIEWED_SHA: 6801baf60df1702a64e61fab240c66c1cb93d24a
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -99,6 +99,8 @@ jobs:
               "TestLegacyRotationCarryAfterGoHandoff/legacy_twice_and_beijing_rollover",
               "TestLegacyRotationCarryAfterGoHandoff/go_first_rotation_python_second",
               "TestOldDisposerOnGoWrittenTimeoutRowsAfterHandoff",
+              "TestChatHTTP1PreBodyRejections",
+              "TestHTTP1UnreadBodyDrainControl",
           }
           requirements.update(f"TestGoKeyDeletionSurvivesTwoLegacyStarts/{case}" for case in (
               "original_single", "original_bulk", "rotated_single", "rotated_bulk",
