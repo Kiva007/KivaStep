@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 
 BASE = "085e09a14892805db2cdd11abee9fe71d68c1d9a"
 PINS = dict(line.split() for line in """
@@ -101,6 +102,97 @@ def main():
                 check(len(rows) == 1 and tuple(rows[0]) == (rid, 1367, "inflight", None), "wrong admitted state")
             report["boundary"] = {"budget": 1500, "python_hold_admitted": 1367,
                                   "supplied_control_rejected": 1647, "rows": 1}
+    import stepfun_adapter
+
+    class StopBeforeNetwork(Exception):
+        pass
+
+    # Execute the actual adapter's projection, but intercept its only
+    # transport entry for these inputs. No socket or credential is needed.
+    wire = []
+    client = object.__new__(stepfun_adapter.StepPlan)
+    client.first_event_timeout = client.nonstream_deadline = None
+
+    def capture(route, payload):
+        wire.append((route, payload))
+        raise StopBeforeNetwork
+
+    client._open = capture
+
+    option_vectors = (
+        ("absent", None, 101, 1367, False),
+        ("empty", {}, 121, 1507, False),
+        ("false", {"include_usage": False}, 142, 1654, False),
+        ("true", {"include_usage": True}, 141, 1647, True),
+    )
+    request = {"model": "step-5", "stream": True, "max_tokens": 5,
+               "messages": [{"role": "user", "content": "fixture only"}]}
+    reports = {}
+    for name, opts, expected_size, expected_hold, expected_usage in option_vectors:
+        raw = dict(request)
+        if opts is not None:
+            raw["stream_options"] = opts
+        normalized, hold, usage = gateway.validated(json.dumps(raw).encode(), {})
+        size = len(json.dumps(normalized, ensure_ascii=True, allow_nan=False,
+                              separators=(",", ":")).encode("ascii"))
+        check((normalized.get("stream_options"), size, hold, usage) ==
+              (opts, expected_size, expected_hold, expected_usage), f"stream option mismatch: {name}")
+        try:
+            with client.chat(normalized, SimpleNamespace(timing={})):
+                raise AssertionError("transport interception did not fire")
+        except StopBeforeNetwork:
+            pass
+        check(wire.pop() == ("chat/completions", {**request, "stream_options": {"include_usage": True}}),
+              f"adapter wire projection mismatch: {name}")
+        reports[name] = {"bytes": size, "hold": hold, "client_usage": usage}
+    report["stream_options"] = reports
+
+    raw = {k: v for k, v in request.items() if k != "max_tokens"}
+    limit_cases = (
+        ("omitted", raw, 7, 1407),
+        ("max_tokens_null", {**raw, "max_tokens": None}, None, 200000),
+        ("max_completion_tokens_null", {**raw, "max_completion_tokens": None}, None, 200000),
+    )
+    report["output_limit"] = {}
+    for name, body, expected_forward, expected_hold in limit_cases:
+        normalized, hold, _ = gateway.validated(json.dumps(body).encode(), {"step-5": 7})
+        check(normalized.get("max_tokens") == expected_forward and
+              ("max_tokens" in normalized) == (expected_forward is not None) and
+              "max_completion_tokens" not in normalized and hold == expected_hold,
+              f"configured default/null mismatch: {name}")
+        report["output_limit"][name] = {"forward": expected_forward, "hold": hold}
+
+    if not args.vectors_only:
+        with tempfile.TemporaryDirectory(prefix="kivastep-live-option-oracle-") as directory:
+            root = Path(directory)
+            key = root / "synthetic.aead"
+            key.write_bytes(bytes([25]) * 32)
+            key.chmod(0o600)
+            ledger = gateway.Ledger(root / "state.sqlite", key)
+            admitted = {}
+            for budget in (1500, 1660):
+                admitted[budget] = []
+                for name, _, _, hold, _ in option_vectors:
+                    member, token = ledger.create(f"synthetic-{budget}-{name}", budget)
+                    try:
+                        rid = ledger.reserve(member, token, "step-5", hold)
+                    except gateway.Rejected as exc:
+                        check((exc.code, exc.error) == (429, "member_budget_exhausted")
+                              and hold > budget, f"unexpected rejection: {budget}/{name}")
+                    else:
+                        check(hold <= budget, f"unexpected admission: {budget}/{name}")
+                        admitted[budget].append(name)
+                        with ledger.connection() as db:
+                            rows = db.execute("SELECT id, reserved, status, consumed FROM requests "
+                                              "WHERE member_id=?", (member,)).fetchall()
+                            check(len(rows) == 1 and tuple(rows[0]) ==
+                                  (rid, hold, "inflight", None), f"incorrect hold: {budget}/{name}")
+            check(admitted == {1500: ["absent"], 1660: ["absent", "empty", "false", "true"]},
+                  "unexpected budget crossings")
+            with ledger.connection() as db:
+                check(db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 5,
+                      "rejection wrote state")
+            report["option_budget_admission"] = admitted
     print(json.dumps(report, sort_keys=True))
 
 
