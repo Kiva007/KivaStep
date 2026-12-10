@@ -2,6 +2,7 @@ package chat
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -16,8 +17,8 @@ var errChatJSON = errors.New("invalid Chat JSON")
 // Keeping the escaped spelling for other keys prevents Go's string decoder
 // from conflating escaped lone surrogates with U+FFFD.
 func pythonChatObject(raw []byte) (map[string]json.RawMessage, error) {
-	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
-	if !utf8.Valid(raw) || !json.Valid(raw) {
+	raw, err := pythonChatUTF8(raw)
+	if err != nil || !json.Valid(raw) {
 		return nil, errChatJSON
 	}
 	p := compactChatJSON{raw: raw}
@@ -34,6 +35,98 @@ func pythonChatObject(raw []byte) (map[string]json.RawMessage, error) {
 		obj[key] = p.out[f.value:f.end]
 	}
 	return obj, nil
+}
+
+// pythonChatUTF8 mirrors CPython json.detect_encoding for bytes. It converts
+// wide encodings to UTF-8, retaining encoded surrogate code points for the
+// string canonicalizer, as json.loads(bytes) uses the surrogatepass handler.
+func pythonChatUTF8(raw []byte) ([]byte, error) {
+	var width int
+	var order binary.ByteOrder
+	is := func(prefix ...byte) bool { return bytes.HasPrefix(raw, prefix) }
+
+	switch {
+	case is(0, 0, 0xfe, 0xff):
+		width, order, raw = 4, binary.BigEndian, raw[4:]
+	case is(0xff, 0xfe, 0, 0):
+		width, order, raw = 4, binary.LittleEndian, raw[4:]
+	case is(0xfe, 0xff):
+		width, order, raw = 2, binary.BigEndian, raw[2:]
+	case is(0xff, 0xfe):
+		width, order, raw = 2, binary.LittleEndian, raw[2:]
+	case is(0xef, 0xbb, 0xbf):
+		raw = raw[3:]
+	case len(raw) >= 4:
+		if raw[0] == 0 {
+			width, order = 4, binary.BigEndian
+			if raw[1] != 0 {
+				width = 2
+			}
+		} else if raw[1] == 0 {
+			width, order = 4, binary.LittleEndian
+			if raw[2] != 0 || raw[3] != 0 {
+				width = 2
+			}
+		}
+	case len(raw) == 2:
+		if raw[0] == 0 {
+			width, order = 2, binary.BigEndian
+		} else if raw[1] == 0 {
+			width, order = 2, binary.LittleEndian
+		}
+	}
+	if width == 0 {
+		if !utf8.Valid(raw) {
+			for i := 0; i < len(raw); {
+				r, n := decodeChatRune(raw[i:])
+				if r == utf8.RuneError && n == 1 {
+					return nil, errChatJSON
+				}
+				i += n
+			}
+		}
+		return raw, nil
+	}
+	if len(raw)%width != 0 {
+		return nil, errChatJSON
+	}
+	out := make([]byte, 0, len(raw)/width)
+	for len(raw) != 0 {
+		var code uint32
+		if width == 4 {
+			code = order.Uint32(raw)
+			raw = raw[4:]
+			if code > utf8.MaxRune {
+				return nil, errChatJSON
+			}
+		} else {
+			code = uint32(order.Uint16(raw))
+			raw = raw[2:]
+			if code >= 0xd800 && code <= 0xdbff && len(raw) != 0 {
+				lo := uint32(order.Uint16(raw))
+				if lo >= 0xdc00 && lo <= 0xdfff {
+					code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00)
+					raw = raw[2:]
+				}
+			}
+		}
+		if code >= 0xd800 && code <= 0xdfff {
+			out = append(out, byte(0xe0|(code>>12)), byte(0x80|((code>>6)&63)), byte(0x80|(code&63)))
+		} else {
+			out = utf8.AppendRune(out, rune(code))
+		}
+	}
+	return out, nil
+}
+
+func decodeChatRune(raw []byte) (rune, int) {
+	// unicode/utf8 deliberately rejects surrogate code points. Accept
+	// exactly their three-byte spelling, not other invalid sequences.
+	if len(raw) >= 3 && raw[0] == 0xed && raw[1] >= 0xa0 && raw[1] <= 0xbf &&
+		raw[2] >= 0x80 && raw[2] <= 0xbf {
+		return (rune(raw[0]&15) << 12) | (rune(raw[1]&63) << 6) | rune(raw[2]&63), 3
+	}
+	return utf8.DecodeRune(raw)
 }
 
 // rawChatObject serializes normalized keys/values without encoding/json's
@@ -251,7 +344,7 @@ func (p *compactChatJSON) string() {
 			}
 		} else {
 			var n int
-			r, n = utf8.DecodeRune(p.raw[p.i:])
+			r, n = decodeChatRune(p.raw[p.i:])
 			p.i += n
 		}
 		p.out = appendChatASCIIRune(p.out, r)
