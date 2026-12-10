@@ -19,6 +19,10 @@ import (
 
 type wireRejectLedger struct{ calls atomic.Int64 }
 
+func (l *wireRejectLedger) Authenticate(context.Context, string) (chat.AdmissionMember, error) {
+	return chat.AdmissionMember{ID: "synthetic", ConcurrencyLimit: 1}, nil
+}
+
 func (l *wireRejectLedger) Reserve(context.Context, chat.AdmissionRequest) (string, error) {
 	l.calls.Add(1)
 	return "", errors.New("unexpected reserve on pre-body rejection")

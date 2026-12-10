@@ -18,11 +18,21 @@ import (
 // Admission and Finalize are deliberately injected. The demo implementation
 // is an in-memory fixture, not the eventual durable accounting authority.
 type Admission interface {
+	// Authenticate is a read-only preflight for membership and concurrency.
+	// It does not authorize dispatch: Reserve must recheck the same member
+	// and original token inside the transaction that creates the hold.
+	Authenticate(context.Context, string) (AdmissionMember, error)
 	Reserve(context.Context, AdmissionRequest) (string, error)
 	Finalize(context.Context, string, Result) error
 }
 
+type AdmissionMember struct {
+	ID               string
+	ConcurrencyLimit int
+}
+
 type AdmissionRequest struct {
+	MemberID    string
 	MemberToken string
 	Model       string
 	Hold        int64
@@ -65,6 +75,8 @@ const (
 type Handler struct {
 	Transport    *LocalTransport
 	Ledger       Admission
+	Slots        *Slots // share across sibling routes in one gateway
+	localSlots   Slots  // standalone Chat demo default
 	OutputLimits map[string]int64 // optional parity fixture caps, not official specifications
 }
 
@@ -258,11 +270,41 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectBeforeBody(w, r, 401, "invalid_member_key")
 		return
 	}
+	if h.Ledger == nil {
+		rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		return
+	}
+	member, err := h.Ledger.Authenticate(r.Context(), auth)
+	if err != nil {
+		var reject Reject
+		if errors.As(err, &reject) {
+			rejectBeforeBody(w, r, reject.Status, reject.Code)
+		} else {
+			rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		}
+		return
+	}
+	if member.ID == "" || member.ConcurrencyLimit <= 0 {
+		rejectBeforeBody(w, r, 503, "ledger_unavailable")
+		return
+	}
 	content, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || content != "application/json" {
 		rejectBeforeBody(w, r, 415, "expected_json")
 		return
 	}
+	slots := h.Slots
+	if slots == nil {
+		slots = &h.localSlots
+	}
+	release := slots.TryAcquire(member)
+	if release == nil {
+		rejectBeforeBody(w, r, 429, "concurrency_limit_exceeded")
+		return
+	}
+	// Keep the slot across request body read, dispatch, streaming and the
+	// settlement attempt. Every error path and disconnect releases it.
+	defer release()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		var tooLong *http.MaxBytesError
@@ -278,7 +320,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, rejection.Status, rejection.Code)
 		return
 	}
-	id, err := h.Ledger.Reserve(r.Context(), AdmissionRequest{MemberToken: auth, Model: prep.model, Hold: prep.hold})
+	id, err := h.Ledger.Reserve(r.Context(), AdmissionRequest{MemberID: member.ID, MemberToken: auth, Model: prep.model, Hold: prep.hold})
 	if err != nil {
 		var reject Reject
 		if errors.As(err, &reject) {

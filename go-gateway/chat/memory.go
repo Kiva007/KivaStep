@@ -30,15 +30,26 @@ func NewMemoryLedger(token string, budget int64) *MemoryLedger {
 	return &MemoryLedger{digest: sha256.Sum256([]byte(token)), budget: budget, requests: map[string]*DemoRow{}}
 }
 
-func (m *MemoryLedger) Reserve(ctx context.Context, r AdmissionRequest) (string, error) {
-	token := sha256.Sum256([]byte(r.MemberToken))
-	if subtle.ConstantTimeCompare(token[:], m.digest[:]) != 1 {
-		return "", Reject{401, "invalid_member_key"}
+func (m *MemoryLedger) Authenticate(ctx context.Context, value string) (AdmissionMember, error) {
+	if err := ctx.Err(); err != nil {
+		return AdmissionMember{}, err
 	}
+	token := sha256.Sum256([]byte(value))
+	if subtle.ConstantTimeCompare(token[:], m.digest[:]) != 1 {
+		return AdmissionMember{}, Reject{401, "invalid_member_key"}
+	}
+	return AdmissionMember{ID: "demo-member", ConcurrencyLimit: globalConcurrencyLimit}, nil
+}
+
+func (m *MemoryLedger) Reserve(ctx context.Context, r AdmissionRequest) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	member, err := m.Authenticate(ctx, r.MemberToken)
+	if err != nil {
 		return "", err
+	}
+	if member.ID != r.MemberID {
+		return "", Reject{401, "invalid_member_key"}
 	}
 	if r.Hold > m.budget-m.used {
 		return "", Reject{429, "member_budget_exhausted"}
