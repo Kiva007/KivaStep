@@ -180,6 +180,10 @@ func over(budget int64, amounts ...int64) bool {
 }
 
 func (l *ledger) reserve(ctx context.Context, r reservation) (string, error) {
+	return l.reserveMode(ctx, r, false)
+}
+
+func (l *ledger) reserveMode(ctx context.Context, r reservation, tracked bool) (string, error) {
 	if r.credits < 1 || r.credits > integerMax {
 		return "", errInput // gateway-prepared holds only
 	}
@@ -187,7 +191,7 @@ func (l *ledger) reserve(ctx context.Context, r reservation) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = l.reserveIdentified(ctx, r, id, false)
+	_, err = l.reserveIdentifiedMode(ctx, r, id, false, tracked)
 	if err != nil {
 		return "", err
 	}
@@ -198,6 +202,10 @@ func (l *ledger) reserve(ctx context.Context, r reservation) (string, error) {
 // The synthetic RPC selects an existing UUID deterministically. A repeated
 // operation must never look like a fresh reservation after quota/Key changes.
 func (l *ledger) reserveIdentified(ctx context.Context, r reservation, id string, checkExisting bool) (string, error) {
+	return l.reserveIdentifiedMode(ctx, r, id, checkExisting, false)
+}
+
+func (l *ledger) reserveIdentifiedMode(ctx context.Context, r reservation, id string, checkExisting, tracked bool) (string, error) {
 	if r.credits < 1 || r.credits > integerMax {
 		return "", errInput
 	}
@@ -263,6 +271,14 @@ VALUES (?,?,?,?,?,'inflight',?,?,?,?,?)`
 		l.now().UTC().Format("2006-01-02T15:04:05-07:00"), tokenHash[:8], keyID, client, reasoning); err != nil {
 		return "", err
 	}
+	if tracked {
+		if _, err := tx.ExecContext(ctx, createDispatchTable); err != nil {
+			return "", err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO go_dispatch(request_id,phase) VALUES (?,?)", id, dispatchReserved); err != nil {
+			return "", err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
@@ -305,6 +321,13 @@ func (l *ledger) finish(ctx context.Context, requestID string, f final) (bool, e
 	if err != nil || status != "inflight" {
 		return false, err
 	}
+	phase, err := readDispatchPhase(ctx, tx, requestID)
+	if err != nil {
+		return false, err
+	}
+	if phase != "" && phase != dispatchSendIntent {
+		return false, errDispatchPhase
+	}
 	if f.status == "settled" && (f.consumed == nil || *f.consumed < 0 || *f.consumed > integerMax) {
 		f.status, f.consumed = "unknown", nil
 	}
@@ -335,6 +358,11 @@ WHERE id=? AND status='inflight'`
 	if err = writeFinalProbe(ctx, tx, requestID, f.probe); err != nil {
 		return false, err
 	}
+	if phase == dispatchSendIntent {
+		if err := finalizeDispatch(ctx, tx, requestID, phase); err != nil {
+			return false, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return false, err
 	}
@@ -342,7 +370,9 @@ WHERE id=? AND status='inflight'`
 }
 
 // recoverSynthetic reproduces only Python startup's inflight->unknown status
-// rewrite. Caller must establish exclusivity; this proof does not acquire a
+// rewrite. The existing dispatch phase remains durable: a later disposal can
+// release a tracked reserved row, but a send_intent remains ambiguous.
+// Caller must establish exclusivity; this proof does not acquire a
 // production owner lock, run schema migrations, or start auto-disposition.
 func (l *ledger) recoverSynthetic(ctx context.Context) error {
 	tx, err := l.db.BeginTx(ctx, nil)

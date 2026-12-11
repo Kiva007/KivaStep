@@ -28,6 +28,7 @@ const (
 
 type wireOpts struct {
 	preFails, postFails, partial, cancel, fraction, rollback bool
+	durable bool
 }
 
 type wireTrace struct {
@@ -105,6 +106,12 @@ func runProbeRoute(t *testing.T, path string, opts wireOpts) {
 		case r.Method == http.MethodGet && r.URL.Path == probe.UsagePath:
 			i := gets.Add(1)
 			trace.add(fmt.Sprintf("GET%d",i))
+			if opts.durable && i == 1 {
+				phase, err := readDispatchPhase(ctx, l.db, messageRowID)
+				if err != nil || phase != dispatchReserved {
+					t.Errorf("pre-probe did not see committed reservation: %s / %v", phase, err)
+				}
+			}
 			if i == 1 && opts.preFails || i == 2 && opts.postFails {
 				w.WriteHeader(503)
 				return
@@ -128,6 +135,12 @@ func runProbeRoute(t *testing.T, path string, opts wireOpts) {
 		case r.Method == http.MethodPost && r.URL.Path == path:
 			trace.add("POST")
 			posts.Add(1)
+			if opts.durable {
+				phase, err := readDispatchPhase(ctx, l.db, messageRowID)
+				if err != nil || phase != dispatchSendIntent {
+					t.Errorf("model POST preceded durable intent: %s / %v", phase, err)
+				}
+			}
 			if _, err := io.Copy(io.Discard,r.Body); err != nil {
 				t.Error(err)
 				return
@@ -157,7 +170,7 @@ func runProbeRoute(t *testing.T, path string, opts wireOpts) {
 	up, err := chat.NewLocalTransport(chat.LocalTransportConfig{Authority: address, MockKey: wireKey,
 		TLS: tlsConfig, FirstEvent: 2*time.Second, Idle: 2*time.Second, Connect: 2*time.Second})
 	if err != nil { t.Fatal(err) }
-	a := &probeRouteAdmission{state:l,client:probeClient,mockKey:wireKey}
+	a := &probeRouteAdmission{state:l,client:probeClient,mockKey:wireKey,durableDispatch:opts.durable}
 	var handler http.Handler = &chat.Handler{Transport:up,Ledger:a}
 	wantDebit := int64(394)
 	if path == messagePath {
@@ -171,6 +184,12 @@ func runProbeRoute(t *testing.T, path string, opts wireOpts) {
 			terminals.Add(1)
 			trace.add("TERMINAL")
 			row := readWireRow(t,l)
+			if opts.durable {
+				phase, err := readDispatchPhase(ctx, l.db, messageRowID)
+				if err != nil || phase != dispatchFinalized {
+					t.Errorf("terminal preceded finalized intent: %s / %v", phase, err)
+				}
+			}
 			if row.state != "settled" || !row.debit.Valid || row.debit.Int64 != wantDebit ||
 				(!opts.preFails && (!row.delta.Valid || row.delta.Int64 != 17)) {
 				t.Errorf("terminal preceded visible evidence and exact frame debit: %+v",row)
@@ -228,6 +247,17 @@ func runProbeRoute(t *testing.T, path string, opts wireOpts) {
 			terminals.Load() != 0 || gets.Load() != 2 || trace.inspect() != "GET1 POST GET2" {
 			t.Fatalf("probe failure left partial commit or terminal: %+v %s",row,trace.inspect())
 		}
+		if opts.durable {
+			phase, err := readDispatchPhase(ctx, l.db, messageRowID)
+			if err != nil || phase != dispatchSendIntent {
+				t.Fatalf("partial transaction changed intent: %s / %v", phase, err)
+			}
+			if err := l.recoverSynthetic(ctx); err != nil { t.Fatal(err) }
+			out, err := l.applyDisposal(ctx, messageRowID)
+			if err != nil || out.state != disposalReview || out.reason != "dispatch_outcome_unknown" {
+				t.Fatalf("ambiguous request released after recovery: %+v / %v", out, err)
+			}
+		}
 	case opts.postFails || opts.fraction || opts.cancel:
 		wantStatus := "ok"
 		if opts.postFails { wantStatus = "usage_error" } else if opts.fraction { wantStatus = "unmeasurable" }
@@ -263,4 +293,12 @@ func TestSyntheticProbeRoutePostSurvivesClientCancel(t *testing.T) {
 
 func TestSyntheticProbeRouteAtomicRollback(t *testing.T) {
 	runProbeRoute(t,wireChat,wireOpts{rollback:true})
+}
+
+func TestSyntheticDispatchIntentAtModelBoundary(t *testing.T) {
+	t.Run("chat", func(t *testing.T) { runProbeRoute(t, wireChat, wireOpts{durable:true}) })
+	t.Run("messages", func(t *testing.T) { runProbeRoute(t, messagePath, wireOpts{durable:true}) })
+	t.Run("evidence_write_rolls_back_finish", func(t *testing.T) {
+		runProbeRoute(t, wireChat, wireOpts{durable:true, rollback:true})
+	})
 }

@@ -20,7 +20,8 @@ type probeRouteAdmission struct {
 	state *ledger
 	client *probe.Client
 	mockKey string
-	pending sync.Map // reserved ID -> probeEntry, even when the pre-GET failed
+	pending        sync.Map // reserved ID -> probeEntry, even when the pre-GET failed
+	durableDispatch bool     // selected only by the new isolated recovery fixtures
 }
 
 type probeEntry struct {
@@ -35,13 +36,26 @@ func (a *probeRouteAdmission) Authenticate(ctx context.Context, token string) (c
 }
 
 func (a *probeRouteAdmission) Reserve(ctx context.Context, r chat.AdmissionRequest) (string, error) {
-	id, err := (messagesAdmission{state: a.state}).Reserve(ctx, r)
+	id, err := a.state.reserveMode(ctx, reservation{
+		member: r.MemberID, token: r.MemberToken, model: r.Model, credits: r.Hold,
+	}, a.durableDispatch)
 	if err != nil {
-		return "", err
+		return "", messagesRejection(err)
 	}
 	// The durable hold is committed before network I/O. A failed pre probe
 	// is advisory and cannot cause us to replay or reject an admitted POST.
 	w := a.client.Start(ctx, a.mockKey)
+	if a.durableDispatch {
+		// Both handlers dispatch exactly once only after Reserve succeeds.
+		// There is no lookup/retry path on an ambiguous Arm commit.
+		permit, err := a.state.armDispatch(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if !permit.take(id) {
+			return "", errDispatchPhase
+		}
+	}
 	a.pending.Store(id, probeEntry{window: w})
 	return id, nil
 }
