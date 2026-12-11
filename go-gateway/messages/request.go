@@ -31,10 +31,11 @@ func messagesPrice(model string) (tariff, bool) {
 }
 
 type prepared struct {
-	model string
-	body  []byte
-	hold  int64
-	price tariff
+	model  string
+	body   []byte
+	hold   int64
+	price  tariff
+	stream bool
 }
 
 var functionName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -85,10 +86,10 @@ func mediaOutOfScope(blocks []json.RawMessage, nested bool) string {
 	return ""
 }
 
-// prepareStreaming uses the native Messages request object as both the byte
+// prepareRequest uses the native Messages request object as both the byte
 // meter and the upstream body. Do not add Chat's stream_options/default
 // max_tokens or reinterpret unrecognized extension values.
-func prepareStreaming(raw []byte, caps map[string]int64) (prepared, chat.Reject) {
+func prepareRequest(raw []byte, caps map[string]int64, allowNonstream bool) (prepared, chat.Reject) {
 	body, err := chat.CanonicalPythonObject(raw)
 	if err != nil {
 		return prepared{}, chat.Reject{Status: 400, Code: "invalid_json"}
@@ -164,10 +165,11 @@ func prepareStreaming(raw []byte, caps map[string]int64) (prepared, chat.Reject)
 	if reason := mediaOutOfScope(systemBlocks, true); reason != "" {
 		return prepared{}, chat.Reject{Status: 400, Code: reason}
 	}
-	if !bytes.Equal(stream, []byte("true")) {
+	streamed := bytes.Equal(stream, []byte("true"))
+	if !streamed && !allowNonstream {
 		return prepared{}, chat.Reject{Status: 400, Code: "nonstream_outside_demo_scope"}
 	}
 	input := int64(len(body)) + 64 + 16*int64(len(messages)+toolCount)
 	hold := min(maxHoldCredits, max(1, (input*price.input+n*price.output+99)/100))
-	return prepared{model: model, body: body, hold: hold, price: price}, chat.Reject{}
+	return prepared{model: model, body: body, hold: hold, price: price, stream: streamed}, chat.Reject{}
 }
