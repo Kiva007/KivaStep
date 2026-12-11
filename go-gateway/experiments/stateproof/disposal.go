@@ -14,6 +14,7 @@ type disposalOutcome struct {
 	state, reason         string
 	credits               int64
 	input, output, cached *int64 // only a verified disconnect frame carries token evidence
+	finalizeReserved      bool   // never true for a legacy or possibly dispatched request
 }
 
 const (
@@ -77,6 +78,11 @@ WHERE id=? AND status='unknown'`, id)
 		return disposalOutcome{}, errDisposedRowCount
 	}
 
+	if out.finalizeReserved {
+		if err := finalizeDispatch(ctx, t, id, dispatchReserved); err != nil {
+			return disposalOutcome{}, err
+		}
+	}
 	if out.cached != nil {
 		if _, err := t.ExecContext(ctx, "INSERT INTO request_cache VALUES (?,?)", id, *out.cached); err != nil {
 			return disposalOutcome{}, err
@@ -125,14 +131,32 @@ FROM requests r WHERE r.id=?`
 	review := func(reason string) (disposalOutcome, error) {
 		return disposalOutcome{state: disposalReview, reason: reason}, nil
 	}
+	phase, err := readDispatchPhase(ctx, q, id)
+	if err != nil {
+		return disposalOutcome{}, err
+	}
+	if phase == dispatchSendIntent {
+		// An acknowledged intent is not proof the provider saw the request.
+		// After a crash we cannot know which side of the POST it occurred on.
+		return review("dispatch_outcome_unknown")
+	}
 	if conflict || hasCache {
 		return review("conflicting_evidence")
+	}
+	if phase == dispatchReserved {
+		if usage || upstream.Valid || delta.Valid || probe.Valid || pre.Valid || post.Valid {
+			return review("reserved_with_provider_evidence")
+		}
+		return disposalOutcome{state: disposalReleased, reason: "dispatch_not_started", finalizeReserved: true}, nil
 	}
 
 	// Legacy counts usage rows, not all frames. An otherwise clear
 	// summary-only result can qualify for a no-usage release.
 	probeOK := probe.Valid && probe.String == "ok"
 	if !usage {
+		if phase == dispatchFinalized && !delta.Valid {
+			return review("dispatched_without_charge_evidence")
+		}
 		if !delta.Valid && (probe.Valid || pre.Valid || post.Valid || !why.Valid || why.String == "") {
 			// A typed failed/fractional measurement is not an absent probe, and
 			// startup recovery can create an all-empty unknown with no reason.
