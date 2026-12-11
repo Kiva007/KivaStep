@@ -62,7 +62,7 @@ func (t *LocalTransport) completeChat(ctx context.Context, model string, body []
 	defer s.close()
 	out.Result.HeadersMS = elapsed(at)
 	out.Result.UpstreamStatus = s.resp.StatusCode
-	out.Result.UpstreamID = nonstreamSafeID(s.resp.Header.Get("X-Request-Id"), t.key)
+	out.Result.UpstreamID = safeProviderID(s.resp.Header.Get("X-Request-Id"), t.key)
 
 	if status := s.resp.StatusCode; status < 200 || status >= 300 {
 		// Once an explicit rejection is known, even a missing error body
@@ -111,10 +111,10 @@ func (t *LocalTransport) completeChat(ctx context.Context, model string, body []
 		out.Result.Reason, out.Result.FirstIssue = "usage_conflict", "error_event"
 		return out, nil
 	}
-	if id := nonstreamSafeID(stringValue(reply["id"]), t.key); id != "" {
+	if id := safeProviderID(stringValue(reply["id"]), t.key); id != "" {
 		out.Result.UpstreamID = id
 	}
-	out.Result.ActualModel = nonstreamSafeID(stringValue(reply["model"]), t.key)
+	out.Result.ActualModel = safeProviderID(stringValue(reply["model"]), t.key)
 	if null(reply["usage"]) {
 		return out, nil
 	}
@@ -133,7 +133,7 @@ func (t *LocalTransport) completeChat(ctx context.Context, model string, body []
 	return out, nil
 }
 
-func nonstreamSafeID(s, key string) string {
+func safeProviderID(s, key string) string {
 	if !safeID.MatchString(s) || (key != "" && strings.Contains(s, key)) {
 		return ""
 	}

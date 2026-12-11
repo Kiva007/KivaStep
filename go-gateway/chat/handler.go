@@ -363,7 +363,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		res.SawDone, res.LatencyMS = o.done, *elapsed(start)
 		res.Frames, res.UsageFrames, res.ZeroPlaceholders = o.frames, o.usageFrames, o.zeroPlaceholders
 		res.FirstIssue, res.ActualModel = o.firstIssue, o.model
-		res.UpstreamID = o.responseID
+		if o.responseID != "" {
+			res.UpstreamID = safeProviderID(o.responseID, h.Transport.key)
+		}
 		if res.UpstreamID == "" {
 			res.UpstreamID = o.headerID
 		}
@@ -406,9 +408,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.close()
-	if got := s.resp.Header.Get("X-Request-Id"); safeID.MatchString(got) {
-		o.headerID = got
-	}
+	o.headerID = safeProviderID(s.resp.Header.Get("X-Request-Id"), h.Transport.key)
 	res.HeadersMS, res.UpstreamStatus = elapsed(start), s.resp.StatusCode
 	if s.resp.StatusCode >= 300 {
 		raw := s.errorBody(maxReply)
