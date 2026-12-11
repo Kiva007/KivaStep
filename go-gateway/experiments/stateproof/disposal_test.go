@@ -47,8 +47,9 @@ func seedDisposalTimeout(t *testing.T, l *ledger, frames bool, latency *int64, c
 	var rows []frameEvidence
 	if frames {
 		in, out, cache := int64(90), int64(1), int64(0)
+		atMS := instant(disposalFixtureStart).UnixMilli()
 		rows = []frameEvidence{{
-			frameNo: 1, kind: "usage", input: &in, output: &out, cached: &cache, conflict: conflict,
+			frameNo: 1, kind: "usage", input: &in, output: &out, cached: &cache, conflict: conflict, observedAtMS: &atMS,
 		}}
 	}
 	// Even zero usage rows may have a separately recorded summary.
