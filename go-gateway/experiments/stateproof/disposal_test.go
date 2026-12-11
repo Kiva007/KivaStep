@@ -203,7 +203,7 @@ func TestSyntheticDisposalNoUsageReleaseAndAudit(t *testing.T) {
 		{"ok_zero", disposalReleased},
 		{"zero_untrusted", disposalReview},
 		{"identified", disposalReview},
-		{"positive", disposalReview},
+		{"positive", disposalSettled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, _ := fixture(t)
@@ -242,6 +242,11 @@ func TestSyntheticDisposalNoUsageReleaseAndAudit(t *testing.T) {
 					t.Fatalf("repeat release=%+v err=%v", again, err)
 				}
 				assertDisposalDB(t, l, "released", 0, "release", 1)
+			} else if tc.want == disposalSettled {
+				if got.credits != 127 || got.reason != "no_usage_probe" {
+					t.Fatalf("unexpected probe settlement: %+v", got)
+				}
+				assertDisposalDB(t, l, "settled", 127, "auto_settle", 1)
 			} else {
 				assertDisposalDB(t, l, "unknown", 0, "release", 0)
 			}
@@ -268,4 +273,201 @@ WHEN NEW.action='auto_settle' BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
 		t.Fatal("expected injected audit write failure")
 	}
 	assertDisposalDB(t, l, "unknown", 0, "auto_settle", 0)
+}
+
+func TestSyntheticDisposalNoUsageAttribution(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, reason string
+	}{
+		{"other_credits_context_only", disposalSettled, "no_usage_probe"},
+		{"shared_pair_written_after_preview", disposalReview, "shared_probe_snapshots"},
+		{"missing_pair_cannot_dedupe", disposalReview, "no_usage_window_incomplete"},
+		{"typed_unmeasurable_is_not_zero", disposalReview, "no_usage_attribution_unknown"},
+		{"failed_post_is_not_absent", disposalReview, "no_usage_attribution_unknown"},
+		{"recovered_crash_is_not_proven_unspent", disposalReview, "no_usage_attribution_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _ := fixture(t)
+			ctx := context.Background()
+			probe := validDisposalProbe()
+			switch tc.name {
+			case "other_credits_context_only":
+				other := float64(909)
+				probe.otherCredits = &other
+			case "missing_pair_cannot_dedupe":
+				probe.postRemaining = nil
+			case "typed_unmeasurable_is_not_zero", "failed_post_is_not_absent":
+				status := "unmeasurable"
+				if tc.name == "failed_post_is_not_absent" {
+					status = "usage_error"
+				}
+				probe.status, probe.delta, probe.postRemaining = &status, nil, nil
+			}
+			if tc.name == "recovered_crash_is_not_proven_unspent" {
+				l.now = func() time.Time { return instant(disposalFixtureStart) }
+				l.newID = func() (string, error) { return timeoutFixtureID, nil }
+				if _, err := l.reserve(ctx, rsv("member-a", "ksm_fixture_b", 20)); err != nil {
+					t.Fatal(err)
+				}
+				// The startup status rewrite alone cannot tell whether the
+				// process died before sending or after an unobserved POST.
+				if err := l.recoverSynthetic(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				seedDisposalTimeout(t, l, false, nil, nil, probe)
+			}
+			if tc.name == "shared_pair_written_after_preview" {
+				seedDisposalTarget(t, l, competingFixtureID, disposalFixturePrior, final{status: "unknown"})
+				before, err := l.previewDisposal(ctx, timeoutFixtureID)
+				if err != nil || before.state != disposalSettled {
+					t.Fatalf("preview=%+v err=%v", before, err)
+				}
+				if err := l.replaceProbe(ctx, competingFixtureID, probe); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := l.applyDisposal(ctx, timeoutFixtureID)
+			if err != nil || got.state != tc.state || got.reason != tc.reason {
+				t.Fatalf("disposition=%+v err=%v; want %s %s", got, err, tc.state, tc.reason)
+			}
+			if tc.state == disposalSettled {
+				if again, err := l.applyDisposal(ctx, timeoutFixtureID); err != nil || again.state != disposalUnchanged {
+					t.Fatalf("repeat=%+v err=%v", again, err)
+				}
+				assertDisposalDB(t, l, "settled", 127, "auto_settle", 1)
+			} else {
+				assertDisposalDB(t, l, "unknown", 0, "auto_settle", 0)
+				assertDisposalDB(t, l, "unknown", 0, "release", 0)
+			}
+		})
+	}
+}
+
+func seedDisposalDisconnect(t *testing.T, l *ledger, input, output, cache, delta int64, conflict *string, complete bool) {
+	t.Helper()
+	ctx := context.Background()
+	reason, ok := "client_disconnect", "ok"
+	seedDisposalTarget(t, l, timeoutFixtureID, disposalFixtureStart, final{status: "unknown", reason: &reason})
+	at := instant(disposalFixtureStart).UnixMilli()
+	earlier, noCache := int64(1), int64(0)
+	frames := []frameEvidence{
+		{frameNo: 1, kind: "usage", input: &earlier, output: &earlier, cached: &noCache, observedAtMS: &at},
+		{frameNo: 2, kind: "usage", input: &input, output: &output, cached: &cache, conflict: conflict, observedAtMS: &at},
+	}
+	if !complete {
+		frames[1].cached = nil
+	}
+	if err := l.appendObservedFrames(ctx, timeoutFixtureID, frames, evidenceSummary{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.replaceProbe(ctx, timeoutFixtureID, probeSnapshot{delta: &delta, status: &ok}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyntheticDisposalDisconnectFlatPriceAndTolerance(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		input, output, cache, delta, wantCredits int64
+		conflict, incomplete bool
+	}{
+		{"floor_tolerance_inclusive_and_ceiling", 10, 4, 3, 1132, 132, false, false},
+		{"floor_tolerance_one_past", 10, 4, 3, 1133, 0, false, false},
+		{"fraction_tolerance_lower_inclusive", 1000000, 0, 0, 6986000, 7000000, false, false},
+		{"fraction_tolerance_one_past", 1000000, 0, 0, 6985999, 0, false, false},
+		{"missing_last_cache_not_fallback_to_old_frame", 10, 4, 3, 132, 0, false, true},
+		{"conflicting_frame", 10, 4, 3, 132, 0, true, false},
+		{"cache_over_input", 10, 4, 11, 132, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _ := fixture(t)
+			ctx := context.Background()
+			var conflict *string
+			if tc.conflict {
+				code := "usage_rollback"
+				conflict = &code
+			}
+			seedDisposalDisconnect(t, l, tc.input, tc.output, tc.cache, tc.delta, conflict, !tc.incomplete)
+			got, err := l.applyDisposal(ctx, timeoutFixtureID)
+			if tc.wantCredits == 0 {
+				if err != nil || got.state != disposalReview {
+					t.Fatalf("disposition=%+v err=%v; want review", got, err)
+				}
+				assertDisposalDB(t, l, "unknown", 0, "auto_settle", 0)
+				return
+			}
+			if err != nil || got.state != disposalSettled || got.credits != tc.wantCredits {
+				t.Fatalf("disposition=%+v err=%v; want %d", got, err, tc.wantCredits)
+			}
+			if again, err := l.applyDisposal(ctx, timeoutFixtureID); err != nil || again.state != disposalUnchanged {
+				t.Fatalf("repeat=%+v err=%v", again, err)
+			}
+			var consumed, in, out, cache int64
+			var credits float64
+			var audits int
+			err = l.db.QueryRowContext(ctx, `SELECT r.consumed,r.credits,r.prompt_tokens,r.completion_tokens,c.cached_input_tokens,
+(SELECT count(*) FROM audit WHERE action='auto_settle') FROM requests r
+JOIN request_cache c ON c.request_id=r.id WHERE r.id=?`, timeoutFixtureID).Scan(&consumed, &credits, &in, &out, &cache, &audits)
+			if err != nil || consumed != tc.wantCredits || credits != float64(tc.wantCredits) ||
+				in != tc.input || out != tc.output || cache != tc.cache || audits != 1 {
+				t.Fatalf("disconnect DB: consumed=%d credits=%v in=%d out=%d cache=%d audit=%d err=%v", consumed, credits, in, out, cache, audits, err)
+			}
+		})
+	}
+}
+
+func TestSyntheticDisposalRunOnceBoundedAndResume(t *testing.T) {
+	l, _ := fixture(t)
+	ctx := context.Background()
+	unknownID := "go-disposal-reviewed-first"
+	reason, provider := "upstream_timeout", "fixture-request"
+	seedDisposalTarget(t, l, unknownID, disposalFixturePrior, final{status: "unknown", reason: &reason, upstreamID: &provider})
+	seedDisposalTimeout(t, l, false, nil, nil, validDisposalProbe())
+	seedDisposalTarget(t, l, competingFixtureID, disposalFixtureEnd, final{status: "unknown", reason: &reason})
+	if _, err := l.runDisposalBatch(ctx, 0, maxDisposalBatch+1); err == nil {
+		t.Fatal("oversized batch accepted")
+	}
+	page, err := l.runDisposalBatch(ctx, 0, 1)
+	if err != nil || page.lastRowID <= 0 || page.scanned != 1 || page.review != 1 {
+		t.Fatalf("first page=%+v err=%v", page, err)
+	}
+	first := page.lastRowID
+	conn, err := l.db.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.exec(ctx, `CREATE TRIGGER fixture_denies_release BEFORE INSERT ON audit
+WHEN NEW.action='release' BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+	conn.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err = l.runDisposalBatch(ctx, first, 2)
+	if err == nil || page.lastRowID <= first || page.scanned != 1 || page.settled != 1 || page.released != 0 {
+		t.Fatalf("partial page=%+v err=%v", page, err)
+	}
+	assertDisposalDB(t, l, "settled", 127, "auto_settle", 1)
+	conn, err = l.db.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.exec(ctx, `DROP TRIGGER fixture_denies_release`)
+	conn.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err = l.runDisposalBatch(ctx, page.lastRowID, 2)
+	if err != nil || page.scanned != 1 || page.released != 1 || page.settled != 0 {
+		t.Fatalf("resumed page=%+v err=%v", page, err)
+	}
+	page, err = l.runDisposalBatch(ctx, 0, 3)
+	if err != nil || page.scanned != 1 || page.review != 1 || page.settled != 0 || page.released != 0 {
+		t.Fatalf("next run=%+v err=%v", page, err)
+	}
+	var releases int
+	err = l.db.QueryRowContext(ctx, "SELECT count(*) FROM audit WHERE action='release'").Scan(&releases)
+	if err != nil || releases != 1 {
+		t.Fatalf("release count=%d err=%v", releases, err)
+	}
 }

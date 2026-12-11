@@ -11,8 +11,9 @@ import (
 // disposalOutcome is an experiment result, not an organization billing
 // policy. In a preview, "settled"/"released" is only a proposed transition.
 type disposalOutcome struct {
-	state, reason string
-	credits       int64
+	state, reason         string
+	credits               int64
+	input, output, cached *int64 // only a verified disconnect frame carries token evidence
 }
 
 const (
@@ -55,8 +56,8 @@ func (l *ledger) applyDisposal(ctx context.Context, id string) (disposalOutcome,
 	switch out.state {
 	case disposalSettled:
 		result, err = t.ExecContext(ctx, `UPDATE requests SET status='settled',
-consumed=?,credits=?,prompt_tokens=NULL,completion_tokens=NULL WHERE id=? AND status='unknown'`,
-			out.credits, float64(out.credits), id)
+consumed=?,credits=?,prompt_tokens=?,completion_tokens=? WHERE id=? AND status='unknown'`,
+			out.credits, float64(out.credits), out.input, out.output, id)
 		auditAction = "auto_settle"
 	case disposalReleased:
 		result, err = t.ExecContext(ctx, `UPDATE requests SET status='released',consumed=NULL
@@ -74,6 +75,12 @@ WHERE id=? AND status='unknown'`, id)
 	}
 	if n != 1 {
 		return disposalOutcome{}, errDisposedRowCount
+	}
+
+	if out.cached != nil {
+		if _, err := t.ExecContext(ctx, "INSERT INTO request_cache VALUES (?,?)", id, *out.cached); err != nil {
+			return disposalOutcome{}, err
+		}
 	}
 
 	// Legacy audits releases. "auto_settle" is additional in this experiment.
@@ -126,6 +133,12 @@ FROM requests r WHERE r.id=?`
 	// summary-only result can qualify for a no-usage release.
 	probeOK := probe.Valid && probe.String == "ok"
 	if !usage {
+		if !delta.Valid && (probe.Valid || pre.Valid || post.Valid || !why.Valid || why.String == "") {
+			// A typed failed/fractional measurement is not an absent probe, and
+			// startup recovery can create an all-empty unknown with no reason.
+			// Neither proves the upstream did not charge.
+			return review("no_usage_attribution_unknown")
+		}
 		if !upstream.Valid && (!delta.Valid || (probeOK && delta.Int64 == 0)) {
 			if pre.Valid && post.Valid && (pre.Int64 < 0 || post.Int64 != pre.Int64) {
 				return review("contradictory_no_usage_snapshots")
@@ -136,9 +149,46 @@ FROM requests r WHERE r.id=?`
 			}
 			return disposalOutcome{state: disposalReleased, reason: reason}, nil
 		}
-		// The d4e1ba16 no-usage/positive branch uses distinct rules.
-		// This slice intentionally does not infer a debit for it.
+		if probeOK && delta.Valid && delta.Int64 > 0 && delta.Int64 <= integerMax {
+			// Like the deployed branch, we do not subtract or veto on
+			// other_credits and do not require an upstream identifier.
+			// Deliberately require a complete matching snapshot pair to make
+			// the duplicate-window check meaningful in this synthetic proof.
+			if !pre.Valid || !post.Valid || post.Int64 < 0 || pre.Int64 < post.Int64 ||
+				pre.Int64-post.Int64 != delta.Int64 {
+				return review("no_usage_window_incomplete")
+			}
+			var shared bool
+			if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM requests WHERE id<>? AND probe_pre_remaining=? AND probe_post_remaining=?)",
+				id, pre.Int64, post.Int64).Scan(&shared); err != nil {
+				return disposalOutcome{}, err
+			}
+			if shared {
+				return review("shared_probe_snapshots")
+			}
+			return disposalOutcome{state: disposalSettled, reason: "no_usage_probe", credits: delta.Int64}, nil
+		}
 		return review("no_usage_inconclusive")
+	}
+
+	if model == "step-5" && why.String == "client_disconnect" {
+		if !probeOK || !delta.Valid || delta.Int64 < 0 || delta.Int64 > integerMax ||
+			!in.Valid || !out.Valid || !cached.Valid {
+			return review("disconnect_evidence_incomplete")
+		}
+		price, ok := disconnectFramePrice(in.Int64, out.Int64, cached.Int64)
+		if !ok {
+			return review("disconnect_frame_unpriced")
+		}
+		difference := delta.Int64 - price
+		if difference < 0 {
+			difference = -difference
+		}
+		if difference > max(1000, price/500) {
+			return review("disconnect_probe_disagrees")
+		}
+		return disposalOutcome{state: disposalSettled, reason: "disconnect_frame_probe_agree", credits: price,
+			input: &in.Int64, output: &out.Int64, cached: &cached.Int64}, nil
 	}
 
 	if model != "step-5" || why.String != "upstream_timeout" || !probeOK ||
@@ -183,4 +233,85 @@ CAST(ROUND(unixepoch(at,'subsec')*1000.0) AS INTEGER) BETWEEN ? AND ?))`
 		return review("competing_or_unparseable_start")
 	}
 	return disposalOutcome{state: disposalSettled, reason: "exclusive_timeout_probe", credits: delta.Int64}, nil
+}
+
+func disconnectFramePrice(input, output, cached int64) (int64, bool) {
+	if input < 0 || input > integerMax || output < 0 || output > integerMax ||
+		cached < 0 || cached > input {
+		return 0, false
+	}
+	// Flat Step-5 price in tenths, then ceil exactly once. Bounded input
+	// prevents overflow; zero-price cannot corroborate a real charge.
+	tenths := (input-cached)*70 + cached*7 + output*200
+	price := (tenths + 9) / 10
+	return price, price > 0 && price <= integerMax
+}
+
+const maxDisposalBatch = 200
+
+type disposalBatch struct {
+	lastRowID                                     int64
+	scanned, settled, released, review, unchanged int
+}
+
+// runDisposalBatch is a synthetic run-once page, not a scheduler or a
+// production backup protocol. Close the selection connection before taking
+// write locks; the page is advisory and apply rechecks every row under lock.
+// Pass lastRowID between pages so older review rows do not starve later rows.
+// A failed row does not advance the cursor; earlier commits are not replayed.
+func (l *ledger) runDisposalBatch(ctx context.Context, afterRowID int64, limit int) (disposalBatch, error) {
+	out := disposalBatch{lastRowID: afterRowID}
+	if afterRowID < 0 || limit < 1 || limit > maxDisposalBatch {
+		return out, errInput
+	}
+	ids, err := l.disposalPage(ctx, afterRowID, limit)
+	if err != nil {
+		return out, err
+	}
+	for _, c := range ids {
+		result, err := l.applyDisposal(ctx, c.id)
+		if err != nil {
+			return out, err
+		}
+		out.lastRowID = c.rowID
+		out.scanned++
+		switch result.state {
+		case disposalSettled:
+			out.settled++
+		case disposalReleased:
+			out.released++
+		case disposalReview:
+			out.review++
+		default:
+			out.unchanged++
+		}
+	}
+	return out, nil
+}
+
+type disposalCandidate struct {
+	rowID int64
+	id    string
+}
+
+func (l *ledger) disposalPage(ctx context.Context, afterRowID int64, limit int) ([]disposalCandidate, error) {
+	conn, err := l.db.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.close()
+	rows, err := conn.conn.QueryContext(ctx, "SELECT rowid,id FROM requests WHERE status='unknown' AND rowid>? ORDER BY rowid LIMIT ?", afterRowID, limit)
+	if err != nil {
+		return nil, sqliteErr(err)
+	}
+	defer rows.Close()
+	ids := make([]disposalCandidate, 0, limit)
+	for rows.Next() {
+		var c disposalCandidate
+		if err := rows.Scan(&c.rowID, &c.id); err != nil {
+			return nil, sqliteErr(err)
+		}
+		ids = append(ids, c)
+	}
+	return ids, sqliteErr(rows.Err())
 }
