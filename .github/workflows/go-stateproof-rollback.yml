@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: 0a9b52a272170a92c8f580247bce1e8893d34052
+      REVIEWED_SHA: 591f1a76f6c805780f19854e908b4eb21e2d46dc
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -143,6 +143,16 @@ jobs:
               "TestPythonChatHoldOutputLimitsAndMalformedJSON",
               "TestSlotsCombinedCapsAndIdempotentRelease",
               "TestSlotsConcurrentAcquisition",
+              "TestSyntheticProbeRouteSettlement",
+              "TestSyntheticProbeRouteAdvisoryFailures",
+              "TestSyntheticProbeRoutePostSurvivesClientCancel",
+              "TestSyntheticProbeRouteAtomicRollback",
+              "TestSyntheticMessagesNonstreamSQLiteFinishBeforeReply",
+              "TestMessagesNonstreamRouteWholeResponse",
+              "TestTTSFullChargeBeforeAudioAndSlotReleased",
+              "TestTTSAdmissionRejectsWithoutReservationOrPOST",
+              "TestTTSUpstreamFailuresAreNotRetriedOrExposed",
+              "TestTTSLocalClientCannotUseProductionOrUntrustedTLS",
               "TestQuotaProbeExactEvidence",
               "TestQuotaProbeStrictNestedSchema",
               "TestQuotaProbeVerifiedLoopbackAndNoRedirect",
