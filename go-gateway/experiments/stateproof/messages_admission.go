@@ -11,7 +11,7 @@ import (
 
 var errMessagesNotInflight = errors.New("synthetic Messages reservation no longer inflight")
 
-// messagesAdmission connects the streaming fixture to the same marked,
+// messagesAdmission connects the Messages fixture to the same marked,
 // temporary SQLite accounting authority as Chat. It does not start probes,
 // retrieve provider credentials, or open an unmarked database.
 type messagesAdmission struct{ state *ledger }
@@ -73,11 +73,16 @@ func messagesFinal(result messages.Result) (final, error) {
 	if !reasonPattern.MatchString(result.Reason) {
 		return final{}, errInput
 	}
-	f := final{status: result.Status, latencyMS: &result.LatencyMS, ttftMS: result.FirstFrameMS,
+	ttft := result.FirstFrameMS
+	if result.Nonstream && result.Status != "released" {
+		ttft = &result.LatencyMS // like the Python whole-response measurement
+	}
+	complete := result.SawStop && !result.Nonstream || result.WholeResponse && result.Nonstream
+	f := final{status: result.Status, latencyMS: &result.LatencyMS, ttftMS: ttft,
 		reason: &result.Reason, upstreamID: &result.UpstreamID}
 	switch result.Status {
 	case "settled":
-		if !result.SawStop || result.Reason != "message_stop_usage" ||
+		if !complete || result.Reason != "message_stop_usage" ||
 			result.Usage == nil || result.Consumed == nil || result.CreditHundredths == nil {
 			return final{}, errInput
 		}
@@ -96,7 +101,7 @@ func messagesFinal(result messages.Result) (final, error) {
 			return final{}, errInput
 		}
 		if u := result.Usage; u != nil {
-			if !result.SawStop || result.Reason != "cache_creation_unpriced" {
+			if !complete || result.Reason != "cache_creation_unpriced" {
 				return final{}, errInput
 			}
 			input := u.UncachedInput

@@ -43,21 +43,24 @@ type Result struct {
 	UpstreamStatus   int
 	LatencyMS        int64
 	FirstFrameMS     *int64
-	SawStop          bool
+	SawStop          bool // native SSE message_stop was received
+	Nonstream        bool
+	WholeResponse    bool // a complete non-stream JSON object was received
 	Diagnostic       *Diagnostic
 	Usage            *Usage
 	Consumed         *int64
 	CreditHundredths *int64
 }
 
-// Handler is an isolated streaming route. Its transport accepts only
+// Handler is an isolated Messages route. Its transport accepts only
 // verified TLS loopback fixtures; it cannot make a provider request.
 type Handler struct {
-	Transport    *chat.LocalTransport
-	Ledger       Admission
-	Slots        *chat.Slots // share across routes when mounted in one gateway
-	OutputLimits map[string]int64
-	localSlots   chat.Slots
+	Transport       *chat.LocalTransport
+	Ledger          Admission
+	Slots           *chat.Slots // share across routes when mounted in one gateway
+	OutputLimits    map[string]int64
+	EnableNonstream bool // isolated opt-in; existing stream-only users are unchanged
+	localSlots      chat.Slots
 }
 
 func memberToken(h http.Header) (string, chat.Reject) {
@@ -183,7 +186,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectNoRead(w, r, rejection)
 		return
 	}
-	p, rejection := prepareStreaming(raw, h.OutputLimits)
+	p, rejection := prepareRequest(raw, h.OutputLimits, h.EnableNonstream)
 	if rejection.Status != 0 {
 		writeError(w, rejection.Status, rejection.Code)
 		return
@@ -202,7 +205,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Request-Id", rid)
 	o := NewObserver(p.model)
-	result := Result{Status: "unknown", Model: p.model}
+	result := Result{Status: "unknown", Model: p.model, Nonstream: !p.stream}
 	finished := false
 	finish := func(complete bool, reason string) error {
 		if finished {
@@ -227,6 +230,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case o.Invalid():
 				result.Reason = "message_invalid"
+			case !p.stream:
+				result.Reason = "complete_no_usage"
 			case result.SawStop:
 				result.Reason = "message_stop_no_usage"
 			case result.FirstFrameMS != nil:
@@ -235,7 +240,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				result.Reason = "no_frames_no_usage"
 			}
 		}
-		if result.Status == "unknown" && result.Usage == nil {
+		if p.stream && result.Status == "unknown" && result.Usage == nil {
 			diag := o.Diagnostic()
 			if diag.Reason != nil {
 				result.Diagnostic = &diag
@@ -246,6 +251,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return h.Ledger.FinalizeMessages(ctx, rid, result)
 	}
 	defer func() { _ = finish(false, "") }()
+
+	if !p.stream {
+		h.serveNonstream(w, r, p.body, o, &result, finish)
+		return
+	}
 
 	status, headers, reader, err := h.Transport.OpenMessages(r.Context(), p.body)
 	if err != nil {

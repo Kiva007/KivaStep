@@ -396,7 +396,7 @@ func TestMessagesRouteCanonicalHoldDoesNotMutateClientCaps(t *testing.T) {
 		{"fixed_exponent_and_large_integer", strings.TrimSuffix(requestBody, "}") + `,"fixture_num":1e-7,"fixture_int":9007199254740993}`, `"fixture_int":9007199254740993,"fixture_num":1e-07`, `"stream_options"`, 7, 1724},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, rejection := prepareStreaming([]byte(tc.body), map[string]int64{model: tc.cap})
+			p, rejection := prepareRequest([]byte(tc.body), map[string]int64{model: tc.cap}, false)
 			if rejection.Status != 0 || p.hold != tc.hold || !strings.Contains(string(p.body), tc.wantedWire) ||
 				strings.Contains(string(p.body), tc.unwantedWire) {
 				t.Fatalf("hold or wire mismatch: got %d, %q, %+v", p.hold, p.body, rejection)
