@@ -92,15 +92,16 @@ type heldState struct {
 
 type finishMessage struct {
 	leaseMessage
-	Status   string   `json:"status"`
-	Consumed *int64   `json:"consumed"`
-	Input    *int64   `json:"input_tokens"`
-	Output   *int64   `json:"output_tokens"`
-	Cached   *int64   `json:"cached_tokens"`
-	Credits  *float64 `json:"display_credits"`
-	Latency  *int64   `json:"latency_ms"`
-	TTFT     *int64   `json:"ttft_ms"`
-	Reason   *string  `json:"reason"`
+	Status     string   `json:"status"`
+	Consumed   *int64   `json:"consumed"`
+	Input      *int64   `json:"input_tokens"`
+	Output     *int64   `json:"output_tokens"`
+	Cached     *int64   `json:"cached_tokens"`
+	Credits    *float64 `json:"display_credits"`
+	Latency    *int64   `json:"latency_ms"`
+	TTFT       *int64   `json:"ttft_ms"`
+	Reason     *string  `json:"reason"`
+	UpstreamID *string  `json:"upstream_request_id,omitempty"`
 }
 
 type timingMessage struct {
@@ -380,11 +381,12 @@ func (s *stateRPC) dispatch(ctx context.Context, e stateEnvelope) (stateResponse
 		if _, err := s.byLease(ctx, in.leaseMessage); err != nil {
 			return r, false, err
 		}
-		if in.Reason != nil && !reasonPattern.MatchString(*in.Reason) {
+		if (in.Reason != nil && !reasonPattern.MatchString(*in.Reason)) ||
+			(in.UpstreamID != nil && !providerIDPattern.MatchString(*in.UpstreamID)) {
 			return r, false, errStateProtocol
 		}
 		applied, err := s.state.finish(ctx, in.ID, final{status: in.Status, consumed: in.Consumed, prompt: in.Input, completion: in.Output,
-			cached: in.Cached, credits: in.Credits, latencyMS: in.Latency, ttftMS: in.TTFT, reason: in.Reason})
+			cached: in.Cached, credits: in.Credits, latencyMS: in.Latency, ttftMS: in.TTFT, reason: in.Reason, upstreamID: in.UpstreamID})
 		return stateApplied(applied, err)
 	case "timing":
 		var in timingMessage

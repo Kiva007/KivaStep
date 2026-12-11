@@ -99,9 +99,12 @@ func TestSyntheticChatNonstreamRouteDurableFinalize(t *testing.T) {
 			var rows, hold int64
 			mustError(t, state.state.db.QueryRowContext(ctx, "SELECT count(*) FROM requests WHERE member_id='member-x'").Scan(&rows), nil)
 			var status, reason string
-			var consumed *int64
-			err = state.state.db.QueryRowContext(ctx, "SELECT reserved,consumed,status,settle_reason FROM requests WHERE id=?", id).Scan(&hold, &consumed, &status, &reason)
+			var consumed, latency, ttft *int64
+			err = state.state.db.QueryRowContext(ctx, "SELECT reserved,consumed,status,settle_reason,latency_ms,ttft_ms FROM requests WHERE id=?", id).Scan(&hold, &consumed, &status, &reason, &latency, &ttft)
 			mustError(t, err, nil)
+			if latency == nil || (status != "released" && (ttft == nil || *ttft != *latency)) {
+				t.Fatalf("nonstream timing not mapped: latency=%v ttft=%v", latency, ttft)
+			}
 			if rows != 1 || hold != 1374 || status != tc.disposition || reason != tc.reason ||
 				(status == "settled" && (consumed == nil || *consumed != 394)) || (status != "settled" && consumed != nil) {
 				t.Fatalf("wrong durable ledger: rows=%d hold=%d status=%q reason=%q debit=%v", rows, hold, status, reason, consumed)

@@ -78,6 +78,12 @@ func (a sliceAdmission) Finalize(ctx context.Context, id string, result chat.Res
 	}
 	f := finishMessage{leaseMessage: leaseMessage{ID: id, Lease: call.lease}, Status: result.Status,
 		Consumed: result.Consumed, Latency: &result.LatencyMS, TTFT: result.FirstEventMS, Reason: &result.Reason}
+	if result.TTFTMS != nil {
+		f.TTFT = result.TTFTMS
+	}
+	if result.UpstreamID != "" {
+		f.UpstreamID = &result.UpstreamID
+	}
 	if result.Usage != nil {
 		f.Input, f.Output, f.Cached = &result.Usage.Input, &result.Usage.Output, result.Usage.Cached
 	}
