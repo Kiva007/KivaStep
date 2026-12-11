@@ -208,11 +208,8 @@ func (l *ledger) appendObservedFrames(ctx context.Context, requestID string, row
 // consumption or proof of exclusive attribution. Keep Python's start-time
 // bounds, exact rowid cutoff and missing exclusion behavior for the probe.
 func (l *ledger) descriptiveWindow(ctx context.Context, start, end, excludeRequestID string) (float64, error) {
-	const q = `SELECT COALESCE(SUM(credits),0) FROM requests WHERE status='settled'
-AND credits IS NOT NULL AND at>=? AND at<=? AND id!=?
-AND rowid > COALESCE((SELECT rowid FROM requests WHERE id=?),0)`
 	var value float64
-	err := l.db.QueryRowContext(ctx, q, start, end, excludeRequestID, excludeRequestID).Scan(&value)
+	err := l.db.QueryRowContext(ctx, probeDescriptiveWindowSQL, start, end, excludeRequestID, excludeRequestID).Scan(&value)
 	return value, err
 }
 

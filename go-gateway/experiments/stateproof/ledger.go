@@ -275,6 +275,7 @@ type final struct {
 	credits                                                                *float64 // legacy reporting column only: budget and debit are integer Credits
 	usageObserved                                                          bool
 	reason, upstreamID, timing                                             *string
+	probe                                                                  *finalProbe
 }
 
 func keepPattern(s *string, pattern *regexp.Regexp) *string {
@@ -330,6 +331,9 @@ WHERE id=? AND status='inflight'`
 		if _, err = tx.ExecContext(ctx, "INSERT INTO request_cache VALUES (?,?)", requestID, *f.cached); err != nil {
 			return false, err
 		}
+	}
+	if err = writeFinalProbe(ctx, tx, requestID, f.probe); err != nil {
+		return false, err
 	}
 	if err = tx.Commit(); err != nil {
 		return false, err
