@@ -160,7 +160,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		filepath.Clean(cfg.StateDir) != cfg.StateDir {
 		return errors.New("requires non-root, loopback and private /tmp/kivastep-stateproof-* fixture directory")
 	}
-	return withSyntheticWriter(ctx, cfg.StateDir, defaultBusy, time.Now, func(l *ledger) error {
+	return withFixtureGatewayWriter(ctx, cfg.StateDir, defaultBusy, time.Now, func(l *ledger) error {
 		roots, err := fixtureRoots(cfg.StateDir)
 		if err != nil {
 			return err
