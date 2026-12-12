@@ -55,13 +55,13 @@ func panelReadError(w http.ResponseWriter, status int, code string) {
 
 func (p *syntheticPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	panelReadHeaders(w)
-	if !panelFixtureHost.MatchString(r.Host) || r.URL.IsAbs() {
+	if !panelFixtureHost.MatchString(r.Host) || r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
 		panelReadError(w, 403, "local_host_required")
 		return
 	}
 	path := r.URL.EscapedPath()
 	switch path {
-	case "/admin", "/admin/", "/user", "/user/", "/admin/user":
+	case "/admin", "/admin/", "/dashboard", "/dashboard/", "/user", "/user/", "/admin/user":
 	default:
 		panelReadError(w, 404, "not_found")
 		return
@@ -71,7 +71,7 @@ func (p *syntheticPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		panelReadError(w, 405, "method_not_allowed")
 		return
 	}
-	if path != "/admin" && path != "/admin/" {
+	if path == "/user" || path == "/user/" || path == "/admin/user" {
 		w.Header().Set("Location", "/admin")
 		w.WriteHeader(302)
 		return
@@ -93,7 +93,11 @@ func (p *syntheticPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		panelReadError(w, 401, "panel_login_required")
 		return
 	}
-	view, status, code := p.snapshot(r.Context(), raw, login, pass, r.URL.RawQuery)
+	base := "/admin"
+	if path == "/dashboard" || path == "/dashboard/" {
+		base = "/dashboard"
+	}
+	view, status, code := p.snapshot(r.Context(), raw, login, pass, r.URL.RawQuery, base)
 	if status != 200 {
 		panelReadError(w, status, code)
 		return
@@ -103,6 +107,9 @@ func (p *syntheticPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		panelReadError(w, 500, "panel_render_unavailable")
 		return
 	}
+	if view.LogsView {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = result.WriteTo(w)
 }
@@ -110,7 +117,7 @@ func (p *syntheticPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // A single deferred SQLite read snapshot binds enabled-state authentication
 // to visibility checks. query_only is connection-local. A panel GET neither
 // takes the fixture's usual BEGIN IMMEDIATE writer lock nor touches tables.
-func (p *syntheticPanel) snapshot(ctx context.Context, raw []byte, login, pass, rawQuery string) (panelReadView, int, string) {
+func (p *syntheticPanel) snapshot(ctx context.Context, raw []byte, login, pass, rawQuery, base string) (panelReadView, int, string) {
 	unavailable := func() (panelReadView, int, string) {
 		return panelReadView{}, 500, "panel_storage_unavailable"
 	}
@@ -118,7 +125,7 @@ func (p *syntheticPanel) snapshot(ctx context.Context, raw []byte, login, pass, 
 		return panelReadView{}, 401, "panel_login_required"
 	}
 	d := sha256.Sum256(raw)
-	v := panelReadView{Admin: subtle.ConstantTimeCompare(d[:], p.adminDigest[:]) == 1, Period: p.state.now().In(p.state.shTZ).Format("2006-01")}
+	v := panelReadView{Base: base, Admin: login == "admin" && subtle.ConstantTimeCompare(d[:], p.adminDigest[:]) == 1, Period: p.state.now().In(p.state.shTZ).Format("2006-01")}
 	conn, err := p.state.db.connect(ctx)
 	if err != nil {
 		return unavailable()
@@ -133,7 +140,7 @@ func (p *syntheticPanel) snapshot(ctx context.Context, raw []byte, login, pass, 
 	defer func() { _, _ = conn.exec(context.Background(), "ROLLBACK") }()
 	var owner any
 	if !v.Admin {
-		if login == "" || pass == "" || utf8.RuneCountInString(login) > 64 || utf8.RuneCountInString(pass) > 128 {
+		if strings.EqualFold(login, "admin") || login == "" || pass == "" || utf8.RuneCountInString(login) > 64 || utf8.RuneCountInString(pass) > 128 {
 			return failLogin()
 		}
 		var id string
@@ -149,13 +156,19 @@ WHERE login=? AND enabled=1 AND deleted=0`, login).Scan(&id, &stored)
 		owner = id
 	}
 	qs, err := url.ParseQuery(rawQuery)
-	if err != nil || strings.Count(rawQuery, "&") >= 16 {
+	if err != nil || strings.Count(rawQuery, "&") >= 16 || !utf8.ValidString(rawQuery) {
 		return panelReadView{}, 400, "invalid_panel_query"
 	}
-	v.KeysView = qs.Get("view") == "keys"
-	if v.KeysView {
+	switch qs.Get("view") {
+	case "logs":
+		v.LogsView = true
+		v.Logs, err = panelReadLogs(ctx, conn, owner, base, qs, p.state.shTZ)
+	case "connection":
+		v.ConnectionView = true
+	case "keys":
+		v.KeysView = true
 		v.Keys, v.More, err = panelReadKeys(ctx, conn, owner, v.Period, qs.Get("ksort"), qs.Get("kdir"))
-	} else {
+	default:
 		v.Members, v.More, err = panelReadMembers(ctx, conn, owner, v.Period)
 	}
 	if err != nil {
@@ -177,8 +190,9 @@ type panelReadKey struct {
 }
 
 type panelReadView struct {
-	Admin, KeysView, More bool
-	Period string
+	Admin, KeysView, LogsView, ConnectionView, More bool
+	Period, Base string
+	Logs panelLogView
 	Members []panelReadMember
 	Keys []panelReadKey
 }
@@ -256,11 +270,22 @@ WHERE (? IS NULL OR k.member_id=?) ORDER BY ` + order + " LIMIT ?"
 	return items, false, rows.Err()
 }
 
-var panelFixtureHTML = template.Must(template.New("panel").Parse(`<!doctype html>
+var panelFixtureHTML = template.Must(template.New("panel").Funcs(template.FuncMap{
+	"logStatuses": panelLogStatuses,
+	"logSorts": panelLogSorts,
+}).Parse(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KivaStep</title></head>
 <body><h1>KivaStep {{if .Admin}}管理台{{else}}成员面板{{end}}</h1><p>隔离只读预览 · {{.Period}}</p>
-<nav aria-label="面板导航"><a href="/admin?view=overview">数据看板</a> <a href="/admin?view=keys">API Key</a></nav>
-<main>{{if .KeysView}}
+<nav aria-label="面板导航"><a href="{{.Base}}?view=overview">数据看板</a> <a href="{{.Base}}?view=keys">API Key</a>
+<a href="{{.Base}}?view=connection">接入地址</a> <a href="{{.Base}}?view=logs">使用日志</a></nav>
+<main>{{if .LogsView}}{{template "logs" .}}
+{{else if .ConnectionView}}
+<h2>Step Plan 接入信息</h2>
+<dl><dt>OpenAI SDK Base URL</dt><dd><code>https://api.kivaspace.com/step_plan/v1</code></dd>
+<dt>Claude Code / Anthropic SDK Base URL</dt><dd><code>https://api.kivaspace.com/step_plan</code></dd>
+<dt>Chat Completions</dt><dd><code>https://api.kivaspace.com/step_plan/v1/chat/completions</code></dd>
+<dt>Messages</dt><dd><code>https://api.kivaspace.com/step_plan/v1/messages</code></dd></dl>
+{{else if .KeysView}}
 <h2>API Key</h2><table><thead><tr><th>名称</th>{{if .Admin}}<th>成员</th>{{end}}<th>指纹前缀</th><th>状态</th><th>Key 预算</th><th>已占用</th></tr></thead>
 <tbody>{{range .Keys}}<tr><td>{{.Name}}</td>{{if $.Admin}}<td>{{.Owner}}</td>{{end}}<td>{{.Prefix}}</td>
 <td>{{if .Enabled}}启用{{else}}停用{{end}}</td><td>{{if .Limited}}{{.Budget}}{{else}}不限{{end}}</td><td>{{.Used}}</td></tr>
@@ -271,4 +296,4 @@ var panelFixtureHTML = template.Must(template.New("panel").Parse(`<!doctype html
 <td>{{.Budget}}</td><td>{{.Concurrency}}</td><td>{{.Settled}}</td><td>{{.Unknown}}</td><td>{{.Running}}</td></tr>
 {{else}}<tr><td>没有记录</td></tr>{{end}}</tbody></table>
 {{end}}{{if .More}}<p>隔离预览仅显示前 200 条。</p>{{end}}</main></body></html>
-`))
+`+panelLogHTML))
