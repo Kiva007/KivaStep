@@ -1,0 +1,270 @@
+//go:build linux
+
+package stateproof
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Kiva007/KivaStep/go-gateway/audio/asr"
+	"github.com/Kiva007/KivaStep/go-gateway/audio/tts"
+	"github.com/Kiva007/KivaStep/go-gateway/chat"
+	"github.com/Kiva007/KivaStep/go-gateway/messages"
+	"github.com/Kiva007/KivaStep/go-gateway/probe"
+)
+
+// These strings are not secrets. This executable uses a synthetic ledger
+// and cannot substitute real provider or member keys.
+const (
+	FixtureProviderKey   = "synthetic-provider-fixture-not-a-secret"
+	FixtureAdminPassword = "kivastep-assembly-fixture"
+	fixtureTempPrefix    = "kivastep-stateproof-"
+	fixtureCertificate   = "mock-ca.pem"
+)
+
+type FixtureGatewayConfig struct {
+	StateDir string // private directory named /tmp/kivastep-stateproof-*
+	Listen   string // 127.0.0.1:0 is preferred
+	Mock     string // literal 127.0.0.1:nonzero TLS mock; no URL or fallback
+}
+
+func fixturePort(address string, allowZero bool) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host != "127.0.0.1" || len(port) == 0 || len(port) > 5 {
+		return false
+	}
+	for _, c := range port {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n <= 65535 && (n > 0 || allowZero)
+}
+
+func fixtureAdminPanel(l *ledger) (http.Handler, error) {
+	p, err := newSyntheticPanel(l, sha256.Sum256([]byte("admin:"+FixtureAdminPassword)))
+	if err != nil {
+		return nil, err
+	}
+	// Matches the synthetic oracle. Never read a production encryption key.
+	key := bytes.Repeat([]byte{1}, 32)
+	defer clear(key)
+	proof, err := newAdminProof(l, key)
+	if err != nil {
+		return nil, err
+	}
+	return newSyntheticPanelActions(p, proof)
+}
+
+func fixtureRoots(dir string) (*x509.CertPool, error) {
+	path := filepath.Join(dir, fixtureCertificate)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || !syntheticWriterOwned(info, true) ||
+		info.Mode().Perm()&0o022 != 0 || info.Size() <= 0 || info.Size() > 64<<10 {
+		return nil, errors.New("invalid fixture TLS certificate file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("cannot open fixture TLS certificate")
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return nil, errors.New("fixture TLS certificate changed")
+	}
+	pem, err := io.ReadAll(io.LimitReader(f, 64<<10+1))
+	roots := x509.NewCertPool()
+	if err != nil || len(pem) > 64<<10 || !roots.AppendCertsFromPEM(pem) {
+		return nil, errors.New("invalid fixture TLS certificate")
+	}
+	return roots, nil
+}
+
+type fixtureIngress struct {
+	mu     sync.Mutex
+	closed bool
+	active sync.WaitGroup
+	router http.Handler
+}
+
+func (g *fixtureIngress) stop() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+}
+
+func (g *fixtureIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		w.Header().Set("Connection", "close")
+		http.Error(w, "draining", http.StatusServiceUnavailable)
+		return
+	}
+	g.active.Add(1)
+	g.mu.Unlock()
+	defer g.active.Done()
+
+	if !rtLoopback(r.RemoteAddr) || !panelFixtureHost.MatchString(r.Host) ||
+		r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "loopback only", http.StatusForbidden)
+		return
+	}
+	switch r.URL.EscapedPath() {
+	case "/step_plan/v1/chat/completions", "/v1/chat/completions", "/step_plan/v1/messages", "/v1/messages",
+		tts.StepPlanPath, tts.Route, asr.StepPlanPath, asr.Route:
+		bearer := r.Header.Get("Authorization")
+		token, hasBearer := strings.CutPrefix(bearer, "Bearer ")
+		x := r.Header.Get("X-Api-Key")
+		// The fixture refuses even well-formed, non-fixture member keys.
+		if (bearer != "" && (!hasBearer || !allowedFixtureKey(token))) ||
+			(x != "" && !allowedFixtureKey(x)) ||
+			(bearer == "" && x == "") {
+			w.Header().Set("Connection", "close")
+			panelReadError(w, 401, "invalid_member_key")
+			return
+		}
+	}
+	g.router.ServeHTTP(w, r)
+}
+
+func fixturePath(h http.Handler, local string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		copy := r.Clone(r.Context())
+		copy.URL.Path, copy.URL.RawPath = local, ""
+		h.ServeHTTP(w, copy)
+	}
+}
+
+// RunFixtureGateway serves a real HTTP listener but deliberately cannot use
+// a production database, provider address, provider credential or public bind.
+func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func(net.Addr) error) error {
+	if os.Geteuid() == 0 || ready == nil || !fixturePort(cfg.Listen, true) || !fixturePort(cfg.Mock, false) ||
+		filepath.Dir(cfg.StateDir) != "/tmp" || !strings.HasPrefix(filepath.Base(cfg.StateDir), fixtureTempPrefix) ||
+		filepath.Clean(cfg.StateDir) != cfg.StateDir {
+		return errors.New("requires non-root, loopback and private /tmp/kivastep-stateproof-* fixture directory")
+	}
+	return withFixtureGatewayWriter(ctx, cfg.StateDir, defaultBusy, time.Now, func(l *ledger) error {
+		roots, err := fixtureRoots(cfg.StateDir)
+		if err != nil {
+			return err
+		}
+		t, err := chat.NewLocalTransport(chat.LocalTransportConfig{
+			Authority: cfg.Mock, MockKey: FixtureProviderKey,
+			TLS:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			FirstEvent: 100 * time.Second, Idle: 15 * time.Second, Connect: 5 * time.Second,
+		})
+		if err != nil {
+			return err
+		}
+		p, err := probe.NewLoopbackClient(cfg.Mock, roots)
+		if err != nil {
+			return err
+		}
+		recognition, err := asr.NewLoopbackClient(cfg.Mock, FixtureProviderKey, roots)
+		if err != nil {
+			return err
+		}
+		speech, err := tts.NewLocalClient("https://"+cfg.Mock, roots)
+		if err != nil {
+			return err
+		}
+		panel, err := fixtureAdminPanel(l)
+		if err != nil {
+			return err
+		}
+		slots := &chat.Slots{}
+		admission := &probeRouteAdmission{state: l, client: p, mockKey: FixtureProviderKey, durableDispatch: true}
+		completion := &chat.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
+		message := &messages.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
+		// The old audio proofs settle durably but have not yet been ported
+		// to explicit dispatch phase tracking. This binary is fixture-only.
+		audio := audioAdmission{state: l}
+		recognize := &asr.Handler{Admission: audio, Client: recognition, Slots: slots}
+		speak := &tts.Handler{Ledger: audio, Client: speech, Slots: slots,
+			LoadKey: func(context.Context) string { return FixtureProviderKey }}
+		dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.EscapedPath() {
+			case "/healthz":
+				if r.Method != http.MethodGet {
+					w.Header().Set("Allow", http.MethodGet)
+					w.WriteHeader(405)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = io.WriteString(w, "{\"status\":\"ok\",\"mode\":\"synthetic-go-fixture\"}\n")
+			case "/step_plan/v1/chat/completions", "/v1/chat/completions":
+				completion.ServeHTTP(w, r)
+			case "/step_plan/v1/messages", "/v1/messages":
+				message.ServeHTTP(w, r)
+			case tts.StepPlanPath, tts.Route:
+				fixturePath(speak, tts.Route)(w, r)
+			case asr.StepPlanPath, asr.Route:
+				fixturePath(recognize, asr.Route)(w, r)
+			case "/admin", "/admin/", "/admin/user", "/admin/members", "/user", "/user/", "/user/keys", "/dashboard", "/dashboard/":
+				panel.ServeHTTP(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		listener, err := net.Listen("tcp4", cfg.Listen)
+		if err != nil {
+			return fmt.Errorf("fixture listener: %w", err)
+		}
+		defer listener.Close()
+		if err = l.recoverSynthetic(ctx); err != nil {
+			return fmt.Errorf("fixture recovery: %w", err)
+		}
+
+		ingress := &fixtureIngress{router: dispatch}
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		defer cancelReq()
+		server := &http.Server{
+			Handler: ingress, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
+			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10,
+			BaseContext: func(net.Listener) context.Context { return reqCtx },
+		}
+		ended := make(chan error, 1)
+		go func() { ended <- server.Serve(listener) }()
+		err = ready(listener.Addr())
+		if err == nil {
+			select {
+			case <-ctx.Done():
+			case serveErr := <-ended:
+				if !errors.Is(serveErr, http.ErrServerClosed) {
+					err = serveErr
+				}
+			}
+		}
+		ingress.stop()
+		server.SetKeepAlivesEnabled(false)
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 125*time.Second)
+		defer cancelDrain()
+		if drainErr := server.Shutdown(drainCtx); drainErr != nil {
+			cancelReq()
+			_ = server.Close()
+			err = errors.Join(err, drainErr)
+		}
+		// Do not yield the writer lease while a detached terminal
+		// accounting operation can still be completing.
+		ingress.active.Wait()
+		return err
+	})
+}

@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const syntheticWriterLock = ".kivastep-stateproof.writer.lock"
+const (
+	syntheticWriterLock = ".kivastep-stateproof.writer.lock"
+	legacyGatewayLock   = "state.sqlite.lock"
+)
 
 var errSyntheticWriterBusy = errors.New("synthetic SQLite writer already active")
 var errSyntheticWriterPath = errors.New("unsafe synthetic SQLite writer path")
@@ -23,6 +26,16 @@ var errSyntheticWriterPath = errors.New("unsafe synthetic SQLite writer path")
 // finish/roll back all transactions, and not let the ledger escape the callback.
 // Other paths (including legacy Python) do not take this advisory lock.
 func withSyntheticWriter(ctx context.Context, directory string, busy time.Duration, now func() time.Time, work func(*ledger) error) error {
+	return withSyntheticWriterProtocol(ctx, directory, busy, now, false, work)
+}
+
+// The runnable fixture also participates in the exact lock used by the pinned
+// Python gateway CLI. The legacy standalone disposer does not take either lock.
+func withFixtureGatewayWriter(ctx context.Context, directory string, busy time.Duration, now func() time.Time, work func(*ledger) error) error {
+	return withSyntheticWriterProtocol(ctx, directory, busy, now, true, work)
+}
+
+func withSyntheticWriterProtocol(ctx context.Context, directory string, busy time.Duration, now func() time.Time, fenceLegacy bool, work func(*ledger) error) error {
 	if work == nil || now == nil || busy < time.Millisecond || busy > defaultBusy {
 		return errInput
 	}
@@ -50,51 +63,53 @@ func withSyntheticWriter(ctx context.Context, directory string, busy time.Durati
 		return errNotSynthetic
 	}
 
-	// Never truncate, rename or unlink this inode. All participating
-	// processes must open the same sibling; the kernel releases the lease
-	// when the owning descriptor closes, including on process death.
-	lock, lockInfo, err := syntheticWriterFile(dirfd, syntheticWriterLock, syscall.O_RDWR|syscall.O_CREAT)
-	if err != nil {
-		return errSyntheticWriterPath
+	// Keep a stable inode for each writer lock. Never truncate, rename
+	// or unlink either lock. Take the legacy lock first so a running
+	// Python gateway prevents even opening the SQLite file.
+	type heldLock struct {
+		name string
+		info os.FileInfo
 	}
-	defer lock.Close()
-	if lockInfo.Mode().Perm() != 0o600 || lockInfo.Size() != 0 {
-		return errSyntheticWriterPath
+	names := []string{syntheticWriterLock}
+	if fenceLegacy {
+		names = []string{legacyGatewayLock, syntheticWriterLock}
 	}
-	for {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if err == syscall.EWOULDBLOCK {
-			return errSyntheticWriterBusy
-		}
-		if err != syscall.EINTR {
+	held := make([]heldLock, 0, len(names))
+	for _, name := range names {
+		lock, info, err := syntheticWriterFile(dirfd, name, syscall.O_RDWR|syscall.O_CREAT)
+		if err != nil {
 			return errSyntheticWriterPath
 		}
-		if err := ctx.Err(); err != nil {
+		defer lock.Close()
+		if info.Mode().Perm() != 0o600 || info.Size() != 0 {
+			return errSyntheticWriterPath
+		}
+		if err := lockFixtureWriter(ctx, lock); err != nil {
 			return err
 		}
+		held = append(held, heldLock{name, info})
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	// No SQLite file was opened before acquiring the lease. Recheck path
-	// identity and refuse redirected database/sidecar names. An operator or
-	// other process with this same UID can still mutate the private directory;
-	// the deployment must exclude non-participating writers separately.
+	// No SQLite file was opened before acquiring the leases. Recheck path
+	// identity and refuse redirected database/sidecar names. A same-UID
+	// process can still mutate its private directory; this is not a fence
+	// for writers that don't participate in these locks.
 	samePath, err := os.Lstat(directory)
 	if err != nil || !os.SameFile(dirInfo, samePath) || !syntheticWriterMarked(dirfd) {
 		return errSyntheticWriterPath
 	}
-	other, otherInfo, err := syntheticWriterFile(dirfd, syntheticWriterLock, syscall.O_RDONLY)
-	if err != nil {
-		return errSyntheticWriterPath
-	}
-	_ = other.Close()
-	if !os.SameFile(lockInfo, otherInfo) || otherInfo.Mode().Perm() != 0o600 {
-		return errSyntheticWriterPath
+	for _, lock := range held {
+		current, info, err := syntheticWriterFile(dirfd, lock.name, syscall.O_RDONLY)
+		if err != nil {
+			return errSyntheticWriterPath
+		}
+		_ = current.Close()
+		if !os.SameFile(lock.info, info) || info.Mode().Perm() != 0o600 || info.Size() != 0 {
+			return errSyntheticWriterPath
+		}
 	}
 
 	for _, name := range []string{"state.sqlite", "state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal"} {
@@ -113,6 +128,24 @@ func withSyntheticWriter(ctx context.Context, directory string, busy time.Durati
 		return err
 	}
 	return work(l)
+}
+
+func lockFixtureWriter(ctx context.Context, lock *os.File) error {
+	for {
+		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if err == syscall.EWOULDBLOCK {
+			return errSyntheticWriterBusy
+		}
+		if err != syscall.EINTR {
+			return errSyntheticWriterPath
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 }
 
 func syntheticWriterOwned(info os.FileInfo, singleLink bool) bool {
