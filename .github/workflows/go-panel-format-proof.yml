@@ -1,0 +1,28 @@
+name: Format isolated Go panel
+on:
+  push:
+    branches: ['verify/go-panel-entry-logs']
+    paths: ['.github/workflows/go-panel-format-proof.yml']
+permissions:
+  contents: read
+jobs:
+  gofmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Format tracked isolated panel code
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd go-gateway/experiments/stateproof
+          d="$RUNNER_TEMP/panel-gofmt"
+          mkdir "$d"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 90 https://go.dev/dl/go1.26.10.linux-amd64.tar.gz -o "$d/sdk.tgz"
+          printf '%s  %s\n' ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5 "$d/sdk.tgz" | sha256sum --check --strict
+          tar -xzf "$d/sdk.tgz" -C "$d"
+          "$d/go/bin/gofmt" -w panel_readonly.go panel_logs.go panel_logs_test.go
+          tar -cz panel_readonly.go panel_logs.go panel_logs_test.go | base64 -w400 | sed 's/^/KS_PANEL_GOFMT:/'
