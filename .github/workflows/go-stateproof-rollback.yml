@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: f637c4e38df02b95c8175708936a0753e2434b9f
+      REVIEWED_SHA: 662b85356c1eae43405f18aa657174e22af33a50
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -143,6 +143,7 @@ jobs:
               "TestPythonChatHoldOutputLimitsAndMalformedJSON",
               "TestSlotsCombinedCapsAndIdempotentRelease",
               "TestSlotsConcurrentAcquisition",
+              "TestSyntheticAudioChatSQLitePolicy",
               "TestSyntheticDispatchRecoveryAcrossCrash",
               "TestSyntheticDispatchReserveAndArmRollback",
               "TestSyntheticDispatchFinalizedWithoutEvidenceStillReview",
