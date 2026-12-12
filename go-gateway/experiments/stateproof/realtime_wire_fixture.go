@@ -72,6 +72,9 @@ func (h realtimeHTTPFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	conn,rw,err := hj.Hijack()
 	if err!=nil { return }
 	defer conn.Close()
+	// HTTP ReadTimeout does not define a hijacked WebSocket's lifecycle.
+	// The round and the gateway drain context bound its lifetime instead.
+	_ = conn.SetDeadline(time.Time{})
 	_ = conn.SetWriteDeadline(time.Now().Add(5*time.Second))
 	if _,err = fmt.Fprintf(rw,"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n",accept); err!=nil { return }
 	if rw.Flush()!=nil { return }

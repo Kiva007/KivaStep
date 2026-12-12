@@ -198,7 +198,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		if cfg.EnableAudioChat {
 			talk := &audiochat.Handler{
 				Enabled: true, Members: map[string]struct{}{"member-a": {}},
-				Ledger: fixtureAudioChatAdmission{audioAdmission{state:l}}, Transport: t,
+				Ledger: fixtureAudioChatAdmission{admission}, Transport: t,
 			}
 			completion.FixtureSpecialization = func(w http.ResponseWriter, r *http.Request, model string,
 				body []byte, member chat.AdmissionMember, token string, start time.Time) bool {

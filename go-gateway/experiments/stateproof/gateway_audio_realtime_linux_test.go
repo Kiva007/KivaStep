@@ -24,6 +24,7 @@ import (
 
 	"github.com/Kiva007/KivaStep/go-gateway/audio/audiochat"
 	"github.com/Kiva007/KivaStep/go-gateway/audio/realtime"
+	"github.com/Kiva007/KivaStep/go-gateway/probe"
 )
 
 const fixtureAudioChatComplete = "{" +
@@ -73,7 +74,7 @@ func TestSyntheticGatewayAudioChatRealtimeDrain(t *testing.T) {
 	}
 	pcm := fmt.Sprintf(`{"type":"input_audio_buffer.append","audio":%q}`, base64.StdEncoding.EncodeToString(make([]byte, 336384)))
 
-	var audioPosts, upgrades, creates, extra atomic.Int64
+	var probeGets, audioPosts, upgrades, creates, extra atomic.Int64
 	releaseOrigin := make(chan struct{})
 	originDone := make(chan struct{})
 	var unblock sync.Once
@@ -85,8 +86,15 @@ func TestSyntheticGatewayAudioChatRealtimeDrain(t *testing.T) {
 			return
 		}
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == probe.UsagePath:
+			n := probeGets.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_,_ = fmt.Fprintf(w, `{"schema_version":1,"scope":"personal_account","observed_at_ms":%d,"quota":{"state":"known","allowed":true,"credit_buckets":[{"type":"daily","total":"100000","remaining":"%d"}]}}`,n,100000-n)
 		case r.Method == http.MethodPost && r.URL.Path == audiochat.StepPlanPath:
 			call := audioPosts.Add(1)
+			if probeGets.Load() != call*2-1 {
+				t.Error("Audio Chat model POST was not between its pre/post probes")
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil || string(body) != string(plan.Wire) {
 				t.Errorf("unexpected Audio Chat wire: %v", err)
@@ -262,16 +270,16 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 
 	want(request("POST", audiochat.StepPlanPath, raw, "ksm_fixture_x", false), 403, "audio_member_not_enabled")
 	want(request("GET", realtimePath, "", "ksm_fixture_x", true), 401, "")
-	if audioPosts.Load() != 0 || upgrades.Load() != 0 {
+	if probeGets.Load() != 0 || audioPosts.Load() != 0 || upgrades.Load() != 0 {
 		t.Fatal("rejected audio traffic reached TLS mock")
 	}
 	want(request("POST", audiochat.StepPlanPath, raw, member, false), 200, "fixture-audio-result")
 	var charged, missing int
-	if err := witness.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE model=? AND status='settled' AND consumed=2083", audiochat.Model).Scan(&charged); err != nil || charged != 1 {
+	if err := witness.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE model=? AND status='settled' AND consumed=2083 AND probe_status='ok' AND probe_delta=1", audiochat.Model).Scan(&charged); err != nil || charged != 1 {
 		t.Fatalf("Audio Chat success preceded or lacked exactly one settlement: %d %v", charged, err)
 	}
 	want(request("POST", audiochat.Route, raw, member, false), 502, "upstream_unavailable")
-	if err := witness.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE model=? AND status='unknown' AND consumed IS NULL", audiochat.Model).Scan(&missing); err != nil || missing != 1 {
+	if err := witness.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE model=? AND status='unknown' AND consumed IS NULL AND probe_status='ok' AND probe_delta=1", audiochat.Model).Scan(&missing); err != nil || missing != 1 {
 		t.Fatalf("Audio Chat truncated response was replayed or priced: %d %v", missing, err)
 	}
 
@@ -362,7 +370,7 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 		t.Fatal("origin did not close")
 	}
 	if err := witness.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM go_dispatch WHERE phase='finalized'").Scan(&finalized); err != nil ||
-		finalized != 3 || creates.Load() != 1 || upgrades.Load() != 1 || audioPosts.Load() != 2 || extra.Load() != 0 {
+		finalized != 3 || creates.Load() != 1 || upgrades.Load() != 1 || audioPosts.Load() != 2 || probeGets.Load() != 4 || extra.Load() != 0 {
 		t.Fatalf("unexpected attempts: Audio POST=%d, WS upgrade=%d create=%d replay=%d ledger final=%d %v",
 			audioPosts.Load(), upgrades.Load(), creates.Load(), extra.Load(), finalized, err)
 	}

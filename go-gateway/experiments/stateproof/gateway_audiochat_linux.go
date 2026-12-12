@@ -9,28 +9,15 @@ import (
 	"github.com/Kiva007/KivaStep/go-gateway/chat"
 )
 
-// The runnable audio fixture records durable intent before the model POST
-// and does not retry an ambiguous reservation, arm, or settlement.
-type fixtureAudioChatAdmission struct{ audioAdmission }
+// Audio Chat shares the runnable text routes' pre/post quota probes, durable
+// dispatch intent and once-only terminal commit.
+type fixtureAudioChatAdmission struct{ *probeRouteAdmission }
 
 func (a fixtureAudioChatAdmission) ReserveAudioChat(ctx context.Context, r chat.AdmissionRequest) (string, error) {
 	if a.state == nil || r.Model != audiochat.Model || r.Hold < 1 || r.Hold > audiochat.MaxHold {
 		return "", errInput
 	}
-	id, err := a.state.reserveMode(ctx, reservation{
-		member: r.MemberID, token: r.MemberToken, model: r.Model, credits: r.Hold,
-	}, true)
-	if err != nil {
-		return "", messagesRejection(err)
-	}
-	permit, err := a.state.armDispatch(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	if !permit.take(id) {
-		return "", errDispatchPhase
-	}
-	return id, nil
+	return a.Reserve(ctx, r)
 }
 
 func (a fixtureAudioChatAdmission) FinalizeAudioChat(ctx context.Context, id string, o audiochat.Outcome) error {
@@ -48,12 +35,5 @@ func (a fixtureAudioChatAdmission) FinalizeAudioChat(ctx context.Context, id str
 	} else if o.Usage != nil || o.Credits != nil {
 		return errInput
 	}
-	applied, err := a.state.finish(ctx, id, f)
-	if err != nil {
-		return err
-	}
-	if !applied {
-		return errAudioNotInflight
-	}
-	return nil
+	return a.finish(ctx, id, f)
 }
