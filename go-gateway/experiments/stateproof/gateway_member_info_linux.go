@@ -46,7 +46,7 @@ func fixtureMemberInfoJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func fixtureMemberInfoError(w http.ResponseWriter, status int, code string) {
-	fixtureMemberInfoJSON(w, status, map[string]any{"error": map[string]string{"message":code, "code":code}})
+	fixtureMemberInfoJSON(w, status, map[string]any{"error": map[string]string{"message": code, "code": code}})
 }
 
 func (l *ledger) fixtureMemberInfo(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +158,7 @@ WHERE k.member_id=? ORDER BY k.created_at ASC,k.id`, period, period, member, mem
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"period":period, "unit":"credits", "members":members, "recent":recent, "keys":keys}, nil
+	return map[string]any{"period": period, "unit": "credits", "members": members, "recent": recent, "keys": keys}, nil
 }
 
 func fixtureMemberRows(ctx context.Context, c *sqliteConn, q string, args ...any) ([]map[string]any, error) {
