@@ -49,3 +49,5 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Same SQLite and Nginx, three real processes; legacy timer stays stopped
         run: go-gateway/deploy/roundtrip-handoff.sh
+      - name: Independent transient timer drain and guarded rollback sensitivity
+        run: bash go-gateway/deploy/guarded-job-rehearsal.sh
