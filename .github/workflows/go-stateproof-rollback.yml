@@ -1,8 +1,8 @@
-name: Go isolated Chat and Messages route proof
+name: Scoped panel key copy and Basic logout
 
 on:
   push:
-    branches: ['refactor/go-full-replacement-proof']
+    branches: ['verify/go-panel-key-logout']
     paths: ['.github/workflows/go-stateproof-rollback.yml']
 
 permissions:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/refactor/go-full-replacement-proof' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-panel-key-logout' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: 1da376379de70907cc3d31c45025eac86541abbc
+      REVIEWED_SHA: ffa0e0d9924a69375f7ac09ad8562b60af084ab0
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -117,6 +117,7 @@ jobs:
           passed = {e.get("Test") for e in events if e["Action"] == "pass"}
           skipped = {e.get("Test") for e in events if e["Action"] == "skip"}
           requirements = {
+              "TestSyntheticPanelHTTPKeyCopyLogout",
               "TestGoKeyDeletionSurvivesTwoLegacyStarts",
               "TestAuthorizedKeyCopyAndHashAuthAcrossImplementations",
               "TestLegacyRotationCarryAfterGoHandoff/legacy_twice_and_beijing_rollover",
