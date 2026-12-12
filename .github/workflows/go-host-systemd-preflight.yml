@@ -1,0 +1,17 @@
+name: Synthetic systemd and Nginx host preflight
+on:
+  push:
+    branches: ['verify/go-host-rehearsal']
+permissions:
+  contents: read
+jobs:
+  host:
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-host-rehearsal'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Check systemd, isolated Nginx, same synthetic SQLite across units
+        run: go-gateway/deploy/host-rehearsal-preflight.sh
