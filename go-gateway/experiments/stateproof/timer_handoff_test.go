@@ -131,9 +131,7 @@ func TestSyntheticTimerHandoffDrainsThenRunsBoundedGoSweep(t *testing.T) {
 	if _, err := io.WriteString(stdin, "continue\n"); err != nil {
 		t.Fatal(err)
 	}
-	if err := stdin.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// The child reads one line, then exits. Wait owns pipe closure.
 	select {
 	case done := <-exited:
 		if done.err != nil || !strings.Contains(done.output, "released 1 rows") {
