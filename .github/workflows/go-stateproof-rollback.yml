@@ -2,7 +2,7 @@ name: Go isolated Chat and Messages route proof
 
 on:
   push:
-    branches: ['refactor/go-full-replacement-proof']
+    branches: ['verify/go-panel-entry-logs']
     paths: ['.github/workflows/go-stateproof-rollback.yml']
 
 permissions:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/refactor/go-full-replacement-proof' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-panel-entry-logs' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: ffd4a275de084eb07ceef04ad932462c151b7300
+      REVIEWED_SHA: 7bfec175cdb5dae11639445d7259e66125a87e60
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -143,6 +143,8 @@ jobs:
               "TestPythonChatHoldOutputLimitsAndMalformedJSON",
               "TestSlotsCombinedCapsAndIdempotentRelease",
               "TestSlotsConcurrentAcquisition",
+              "TestSyntheticPanelHTTPEntryAndConnection",
+              "TestSyntheticPanelHTTPLogScopeAndPagination",
               "TestSyntheticPanelHTTPAdminUpdateAndAuditRollback",
               "TestSyntheticPanelHTTPWriteGuardsAndMemberOwnership",
               "TestSyntheticPanelHTTPBudgetUnitBoundaries",
