@@ -30,10 +30,10 @@ import (
 // These strings are not secrets. This executable uses a synthetic ledger
 // and cannot substitute real provider or member keys.
 const (
-	FixtureProviderKey = "synthetic-provider-fixture-not-a-secret"
+	FixtureProviderKey   = "synthetic-provider-fixture-not-a-secret"
 	FixtureAdminPassword = "kivastep-assembly-fixture"
-	fixtureTempPrefix = "kivastep-stateproof-"
-	fixtureCertificate = "mock-ca.pem"
+	fixtureTempPrefix    = "kivastep-stateproof-"
+	fixtureCertificate   = "mock-ca.pem"
 )
 
 type FixtureGatewayConfig struct {
@@ -96,7 +96,7 @@ func fixtureRoots(dir string) (*x509.CertPool, error) {
 }
 
 type fixtureIngress struct {
-	mu sync.Mutex
+	mu     sync.Mutex
 	closed bool
 	active sync.WaitGroup
 	router http.Handler
@@ -167,8 +167,8 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		}
 		t, err := chat.NewLocalTransport(chat.LocalTransportConfig{
 			Authority: cfg.Mock, MockKey: FixtureProviderKey,
-			TLS: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-			FirstEvent: 100*time.Second, Idle: 15*time.Second, Connect: 5*time.Second,
+			TLS:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			FirstEvent: 100 * time.Second, Idle: 15 * time.Second, Connect: 5 * time.Second,
 		})
 		if err != nil {
 			return err
@@ -190,15 +190,15 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 			return err
 		}
 		slots := &chat.Slots{}
-		admission := &probeRouteAdmission{state:l, client:p, mockKey:FixtureProviderKey, durableDispatch:true}
-		completion := &chat.Handler{Transport:t, Ledger:admission, Slots:slots, EnableNonstream:true}
-		message := &messages.Handler{Transport:t, Ledger:admission, Slots:slots, EnableNonstream:true}
+		admission := &probeRouteAdmission{state: l, client: p, mockKey: FixtureProviderKey, durableDispatch: true}
+		completion := &chat.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
+		message := &messages.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
 		// The old audio proofs settle durably but have not yet been ported
 		// to explicit dispatch phase tracking. This binary is fixture-only.
-		audio := audioAdmission{state:l}
-		recognize := &asr.Handler{Admission:audio, Client:recognition, Slots:slots}
-		speak := &tts.Handler{Ledger:audio, Client:speech, Slots:slots,
-			LoadKey:func(context.Context) string { return FixtureProviderKey }}
+		audio := audioAdmission{state: l}
+		recognize := &asr.Handler{Admission: audio, Client: recognition, Slots: slots}
+		speak := &tts.Handler{Ledger: audio, Client: speech, Slots: slots,
+			LoadKey: func(context.Context) string { return FixtureProviderKey }}
 		dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.EscapedPath() {
 			case "/healthz":
@@ -233,12 +233,12 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 			return fmt.Errorf("fixture recovery: %w", err)
 		}
 
-		ingress := &fixtureIngress{router:dispatch}
+		ingress := &fixtureIngress{router: dispatch}
 		reqCtx, cancelReq := context.WithCancel(context.Background())
 		defer cancelReq()
 		server := &http.Server{
-			Handler: ingress, ReadHeaderTimeout: 5*time.Second, ReadTimeout: 30*time.Second,
-			IdleTimeout: 30*time.Second, MaxHeaderBytes: 32<<10,
+			Handler: ingress, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
+			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10,
 			BaseContext: func(net.Listener) context.Context { return reqCtx },
 		}
 		ended := make(chan error, 1)
