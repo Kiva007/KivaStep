@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: ecd3f70f2e67a7dc1e3a370cb8c5098892ba261f
+      REVIEWED_SHA: 8828daa21244fad713c575bb538001b44a7c8874
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -72,9 +72,7 @@ jobs:
           cd candidate/go-gateway/experiments/stateproof
           test "$(go env GOMOD)" = "$PWD/go.mod"
           for f in ../../chat/handler.go ../../audio/audiochat/handler.go gateway_fixture_linux.go cmd/kivastep-go-fixture/main.go gateway_audiochat_linux.go gateway_audio_realtime_linux_test.go realtime_wire_fixture.go; do
-            printf 'WIREFMT %s ' "$f"
-            gofmt "$f" | base64 -w0
-            echo
+            test -z "$(gofmt -l "$f")"
           done
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
           go mod download all
