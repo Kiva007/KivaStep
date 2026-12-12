@@ -54,14 +54,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 work="$outer/private"
 mkdir -p "$work"/{source,legacy,sdk,home,tmp,gopath,build-cache,mod/cache}
-git_at "$candidate" archive --format=tar "$target" go-gateway |
+git_at "$candidate" archive --format=tar "$target" go-gateway ledger.py |
     tar -x --no-same-owner --no-same-permissions -C "$work/source"
 git_at "$checked_legacy" archive --format=tar "$legacy" \
     gateway.py ledger.py stepfun_adapter.py stepfun_worker.py asr_adapter.py audio_chat.py \
     tts_adapter.py media_validation.py messages_usage.py model_catalog_view.py panel_analytics.py \
     realtime_route.py realtime_usage.py realtime_ws.py |
     tar -x --no-same-owner --no-same-permissions -C "$work/legacy"
-printf '%s  %s\n' "$ledger_sha" "$work/legacy/ledger.py" | sha256sum --check --strict
+printf '%s  %s\n' "$ledger_sha" "$work/legacy/ledger.py" "$ledger_sha" "$work/source/ledger.py" |
+    sha256sum --check --strict
 cp -R -- "$mod" "$work/mod/cache/download"
 chmod -R -- u+rwX,go-rwx "$work/mod"
 tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$work/sdk"
@@ -93,6 +94,7 @@ env -i PATH="$PATH" LC_ALL=C \
     ' netns "$work" "$host_net" "$uid" "$gid" <<'UNPRIVILEGED'
 umask 077
 work="$1"
+cd "$work"
 [[ "$(id -u)" == "$2" && "$(id -g)" == "$3" && "$EUID" != 0 ]]
 [[ "$(id -G)" == "$3" ]]
 awk '
