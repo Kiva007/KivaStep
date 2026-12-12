@@ -96,6 +96,7 @@ func panelActionError(w http.ResponseWriter, err error) {
 }
 
 func (h *syntheticPanelActions) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.serveKeyLogout(w, r) { return }
 	path := r.URL.EscapedPath()
 	if path == "/admin/members" || path == "/user/keys" {
 		panelReadHeaders(w)
