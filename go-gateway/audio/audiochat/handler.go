@@ -82,6 +82,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter,r *http.Request) {
     }
     raw,err:=io.ReadAll(io.LimitReader(r.Body,r.ContentLength))
     if err!=nil||int64(len(raw))!=r.ContentLength {fail(w,r,400,"incomplete_body",true);return}
+    h.ServeAdmitted(w,r,raw,member,key,start)
+}
+
+// ServeAdmitted shares the fixture Chat listener's existing auth, body
+// admission and concurrency slot. The reservation still revalidates the
+// original key inside the transaction before any provider dispatch.
+func (h *Handler) ServeAdmitted(w http.ResponseWriter,r *http.Request,raw []byte,member chat.AdmissionMember,key string,start time.Time) {
+    if !h.Enabled {fail(w,r,404,"not_found",false);return}
+    if h.Ledger==nil||h.Transport==nil||member.ID==""||key=="" {fail(w,r,503,"ledger_unavailable",false);return}
+    if len(raw)==0||len(raw)>MaxBodyBytes {fail(w,r,400,"audio_body_invalid",false);return}
     plan,err:=Prepare(raw)
     if err!=nil {fail(w,r,400,err.Error(),false);return}
     if err:=CheckMember(member.ID,h.Members);err!=nil {fail(w,r,403,err.Error(),false);return}

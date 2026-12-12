@@ -73,6 +73,10 @@ const (
 	defaultOutput = 32000
 )
 
+// FixtureSpecialization may handle a model after common auth, slot and body
+// admission. It must not read the request body again or reacquire the slot.
+type FixtureSpecialization func(http.ResponseWriter, *http.Request, string, []byte, AdmissionMember, string, time.Time) bool
+
 type Handler struct {
 	Transport       *LocalTransport
 	Ledger          Admission
@@ -80,6 +84,7 @@ type Handler struct {
 	localSlots      Slots            // standalone Chat demo default
 	OutputLimits    map[string]int64 // optional parity fixture caps, not official specifications
 	EnableNonstream bool             // opt in only for isolated loopback fixtures
+	FixtureSpecialization FixtureSpecialization
 }
 
 type prepared struct {
@@ -103,11 +108,16 @@ func validate(body []byte, limits map[string]int64) (prepared, Reject) {
 }
 
 func validateChat(body []byte, limits map[string]int64, allowNonstream bool) (prepared, Reject) {
-	var p prepared
 	m, err := pythonChatObject(body)
 	if err != nil {
-		return p, Reject{400, "invalid_json"}
+		return prepared{}, Reject{400, "invalid_json"}
 	}
+	return validateChatObject(m, limits, allowNonstream)
+}
+
+func validateChatObject(m map[string]json.RawMessage, limits map[string]int64, allowNonstream bool) (prepared, Reject) {
+	var p prepared
+	var err error
 	p.model = stringValue(m["model"])
 	pr, ok := prices[p.model]
 	if !ok {
@@ -329,7 +339,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectWithoutDraining(w, r, 400, "incomplete_body")
 		return
 	}
-	prep, rejection := validateChat(body, h.OutputLimits, h.EnableNonstream)
+	object, err := pythonChatObject(body)
+	if err != nil {
+		httpError(w, 400, "invalid_json")
+		return
+	}
+	if h.FixtureSpecialization != nil && h.FixtureSpecialization(w, r, stringValue(object["model"]), body, member, auth, start) {
+		return
+	}
+	prep, rejection := validateChatObject(object, h.OutputLimits, h.EnableNonstream)
 	if rejection.Status != 0 {
 		httpError(w, rejection.Status, rejection.Code)
 		return

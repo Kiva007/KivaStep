@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Kiva007/KivaStep/go-gateway/audio/asr"
+	"github.com/Kiva007/KivaStep/go-gateway/audio/audiochat"
 	"github.com/Kiva007/KivaStep/go-gateway/audio/tts"
 	"github.com/Kiva007/KivaStep/go-gateway/chat"
 	"github.com/Kiva007/KivaStep/go-gateway/messages"
@@ -40,6 +41,8 @@ type FixtureGatewayConfig struct {
 	StateDir string // private directory named /tmp/kivastep-stateproof-*
 	Listen   string // 127.0.0.1:0 is preferred
 	Mock     string // literal 127.0.0.1:nonzero TLS mock; no URL or fallback
+	EnableAudioChat bool // opt-in; only synthetic member-a
+	EnableRealtime bool // opt-in; only synthetic fixture member/key
 }
 
 func fixturePort(address string, allowZero bool) bool {
@@ -192,6 +195,28 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		slots := &chat.Slots{}
 		admission := &probeRouteAdmission{state: l, client: p, mockKey: FixtureProviderKey, durableDispatch: true}
 		completion := &chat.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
+		if cfg.EnableAudioChat {
+			talk := &audiochat.Handler{
+				Enabled: true, Members: map[string]struct{}{"member-a": {}},
+				Ledger: fixtureAudioChatAdmission{audioAdmission{state:l}}, Transport: t,
+			}
+			completion.FixtureSpecialization = func(w http.ResponseWriter, r *http.Request, model string,
+				body []byte, member chat.AdmissionMember, token string, start time.Time) bool {
+				if model != audiochat.Model {
+					return false
+				}
+				talk.ServeAdmitted(w,r,body,member,token,start)
+				return true
+			}
+		}
+		var realtimeRoute http.Handler
+		if cfg.EnableRealtime {
+			origin, err := chat.NewRealtimeWireFixture(cfg.Mock,roots,5*time.Second)
+			if err != nil {
+				return err
+			}
+			realtimeRoute = realtimeHTTPFixture{enabled:true,state:l,slots:slots,origin:origin}
+		}
 		message := &messages.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
 		// The old audio proofs settle durably but have not yet been ported
 		// to explicit dispatch phase tracking. This binary is fixture-only.
@@ -214,6 +239,12 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				completion.ServeHTTP(w, r)
 			case "/step_plan/v1/messages", "/v1/messages":
 				message.ServeHTTP(w, r)
+			case "/step_plan/v1/realtime", rtFixturePath:
+				if realtimeRoute == nil {
+					http.NotFound(w,r)
+					return
+				}
+				fixturePath(realtimeRoute,rtFixturePath)(w,r)
 			case tts.StepPlanPath, tts.Route:
 				fixturePath(speak, tts.Route)(w, r)
 			case asr.StepPlanPath, asr.Route:
@@ -257,14 +288,23 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		server.SetKeepAlivesEnabled(false)
 		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 125*time.Second)
 		defer cancelDrain()
-		if drainErr := server.Shutdown(drainCtx); drainErr != nil {
+		// net/http ignores hijacked WebSockets. Trigger cancellation even
+		// when Shutdown returns before an accepted WebSocket has drained.
+		stopDeadline := context.AfterFunc(drainCtx,cancelReq)
+		defer stopDeadline()
+		shutdownErr := server.Shutdown(drainCtx)
+		if shutdownErr != nil {
 			cancelReq()
 			_ = server.Close()
-			err = errors.Join(err, drainErr)
+			err = errors.Join(err, shutdownErr)
 		}
-		// Do not yield the writer lease while a detached terminal
-		// accounting operation can still be completing.
+		// The ingress handler remains active across hijack and terminal
+		// accounting. At the deadline, cancellation closes the wire
+		// endpoints, then the fixture still waits for detached settlement.
 		ingress.active.Wait()
+		if shutdownErr == nil && drainCtx.Err() != nil {
+			err = errors.Join(err,drainCtx.Err())
+		}
 		return err
 	})
 }
