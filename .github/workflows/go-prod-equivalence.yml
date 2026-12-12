@@ -1,21 +1,27 @@
-name: Production parity inventory and isolated disposer witness
+name: Guarded legacy disposal integration
 on:
   push:
     branches: [verify/go-prod-equivalence]
 permissions:
   contents: read
 jobs:
-  witness:
+  guarded:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify source pin and workflow-only delta
+      - name: Verify source pin and manifest
         run: |
-          test "$(git rev-parse HEAD^)" = "e0ef1f1ff7ece741a4da1e6eabadfae650e3ee71"
+          test "$(git rev-parse HEAD^)" = "d9b2519541c717f38c95e10a752d5d7a701412cc"
           test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/go-prod-equivalence.yml"
-      - name: Execute legacy disposer only against private synthetic SQLite
+      - name: Unguarded sensitivity control
         run: python3 -IB go-gateway/deploy/production-parity/disposer_witness.py
+      - name: Run guarded legacy logic in nonroot systemd unit on loopback only
+        run: |
+          sudo systemd-run --collect --wait --pipe --service-type=exec \
+            --uid="$(id -u)" --gid="$(id -g)" --working-directory="$PWD" \
+            --property=PrivateNetwork=yes --property=NoNewPrivileges=yes \
+            --property=UMask=0077 /usr/bin/python3 -IB "$PWD/go-gateway/deploy/production-parity/guard_integration.py"
