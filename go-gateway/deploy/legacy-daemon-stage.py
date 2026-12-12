@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import runpy
+from unittest.mock import patch
 import signal
 import socket
 import socketserver
@@ -19,7 +21,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-base, nginx, legacy, outer_net = sys.argv[1:]
+base, nginx, legacy, outer_net = sys.argv[1:5]
+go_bin = Path(sys.argv[5]).resolve(strict=True) if len(sys.argv) == 6 else None
+if go_bin is not None:
+    import tempfile
+    # Within PrivateTmp; only a disposable synthetic fixture may use this Go CLI.
+    private_state = tempfile.TemporaryDirectory(prefix="kivastep-stateproof-", dir="/tmp")
+    base = private_state.name
 base, legacy = Path(base).resolve(strict=True), Path(legacy).resolve(strict=True)
 assert base.name.startswith("kivastep-stateproof-") and stat.S_IMODE(base.stat().st_mode) == 0o700
 assert os.getuid() != 0 and Path("/proc/1/comm").read_text().strip() == "systemd"
@@ -32,21 +40,31 @@ from ledger import Ledger
 
 state, ready = base / "state.sqlite", base / "ready"
 enc, admin, upstream = base / "fixture-aead", base / "fixture-admin", base / "fixture-upstream"
-enc.write_bytes(secrets.token_bytes(32))
+enc.write_bytes(bytes([1]) * 32 if go_bin else secrets.token_bytes(32))
 admin.write_text(secrets.token_hex(24))
-upstream.write_text("mock-" + secrets.token_hex(20))
+upstream.write_text("synthetic-provider-fixture-not-a-secret" if go_bin else "mock-" + secrets.token_hex(20))
 assert all(stat.S_IMODE(f.stat().st_mode) == 0o600 for f in (enc, admin, upstream))
 assert not state.exists()
-member, token = Ledger(state, enc).create("synthetic-stage-member", 1000000)
+if go_bin:
+    # The executable rejects arbitrary keys. This patched generator is confined to
+    # disposable DB seeding, never imported into either real gateway process.
+    with patch.object(secrets, "token_urlsafe", return_value="fixture_b"):
+        member, token = Ledger(state, enc).create("synthetic-stage-member", 1000000)
+    assert token == "ksm_fixture_b"
+    marker = base / ".kivastep-stateproof"
+    with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write("KivaStep stateproof database (synthetic only)\n")
+else:
+    member, token = Ledger(state, enc).create("synthetic-stage-member", 1000000)
 db_identity = (state.stat().st_dev, state.stat().st_ino)
 cert, priv = base / "mock-ca.pem", base / "mock-ca.key"
 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                "-subj", "/CN=api.stepfun.com", "-addext", "subjectAltName=DNS:api.stepfun.com",
+                "-subj", "/CN=api.stepfun.com", "-addext", "subjectAltName=DNS:api.stepfun.com,IP:127.0.0.1",
                 "-keyout", str(priv), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(cert, priv)
 lock = threading.Lock()
-posts, mistakes = [], []
+posts, mistakes, quota_reads = [], [], []
 release = threading.Event()
 saw_first = threading.Event()
 
@@ -54,6 +72,23 @@ saw_first = threading.Event()
 class Origin(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        assert go_bin and self.path == "/step_plan/v1/usage"
+        assert self.headers.get("Authorization") == "Bearer " + upstream.read_text()
+        with lock:
+            quota_reads.append(self.path)
+            i = len(quota_reads)
+        assert 1 <= i <= 2
+        obj = {"schema_version":1,"scope":"personal_account","observed_at_ms":1700000000000+i,
+               "quota":{"state":"known","allowed":True,"credit_buckets":[
+                   {"type":"daily","total":"1000000","remaining":str(1000000-394*(i-1))}]}}
+        data = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_POST(self):
         assert self.path == "/step_plan/v1/chat/completions"
@@ -66,11 +101,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("X-Request-ID", "fixture-stage-one")
         self.end_headers()
-        frame = dict(id="fixture-stage-one", model="step-5", choices=[{"index": 0, "delta": {"content": "fixture-first"}}])
+        frame = dict(id="fixture-stage-" + str(len(posts)), model="step-5", choices=[{"index": 0, "delta": {"content": "fixture-first"}}])
         self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
         self.wfile.flush()
         assert release.wait(20)
-        frame.update(choices=[], usage=dict(prompt_tokens=42, completion_tokens=5, total_tokens=47, cached_tokens=0))
+        frame.update(choices=[], usage=dict(prompt_tokens=69, completion_tokens=5, total_tokens=74, prompt_tokens_details={"cached_tokens": 30}))
         self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\ndata: [DONE]\n\n")
         self.wfile.flush()
 
@@ -203,6 +238,9 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalOnlyConnect) as mock
                         future.result(timeout=8)
                     assert rows() == [("settled", 394, "stream_done_usage")], rows()
                     assert len(posts) == 1 and not mistakes, mistakes
+                    if go_bin:
+                        handoff = runpy.run_path(str(Path(__file__).resolve().parent / "roundtrip-handoff.py"))["run_handoff"]
+                        handoff(globals(), locals())
                 finally:
                     release.set()
                     proxy.terminate()
@@ -214,10 +252,11 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalOnlyConnect) as mock
             gateway.wait(timeout=6)
         with Path(str(state) + ".lock").open("a") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert rows() == [("settled", 394, "stream_done_usage")]
+        expected = 3 if go_bin else 1
+        assert rows() == [("settled", 394, "stream_done_usage")] * expected
         assert db_identity == (state.stat().st_dev, state.stat().st_ino)
 print(json.dumps({"legacy":"085e09a","actual_gateway_entry":True,"systemd_uid":os.getuid(),"egress":"lo-only",
                   "tls":"verified ephemeral CA","nginx":"graceful reload","bad_auth":401,"maintenance":503,
-                  "posts":len(posts),"held_sse_drained":True,"done_frames":1,"settled":394,
+                  "posts":len(posts),"held_sse_drained":True,"done_frames":len(posts),"settled_each":394,
                   "inflight_after":0,"same_db_inode":True,"legacy_lock_released":True,
-                  "scope":"Python side only; no Go takeover, WS, timers, real quota, or production target"}))
+                  "scope":"Python-only stage" if not go_bin else "pinned Python to Go fixture to Python; Chat SSE only, no WS/timer or target proof"}))
