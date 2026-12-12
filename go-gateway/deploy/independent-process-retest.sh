@@ -42,8 +42,6 @@ git_at() {
 [[ "$(git_at "$candidate" rev-parse HEAD)" == "$target" ]] || die "candidate checkout HEAD is not $target"
 [[ "$(git_at "$checked_legacy" rev-parse HEAD)" == "$legacy" ]] || die "legacy checkout HEAD is not $legacy"
 [[ -f "$archive" ]] || die "Go archive must be a regular file"
-read -r archive_digest _ <<< "$(sha256sum -- "$archive")"
-[[ "$archive_digest" == "$go_archive_sha" ]] || die "Go archive SHA-256 mismatch"
 [[ -d "$mod" ]] || die "module download cache must be a directory"
 non_file="$(find -P "$mod" ! -type d ! -type f -print -quit)" || die "cannot examine module cache"
 [[ -z "$non_file" ]] || die "module cache contains a symlink or special file"
@@ -52,6 +50,8 @@ outer="$(mktemp -d /tmp/kivastep-independent.XXXXXXXX)"
 trap 'rm -rf -- "$outer"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+cp -- "$archive" "$outer/go.tgz"
+printf '%s  %s\n' "$go_archive_sha" "$outer/go.tgz" | sha256sum --check --strict
 work="$outer/private"
 mkdir -p "$work"/{source,legacy,sdk,home,tmp,gopath,build-cache,mod/cache}
 git_at "$candidate" archive --format=tar "$target" go-gateway ledger.py |
@@ -65,7 +65,8 @@ printf '%s  %s\n' "$ledger_sha" "$work/legacy/ledger.py" "$ledger_sha" "$work/so
     sha256sum --check --strict
 cp -R -- "$mod" "$work/mod/cache/download"
 chmod -R -- u+rwX,go-rwx "$work/mod"
-tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$work/sdk"
+tar -xzf "$outer/go.tgz" --no-same-owner --no-same-permissions -C "$work/sdk"
+rm -- "$outer/go.tgz"
 chown -hR -- "$uid:$gid" "$work"
 # The root-owned outer directory cannot be changed by the selected user.
 # Only that user may access its 0700 child.
