@@ -180,7 +180,8 @@ def rows():
 
 conf = base / "stage-nginx.conf"
 def write_config(port, closed):
-    admission = "return 503;" if closed else f"proxy_buffering off; proxy_pass http://127.0.0.1:{port}/v1/chat/completions;"
+    assert not closed  # backend changes only with admissions closed and drained
+    admission = f"if (-f {base}/admission.closed) {{ return 503; }} proxy_buffering off; proxy_pass http://127.0.0.1:{port}/v1/chat/completions;"
     cfg = f"""daemon off;
 pid {base}/nginx.pid;
 error_log stderr error;
@@ -190,7 +191,7 @@ http {{
   client_body_temp_path {base}/client; proxy_temp_path {base}/proxy;
   fastcgi_temp_path {base}/fastcgi; uwsgi_temp_path {base}/uwsgi; scgi_temp_path {base}/scgi;
   server {{ listen 127.0.0.1:19091;
-    location = /mode {{ return {202 if closed else 204}; }}
+    location = /mode {{ if (-f {base}/admission.closed) {{ return 202; }} return 204; }}
     location = /step_plan/v1/chat/completions {{ client_max_body_size 16m;
       proxy_read_timeout 300s; proxy_send_timeout 300s; proxy_request_buffering on;
       proxy_next_upstream off; {admission} }}
@@ -234,8 +235,7 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalOnlyConnect) as mock
                         try:
                             assert saw_first.wait(7), "first SSE frame not delivered"
                             assert [r[0] for r in rows()] == ["inflight"] and len(posts) == 1
-                            write_config(port, True)
-                            proxy.send_signal(signal.SIGHUP)
+                            (base / "admission.closed").touch(exist_ok=False)
                             wait_for(lambda: request(19091, "GET", "/mode")[0] == 202, "graceful maintenance reload")
                             assert request(19091, "POST", "/step_plan/v1/chat/completions", payload, headers)[0] == 503
                             assert len(posts) == 1 and [r[0] for r in rows()] == ["inflight"]
@@ -262,7 +262,7 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalOnlyConnect) as mock
         assert rows() == [("settled", 394, "stream_done_usage")] * expected
         assert db_identity == (state.stat().st_dev, state.stat().st_ino)
 print(json.dumps({"legacy":"085e09a","actual_gateway_entry":True,"systemd_uid":os.getuid(),"egress":"lo-only",
-                  "tls":"verified ephemeral CA","nginx":"graceful reload","bad_auth":401,"maintenance":503,
+                  "tls":"verified ephemeral CA","nginx":"atomic gate then drained backend reload","bad_auth":401,"maintenance":503,
                   "posts":len(posts),"held_sse_drained":True,"done_frames":len(posts),"settled_each":394,
                   "inflight_after":0,"same_db_inode":True,"legacy_lock_released":True,
                   "scope":"Python-only stage" if not go_bin else "pinned Python to Go fixture to Python; Chat SSE only, no WS/timer or target proof"}))

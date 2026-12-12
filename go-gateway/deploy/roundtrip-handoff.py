@@ -51,8 +51,26 @@ def run_handoff(g, local):
                 return False
 
         def edge_mode(port, closed):
-            g["write_config"](port, closed)
-            edge.send_signal(signal.SIGHUP)
+            gate = base / "admission.closed"
+            if closed:
+                gate.touch(exist_ok=False)
+            else:
+                assert gate.exists() and ("inflight" not in [r[0] for r in rows()])
+                # New-worker readiness alone does not retire the old accept socket.
+                # All generations see the same per-request gate. Keep it closed until
+                # every previously accepting worker has exited, not merely until one
+                # probe happens to hit a worker with the new backend.
+                children = Path(f"/proc/{edge.pid}/task/{edge.pid}/children")
+                prior = set(children.read_text().split())
+                assert prior
+                g["write_config"](port, False)
+                edge.send_signal(signal.SIGHUP)
+                def fresh_generation():
+                    current = set(children.read_text().split())
+                    return bool(current) and current.isdisjoint(prior)
+                wait(fresh_generation, "old Nginx worker still active; gate stays closed")
+                assert req(19091, "GET", "/mode")[0] == 202
+                gate.unlink()
             wait(lambda: req(19091, "GET", "/mode")[0] == (202 if closed else 204), "edge did not switch")
 
         def drain_request(port, index, daemon, stop_during):
