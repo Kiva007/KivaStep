@@ -126,6 +126,10 @@ func (g *fixtureIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !rtLoopback(r.RemoteAddr) || !panelFixtureHost.MatchString(r.Host) ||
 		r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
 		w.Header().Set("Connection", "close")
+		if fixtureMemberInfoPath(r.URL.EscapedPath()) {
+			fixtureMemberInfoError(w, 403, "local_host_required")
+			return
+		}
 		http.Error(w, "loopback only", http.StatusForbidden)
 		return
 	}
@@ -235,6 +239,8 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "no-store")
 				_, _ = io.WriteString(w, "{\"status\":\"ok\",\"mode\":\"synthetic-go-fixture\"}\n")
+			case "/v1/models", "/step_plan/v1/models", "/v1/usage", "/step_plan/v1/usage":
+				l.fixtureMemberInfo(w, r)
 			case "/step_plan/v1/chat/completions", "/v1/chat/completions":
 				completion.ServeHTTP(w, r)
 			case "/step_plan/v1/messages", "/v1/messages":
