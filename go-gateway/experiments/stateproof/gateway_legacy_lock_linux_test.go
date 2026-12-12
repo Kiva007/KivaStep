@@ -54,7 +54,7 @@ func TestSyntheticGatewayFencesPinnedPython(t *testing.T) {
 	ready := filepath.Join(dir, "python-ready")
 	admin := filepath.Join(dir, "synthetic-panel-password")
 	key := filepath.Join(dir, "synthetic-upstream-key")
-	for path, value := range map[string]string{admin: FixtureAdminPassword+"\n", key: FixtureProviderKey+"\n"} {
+	for path, value := range map[string]string{admin: FixtureAdminPassword + "\n", key: FixtureProviderKey + "\n"} {
 		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +86,7 @@ func TestSyntheticGatewayFencesPinnedPython(t *testing.T) {
 	}
 	health := func(port string) {
 		t.Helper()
-		client := &http.Client{Timeout: 3*time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+		client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
 		req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:"+port+"/healthz", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -112,7 +112,7 @@ func TestSyntheticGatewayFencesPinnedPython(t *testing.T) {
 		t.Cleanup(func() { _ = cmd.Process.Kill() })
 		ended := make(chan error, 1)
 		go func() { ended <- cmd.Wait(); close(ended) }()
-		tick := time.NewTicker(20*time.Millisecond)
+		tick := time.NewTicker(20 * time.Millisecond)
 		defer tick.Stop()
 		for {
 			if raw, err := os.ReadFile(ready); err == nil {
