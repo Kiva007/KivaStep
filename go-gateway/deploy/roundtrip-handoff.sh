@@ -2,9 +2,9 @@
 # Isolated stage 1 only. No production configuration, credentials, or database.
 set -Eeuo pipefail
 umask 077
-[[ "$(id -u)" != 0 && "${GITHUB_ACTIONS:-}" = true && "${RUNNER_ENVIRONMENT:-}" = github-hosted ]]
-[[ "$(cat /proc/1/comm)" = systemd && ! -e /etc/kivastep-prod && ! -e /var/lib/kivastep-prod ]]
-[[ "$(git -C "$GITHUB_WORKSPACE/pinned-legacy" rev-parse HEAD)" = 085e09a14892805db2cdd11abee9fe71d68c1d9a ]]
+source "$(dirname -- "${BASH_SOURCE[0]}")/rehearsal-host-guard.sh"
+rehearsal_guard
+cd "$GITHUB_WORKSPACE"
 base=$(mktemp -d "$RUNNER_TEMP/kivastep-stateproof-XXXXXXXX")
 trap 'rm -rf -- "$base"' EXIT
 nginx=$(command -v nginx || :)
@@ -19,7 +19,7 @@ test -x "$nginx"
 units=$(systemctl list-units --all --no-legend)
 if grep -Ei '(kivastep|stepfun).*(dispos|unknown).*[.](service|timer)' <<< "$units" >/dev/null; then exit 1; fi
 sudo -n systemd-run --quiet --pipe --wait --collect \
-  --unit="kivastep-python-stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+  --unit="kivastep-python-stage-${base##*-}" \
   -p "User=$(id -un)" -p "Group=$(id -gn)" -p UMask=0077 -p NoNewPrivileges=yes \
   -p ProtectSystem=strict -p "ReadWritePaths=$base" -p PrivateNetwork=yes \
   -p PrivateTmp=yes -p RuntimeMaxSec=120s /usr/bin/python3 -I -B \

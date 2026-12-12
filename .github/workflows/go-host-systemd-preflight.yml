@@ -51,3 +51,33 @@ jobs:
         run: go-gateway/deploy/roundtrip-handoff.sh
       - name: Independent transient timer drain and guarded rollback sensitivity
         run: bash go-gateway/deploy/guarded-job-rehearsal.sh
+
+      - name: Exercise the confirmed disposable VM path without hosted runner variables
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          manual_rt=$(mktemp -d "$HOME/kivastep-rehearsal-XXXXXXXX")
+          marker=/run/kivastep-disposable-rehearsal
+          actual=$(cat /proc/sys/kernel/hostname)
+          test ! -e "$marker" && test ! -L "$marker"
+          cleanup() { sudo -n rm -f -- "$marker"; rm -rf -- "$manual_rt"; }
+          trap cleanup EXIT
+          mkdir -m 700 "$manual_rt/roundtrip-artifacts"
+          install -m 700 "$RUNNER_TEMP/roundtrip-artifacts/kivastep-go-fixture" "$manual_rt/roundtrip-artifacts/"
+          if ! command -v nginx >/dev/null; then
+            (cd "$manual_rt" && apt-get download nginx && dpkg-deb -x ./nginx_*.deb pkg)
+            export PATH="$manual_rt/pkg/usr/sbin:$PATH"
+          fi
+          try_guard() {
+            env -u GITHUB_ACTIONS -u RUNNER_ENVIRONMENT \
+              KIVASTEP_DISPOSABLE_HOST=1 KIVASTEP_CONFIRM_HOSTNAME="$1" RUNNER_TEMP="$manual_rt" bash "$2"
+          }
+          if try_guard "wrong-$actual" go-gateway/deploy/roundtrip-handoff.sh > "$manual_rt/wrong.log" 2>&1; then exit 1; fi
+          grep -Fq 'hostname confirmation does not match' "$manual_rt/wrong.log"
+          if try_guard "$actual" go-gateway/deploy/roundtrip-handoff.sh > "$manual_rt/missing.log" 2>&1; then exit 1; fi
+          grep -Fq 'missing root-owned disposable-host marker' "$manual_rt/missing.log"
+          printf '%s\n' "$actual" > "$manual_rt/host"
+          sudo -n install -o root -g root -m 0444 "$manual_rt/host" "$marker"
+          try_guard "$actual" go-gateway/deploy/roundtrip-handoff.sh
+          try_guard "$actual" go-gateway/deploy/guarded-job-rehearsal.sh

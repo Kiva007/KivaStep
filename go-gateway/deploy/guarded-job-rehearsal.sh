@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Disposable hosted VM only; nothing here manages a deployed gateway or cron.
+# Disposable VM only; nothing here manages a deployed gateway or cron.
 set -Eeuo pipefail
 umask 077
-[[ $(id -u) != 0 && ${GITHUB_ACTIONS:-} = true && ${RUNNER_ENVIRONMENT:-} = github-hosted ]]
-[[ $(cat /proc/1/comm) = systemd && ! -e /etc/kivastep-prod && ! -e /var/lib/kivastep-prod ]]
-[[ $(git -C pinned-go rev-parse HEAD) = "$GO_FIXTURE_SHA" && $(git -C pinned-legacy rev-parse HEAD) = 085e09a14892805db2cdd11abee9fe71d68c1d9a ]]
+source "$(dirname -- "${BASH_SOURCE[0]}")/rehearsal-host-guard.sh"
+rehearsal_guard
+cd "$GITHUB_WORKSPACE"
 d=$(mktemp -d /tmp/kivastep-stateproof-timer-XXXXXXXX)
-t=kivastep-synthetic-job-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+t=kivastep-synthetic-job-${d##*-}
 w=${t}-go; helper="$PWD/go-gateway/deploy/guarded-job-fixture.py"
 go="$RUNNER_TEMP/roundtrip-artifacts/kivastep-go-fixture"
 cleanup(){ sudo -n systemctl stop "$t.timer" "$t.service" "$w.service" >/dev/null 2>&1 || :; rm -rf -- "$d"; }
