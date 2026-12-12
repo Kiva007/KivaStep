@@ -1,0 +1,21 @@
+name: Production parity inventory and isolated disposer witness
+on:
+  push:
+    branches: [verify/go-prod-equivalence]
+permissions:
+  contents: read
+jobs:
+  witness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source pin and workflow-only delta
+        run: |
+          test "$(git rev-parse HEAD^)" = "e0ef1f1ff7ece741a4da1e6eabadfae650e3ee71"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/go-prod-equivalence.yml"
+      - name: Execute legacy disposer only against private synthetic SQLite
+        run: python3 -IB go-gateway/deploy/production-parity/disposer_witness.py
