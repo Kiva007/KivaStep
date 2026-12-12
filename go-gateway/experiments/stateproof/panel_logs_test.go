@@ -44,9 +44,14 @@ func TestSyntheticPanelHTTPEntryAndConnection(t *testing.T) {
 func TestSyntheticPanelHTTPLogScopeAndPagination(t *testing.T) {
 	l, srv := syntheticPanelFixture(t)
 	ctx := context.Background()
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
 	testExec := func(q string, args ...any) {
 		t.Helper()
-		if _, err := l.db.ExecContext(ctx, q, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -58,6 +63,9 @@ WHERE id='panel-2'`)
 	for i := 0; i < 32; i++ {
 		testExec(`INSERT INTO requests (id,member_id,key_id,period,model,reserved,status,at,client)
 VALUES (?,'member-a','key-a','2027-01','step-5',5,'unknown',?,?)`, fmt.Sprintf("panel-extra-%02d", i), firstMonth, fmt.Sprintf("Alpha extra %02d", i))
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	get := func(path, user, pass string) string {
 		t.Helper()
