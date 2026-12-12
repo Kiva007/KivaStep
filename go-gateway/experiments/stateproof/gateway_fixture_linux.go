@@ -38,11 +38,11 @@ const (
 )
 
 type FixtureGatewayConfig struct {
-	StateDir string // private directory named /tmp/kivastep-stateproof-*
-	Listen   string // 127.0.0.1:0 is preferred
-	Mock     string // literal 127.0.0.1:nonzero TLS mock; no URL or fallback
-	EnableAudioChat bool // opt-in; only synthetic member-a
-	EnableRealtime bool // opt-in; only synthetic fixture member/key
+	StateDir        string // private directory named /tmp/kivastep-stateproof-*
+	Listen          string // 127.0.0.1:0 is preferred
+	Mock            string // literal 127.0.0.1:nonzero TLS mock; no URL or fallback
+	EnableAudioChat bool   // opt-in; only synthetic member-a
+	EnableRealtime  bool   // opt-in; only synthetic fixture member/key
 }
 
 func fixturePort(address string, allowZero bool) bool {
@@ -205,17 +205,17 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				if model != audiochat.Model {
 					return false
 				}
-				talk.ServeAdmitted(w,r,body,member,token,start)
+				talk.ServeAdmitted(w, r, body, member, token, start)
 				return true
 			}
 		}
 		var realtimeRoute http.Handler
 		if cfg.EnableRealtime {
-			origin, err := chat.NewRealtimeWireFixture(cfg.Mock,roots,5*time.Second)
+			origin, err := chat.NewRealtimeWireFixture(cfg.Mock, roots, 5*time.Second)
 			if err != nil {
 				return err
 			}
-			realtimeRoute = realtimeHTTPFixture{enabled:true,state:l,slots:slots,origin:origin}
+			realtimeRoute = realtimeHTTPFixture{enabled: true, state: l, slots: slots, origin: origin}
 		}
 		message := &messages.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
 		// The old audio proofs settle durably but have not yet been ported
@@ -241,10 +241,10 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				message.ServeHTTP(w, r)
 			case "/step_plan/v1/realtime", rtFixturePath:
 				if realtimeRoute == nil {
-					http.NotFound(w,r)
+					http.NotFound(w, r)
 					return
 				}
-				fixturePath(realtimeRoute,rtFixturePath)(w,r)
+				fixturePath(realtimeRoute, rtFixturePath)(w, r)
 			case tts.StepPlanPath, tts.Route:
 				fixturePath(speak, tts.Route)(w, r)
 			case asr.StepPlanPath, asr.Route:
@@ -290,7 +290,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		defer cancelDrain()
 		// net/http ignores hijacked WebSockets. Trigger cancellation even
 		// when Shutdown returns before an accepted WebSocket has drained.
-		stopDeadline := context.AfterFunc(drainCtx,cancelReq)
+		stopDeadline := context.AfterFunc(drainCtx, cancelReq)
 		defer stopDeadline()
 		shutdownErr := server.Shutdown(drainCtx)
 		if shutdownErr != nil {
@@ -303,7 +303,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		// endpoints, then the fixture still waits for detached settlement.
 		ingress.active.Wait()
 		if shutdownErr == nil && drainCtx.Err() != nil {
-			err = errors.Join(err,drainCtx.Err())
+			err = errors.Join(err, drainCtx.Err())
 		}
 		return err
 	})

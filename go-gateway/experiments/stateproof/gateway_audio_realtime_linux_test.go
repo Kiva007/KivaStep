@@ -89,7 +89,7 @@ func TestSyntheticGatewayAudioChatRealtimeDrain(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == probe.UsagePath:
 			n := probeGets.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_,_ = fmt.Fprintf(w, `{"schema_version":1,"scope":"personal_account","observed_at_ms":%d,"quota":{"state":"known","allowed":true,"credit_buckets":[{"type":"daily","total":"100000","remaining":"%d"}]}}`,n,100000-n)
+			_, _ = fmt.Fprintf(w, `{"schema_version":1,"scope":"personal_account","observed_at_ms":%d,"quota":{"state":"known","allowed":true,"credit_buckets":[{"type":"daily","total":"100000","remaining":"%d"}]}}`, n, 100000-n)
 		case r.Method == http.MethodPost && r.URL.Path == audiochat.StepPlanPath:
 			call := audioPosts.Add(1)
 			if probeGets.Load() != call*2-1 {
@@ -184,7 +184,7 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 				t.Error("Realtime extra terminal/client event reached upstream")
 			}
 		default:
-			t.Errorf("unexpected assembling mock request: %s %s",r.Method,r.URL.Path)
+			t.Errorf("unexpected assembling mock request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(404)
 		}
 	}))
@@ -230,7 +230,7 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 		t.Fatal("fixture readiness deadline")
 	}
 	base := "http://" + host
-	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, Timeout: 4*time.Second}
+	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, Timeout: 4 * time.Second}
 	request := func(method, path, body, key string, upgrade bool) assemblyResponse {
 		req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
 		if err != nil {
@@ -319,7 +319,7 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	stopIngress := time.Now().Add(3*time.Second)
+	stopIngress := time.Now().Add(3 * time.Second)
 	for {
 		result := request("GET", "/healthz", "", "", false)
 		if result.err != nil || result.status == 503 {

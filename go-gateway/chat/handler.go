@@ -78,12 +78,12 @@ const (
 type FixtureSpecialization func(http.ResponseWriter, *http.Request, string, []byte, AdmissionMember, string, time.Time) bool
 
 type Handler struct {
-	Transport       *LocalTransport
-	Ledger          Admission
-	Slots           *Slots           // share across sibling routes in one gateway
-	localSlots      Slots            // standalone Chat demo default
-	OutputLimits    map[string]int64 // optional parity fixture caps, not official specifications
-	EnableNonstream bool             // opt in only for isolated loopback fixtures
+	Transport             *LocalTransport
+	Ledger                Admission
+	Slots                 *Slots           // share across sibling routes in one gateway
+	localSlots            Slots            // standalone Chat demo default
+	OutputLimits          map[string]int64 // optional parity fixture caps, not official specifications
+	EnableNonstream       bool             // opt in only for isolated loopback fixtures
 	FixtureSpecialization FixtureSpecialization
 }
 
