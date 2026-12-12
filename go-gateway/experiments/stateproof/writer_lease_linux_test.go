@@ -191,6 +191,26 @@ func TestSyntheticWriterLeaseRejectsUnsafePaths(t *testing.T) {
 	}
 
 	oracle(t, "seed", dir)
+	marker := filepath.Join(dir, ".kivastep-stateproof")
+	markerInfo, err := os.Stat(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if markerInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("fixture marker permissions: %o", markerInfo.Mode().Perm())
+	}
+	if err := os.Chmod(marker, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(dir); !errors.Is(err, errNotSynthetic) {
+		t.Fatalf("group-writable marker: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, syntheticWriterLock)); !os.IsNotExist(err) {
+		t.Fatalf("created lock with a group-writable marker: %v", err)
+	}
+	if err := os.Chmod(marker, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	alias := filepath.Join(t.TempDir(), "alias")
 	if err := os.Symlink(dir, alias); err != nil {
 		t.Fatal(err)

@@ -32,7 +32,10 @@ def seed():
     assert not DB.exists() and not SENTINEL.exists() and not TEST_KEY.exists()
     DIR.chmod(0o700)
     TEST_KEY.write_bytes(b"\x01"*32)
-    SENTINEL.write_text(EXPECTED)
+    fd = os.open(SENTINEL, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as marker:
+        os.fchmod(marker.fileno(), 0o600)
+        marker.write(EXPECTED)
     ledger = current.Ledger(DB, TEST_KEY)
     vals = [("member-a", "ksm_fixture_a", 200, 1, 0), ("member-x", "ksm_fixture_x", 400, 1, 0),
             ("member-d", "ksm_fixture_disabled", 50, 0, 0), ("member-deleted", "ksm_fixture_deleted", 50, 1, 1)]
