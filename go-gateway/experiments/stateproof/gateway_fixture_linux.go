@@ -249,7 +249,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				fixturePath(speak, tts.Route)(w, r)
 			case asr.StepPlanPath, asr.Route:
 				fixturePath(recognize, asr.Route)(w, r)
-			case "/admin", "/admin/", "/admin/user", "/admin/members", "/user", "/user/", "/user/keys", "/dashboard", "/dashboard/":
+			case "/logout", "/admin/logout", "/admin/key", "/user/key", "/admin", "/admin/", "/admin/user", "/admin/members", "/user", "/user/", "/user/keys", "/dashboard", "/dashboard/":
 				panel.ServeHTTP(w, r)
 			default:
 				http.NotFound(w, r)
