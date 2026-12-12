@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: 33a949989992c3d61610593f7b868f92f848f243
+      REVIEWED_SHA: ea2639961bc67d5d58f0212988c3a7122becba3b
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -73,6 +73,11 @@ jobs:
           test "$(go env GOMOD)" = "$PWD/go.mod"
           for f in gateway_fixture_linux.go gateway_fixture_linux_test.go cmd/kivastep-go-fixture/main.go; do
             test -z "$(gofmt -l "$f")"
+          done
+          for f in writer_lease_linux.go gateway_legacy_lock_linux_test.go; do
+            printf 'ASSEMBLYFMT %s ' "$f"
+            gofmt "$f" | base64 -w0
+            echo
           done
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
           go mod download all
@@ -168,6 +173,7 @@ jobs:
               "TestRealtimeCancelAndMalformedTerminalNeverDebit",
               "TestRealtimeUsageExactBoundaries",
               "TestSyntheticGatewayExecutable",
+              "TestSyntheticGatewayFencesPinnedPython",
               "TestSyntheticPanelHTTPEntryAndConnection",
               "TestSyntheticPanelHTTPLogScopeAndPagination",
               "TestSyntheticPanelHTTPOverviewScoping",
