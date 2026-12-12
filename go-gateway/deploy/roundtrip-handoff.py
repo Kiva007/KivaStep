@@ -19,6 +19,9 @@ def run_handoff(g, local):
     assert base.parent == Path("/tmp") and base.name.startswith("kivastep-stateproof-")
     assert go.is_file() and not go.is_symlink()
     rows, req, wait = g["rows"], g["request"], g["wait_for"]
+    def rows():
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+            return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE model='step-5' ORDER BY rowid").fetchall()
     stopped, first = g["release"], g["saw_first"]
     posts, probes = g["posts"], g["quota_reads"]
     py_args, env = local["args"], local["env"]
@@ -30,7 +33,7 @@ def run_handoff(g, local):
     direct = http.server.ThreadingHTTPServer(("127.0.0.1", 0), g["Origin"])
     direct.socket = g["tls"].wrap_socket(direct.socket, server_side=True)
     threading.Thread(target=direct.serve_forever, daemon=True).start()
-    go_args = [str(go), "-state-dir", str(base), "-mock", f"127.0.0.1:{direct.server_port}", "-listen", "127.0.0.1:0"]
+    go_args = [str(go), "-state-dir", str(base), "-mock", f"127.0.0.1:{direct.server_port}", "-listen", "127.0.0.1:0","-realtime"]
     go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8"}
     try:
         # Run only against a pin whose common-lock and startup refusals passed preflight.
@@ -123,7 +126,8 @@ def run_handoff(g, local):
                 assert conflict.returncode != 0 and not other_ready.exists()
                 assert b"another gateway owns this state" in conflict.stderr
                 assert rows() == [settled] and not probes and len(posts) == 1
-                drain_request(port, 1, daemon, True)
+                drain_request(port, 1, daemon, False)
+                g["ws"]["roundtrip"](g["ws_state"], port, edge_mode, daemon, guarded_db_lock)
             finally:
                 stopped.set()
                 if daemon.poll() is None:
@@ -148,7 +152,8 @@ def run_handoff(g, local):
         assert not guarded_db_lock()
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
             distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests").fetchone()
-            assert (distinct,count,total)==(3,3,1182)
+            assert (distinct,count,total)==(4,4,2689)
+            assert g["ws_state"].witness()==[("settled",1507,"finalized")]
             go_rows = c.execute("SELECT count(*) FROM requests r JOIN go_dispatch d ON r.id=d.request_id "
                                 "WHERE d.phase='finalized' AND r.probe_delta=394 AND r.probe_status='ok'").fetchone()[0]
             assert go_rows == 1
@@ -156,7 +161,7 @@ def run_handoff(g, local):
         assert not g["mistakes"]
         print(json.dumps({"sequence":["python","go-fixture","python"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
-                          "settled_credits":[394,394,394],"row_ids_distinct":3,"go_post_pre_quota_gets":2,
+                          "settled_credits":[394,394,394],"row_ids_distinct":4,"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_post_pre_quota_gets":2,
                           "go_finalized_probe":394,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:

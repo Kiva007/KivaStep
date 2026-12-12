@@ -48,7 +48,7 @@ assert not state.exists()
 if go_bin:
     # The executable rejects arbitrary keys. This patched generator is confined to
     # disposable DB seeding, never imported into either real gateway process.
-    with patch.object(secrets, "token_urlsafe", return_value="fixture_b"):
+    with patch.object(secrets, "token_urlsafe", return_value="fixture_b"), patch.object(secrets, "token_hex", side_effect=["member-a","fixture-key-b"]):
         member, token = Ledger(state, enc).create("synthetic-stage-member", 1000000)
     assert token == "ksm_fixture_b"
     marker = base / ".kivastep-stateproof"
@@ -56,6 +56,9 @@ if go_bin:
         f.write("KivaStep stateproof database (synthetic only)\n")
 else:
     member, token = Ledger(state, enc).create("synthetic-stage-member", 1000000)
+if go_bin:
+    ws = runpy.run_path(str(Path(__file__).resolve().parent / "nginx-ws-proof.py"))
+    ws_state = ws["Session"](state)
 db_identity = (state.stat().st_dev, state.stat().st_ino)
 cert, priv = base / "mock-ca.pem", base / "mock-ca.key"
 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -74,6 +77,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if go_bin and self.path==ws["PATH"]:
+            return ws["origin"](self,ws_state)
         assert go_bin and self.path == "/step_plan/v1/usage"
         assert self.headers.get("Authorization") == "Bearer " + upstream.read_text()
         with lock:
@@ -195,6 +200,7 @@ http {{
     location = /step_plan/v1/chat/completions {{ client_max_body_size 16m;
       proxy_read_timeout 300s; proxy_send_timeout 300s; proxy_request_buffering on;
       proxy_next_upstream off; {admission} }}
+    location = /step_plan/v1/realtime {{ if (-f {base}/admission.closed) {{ return 503; }} proxy_http_version 1.1; proxy_pass http://127.0.0.1:{port}; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_buffering off; proxy_next_upstream off; }}
     location / {{ return 404; }}
   }}
 }}
@@ -259,10 +265,12 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalOnlyConnect) as mock
         with Path(str(state) + ".lock").open("a") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         expected = 3 if go_bin else 1
-        assert rows() == [("settled", 394, "stream_done_usage")] * expected
+        chat_rows=[r for r in rows() if r[2]=="stream_done_usage"]
+        assert chat_rows == [("settled", 394, "stream_done_usage")] * expected
+        if go_bin: assert len(rows())==4 and ws_state.witness()==[("settled",1507,"finalized")]
         assert db_identity == (state.stat().st_dev, state.stat().st_ino)
 print(json.dumps({"legacy":"085e09a","actual_gateway_entry":True,"systemd_uid":os.getuid(),"egress":"lo-only",
                   "tls":"verified ephemeral CA","nginx":"atomic gate then drained backend reload","bad_auth":401,"maintenance":503,
                   "posts":len(posts),"held_sse_drained":True,"done_frames":len(posts),"settled_each":394,
                   "inflight_after":0,"same_db_inode":True,"legacy_lock_released":True,
-                  "scope":"Python-only stage" if not go_bin else "pinned Python to Go fixture to Python; Chat SSE only, no WS/timer or target proof"}))
+                  "scope":"Python-only stage" if not go_bin else "pinned Python to Go fixture to Python; Chat SSE and single opt-in WS drain; no production target proof"}))
