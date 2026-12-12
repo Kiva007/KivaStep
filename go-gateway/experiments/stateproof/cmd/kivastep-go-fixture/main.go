@@ -19,6 +19,8 @@ func main() {
 	flag.StringVar(&cfg.StateDir, "state-dir", "", "marked private /tmp/kivastep-stateproof-* directory")
 	flag.StringVar(&cfg.Listen, "listen", "127.0.0.1:0", "IPv4 loopback listen address")
 	flag.StringVar(&cfg.Mock, "mock", "", "IPv4 loopback HTTPS fixture address")
+	flag.BoolVar(&cfg.EnableAudioChat, "audio-chat", false, "enable synthetic Audio Chat for the seeded test member")
+	flag.BoolVar(&cfg.EnableRealtime, "realtime", false, "enable synthetic Realtime for the seeded test key")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
