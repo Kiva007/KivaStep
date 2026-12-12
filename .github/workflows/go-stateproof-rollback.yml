@@ -1,8 +1,8 @@
-name: Go isolated Chat and Messages route proof
+name: Go isolated member information HTTP parity
 
 on:
   push:
-    branches: ['refactor/go-full-replacement-proof']
+    branches: ['verify/go-gateway-member-info']
     paths: ['.github/workflows/go-stateproof-rollback.yml']
 
 permissions:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/refactor/go-full-replacement-proof' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-gateway-member-info' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: 1da376379de70907cc3d31c45025eac86541abbc
+      REVIEWED_SHA: 84a28d2406af623b2b8220487fdf96266c68c3e1
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -58,7 +58,7 @@ jobs:
           test "$(git -C legacy-oracle rev-parse HEAD)" = "$LEGACY_SHA"
           printf '%s  %s\n' "$LEGACY_LEDGER_SHA" "$PWD/legacy-oracle/ledger.py" | sha256sum --check --strict
           sudo apt-get -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux patch nginx
+          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux
           python3 -I -B -c 'import cryptography'
           test "$(uname -m)" = x86_64
           d="$RUNNER_TEMP/stateproof"
@@ -77,7 +77,16 @@ jobs:
           go mod verify
           git diff --exit-code -- go.mod go.sum
           printf 'candidate=%s\nlegacy=%s\nlegacy_ledger_sha=%s\ngo=go%s\n' "$GITHUB_SHA" "$LEGACY_SHA" "$LEGACY_LEDGER_SHA" "$GO_VERSION" > "$d/report/provenance.txt"
-      - name: Run nested module in a loopback-only network namespace
+      - name: Emit reviewed Go formatting with pinned compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/stateproof/sdk/go/bin/gofmt"
+          cd candidate/go-gateway/experiments/stateproof
+          for f in gateway_fixture_linux.go gateway_member_info_linux.go gateway_member_info_linux_test.go; do
+            "$p" "$f" | base64 -w72 | sed "s|^|MEMBER_FMT:$f:|"
+          done
+      - name: Run exact member info oracle under loopback-only network
         shell: bash
         run: |
           set -euo pipefail
@@ -90,138 +99,24 @@ jobs:
             test -z "$(/usr/sbin/ip -6 route show default)"
             exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
               --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
-              /usr/bin/env -i PATH="$4/sdk/go/bin:/usr/sbin:/usr/bin:/bin" KIVASTEP_RUN_NGINX_ADMISSION=1 HOME="$4/home" LANG=C.UTF-8 TZ=UTC \
+              /usr/bin/env -i PATH="$4/sdk/go/bin:/usr/sbin:/usr/bin:/bin" HOME="$4/home" LANG=C.UTF-8 TZ=UTC \
               GOPATH="$4/gopath" GOMODCACHE="$4/mod" GOCACHE="$4/cache" GOWORK=off GOTOOLCHAIN=local \
               GOPROXY=off GOENV=off GOFLAGS=-mod=readonly KIVASTEP_LEGACY_LEDGER_FIXTURE="$6" \
               /bin/bash -euo pipefail -c "
                 cd \"\$1\"
                 test \"\$(go env GOMOD)\" = \"\$PWD/go.mod\"
-                go test -race -timeout=3m -count=1 -json ./... | tee \"\$2/report/tests.jsonl\"
-                go vet ./... 2>&1 | tee \"\$2/report/vet.txt\"
-                (
-                  cd ../..
-                  go test -race -timeout=3m -count=1 -json ./... | tee \"\$2/report/root-tests.jsonl\"
-                  go vet ./... 2>&1 | tee \"\$2/report/root-vet.txt\"
-                  go build ./...
-                )
-                python3 -I -B testdata/live_chat_hold_oracle.py \"\$(dirname \"\$KIVASTEP_LEGACY_LEDGER_FIXTURE\")\" | tee \"\$2/report/python-chat-hold.json\"
+                go test -race -timeout=3m -count=1 -json -run ^TestSyntheticGatewayMemberInfoPythonParity$ . | tee \"\$2/report/tests.jsonl\"
+                go vet ./...
               " nested-stateproof "$5" "$4"
           ' isolate "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$d" \
             "$GITHUB_WORKSPACE/candidate/go-gateway/experiments/stateproof" "$GITHUB_WORKSPACE/legacy-oracle/ledger.py"
-          python3 -I -B - "$d/report/tests.jsonl" "$d/report/root-tests.jsonl" <<'PY'
+          python3 -I -B - "$d/report/tests.jsonl" <<'PY'
           import json, sys
-          events = []
-          for filename in sys.argv[1:]:
-              with open(filename, encoding="utf-8") as f:
-                  events.extend(json.loads(line) for line in f)
-          passed = {e.get("Test") for e in events if e["Action"] == "pass"}
-          skipped = {e.get("Test") for e in events if e["Action"] == "skip"}
-          requirements = {
-              "TestGoKeyDeletionSurvivesTwoLegacyStarts",
-              "TestAuthorizedKeyCopyAndHashAuthAcrossImplementations",
-              "TestLegacyRotationCarryAfterGoHandoff/legacy_twice_and_beijing_rollover",
-              "TestLegacyRotationCarryAfterGoHandoff/go_first_rotation_python_second",
-              "TestOldDisposerOnGoWrittenTimeoutRowsAfterHandoff",
-              "TestChatHTTP1PreBodyRejections",
-              "TestHTTP1UnreadBodyDrainControl",
-              "TestChatHoldOracleBudgetVertical",
-              "TestChatFramingBeforeBodyReadsAndAfterSlot",
-              "TestChatHTTP1FramingListener",
-              "TestPythonChatHoldWideEncoding",
-              "TestPythonChatHoldSurrogatePassAndMalformedEncoding",
-              "TestChatAdmissionThroughBufferedNginx",
-              "TestMessagesLosslessTerminalUsage",
-              "TestMessagesNonStreamingObservesOnlyCompleteResponse",
-              "TestCompleteChatNonstreamWholeBodyUsage",
-              "TestCompleteChatNonstreamDeadlineAcrossHeadersAndBody",
-              "TestChatPreBodyAuthAndSharedMemberSlot",
-              "TestChatReauthorizesInReserveAfterKeyChangesDuringBody",
-              "TestChatBodyReadFailureReleasesSlot",
-              "TestChatHTTP1ActualBadKeyAndSaturatedMemberBeforeUpload",
-              "TestSyntheticChatTransportStateVertical",
-              "TestPythonChatHoldGoldens",
-              "TestPythonChatHoldOutputLimitsAndMalformedJSON",
-              "TestSlotsCombinedCapsAndIdempotentRelease",
-              "TestSlotsConcurrentAcquisition",
-              "TestSyntheticPanelHTTPAdminUpdateAndAuditRollback",
-              "TestSyntheticPanelHTTPWriteGuardsAndMemberOwnership",
-              "TestSyntheticPanelHTTPBudgetUnitBoundaries",
-              "TestSyntheticRealtimeWSSQLiteSettlement",
-              "TestSyntheticWriterLeaseAcrossProcesses",
-              "TestSyntheticWriterLeaseRejectsUnsafePaths",
-              "TestSyntheticTimerHandoffDrainsThenRunsBoundedGoSweep",
-              "TestSyntheticTimerRollbackGuardBlocksLegacyBeforeMutation",
-              "TestSyntheticAudioChatSQLitePolicy",
-              "TestSyntheticDispatchRecoveryAcrossCrash",
-              "TestSyntheticDispatchReserveAndArmRollback",
-              "TestSyntheticDispatchFinalizedWithoutEvidenceStillReview",
-              "TestSyntheticDispatchIntentAtModelBoundary",
-              "TestAudioChatDurationAndNormalizedHold",
-              "TestAudioChatAdmissionRejectCases",
-              "TestAudioChatFlatTrustedCompleteUsage",
-              "TestRealtimeManualHoldAndTrustedUsage",
-              "TestRealtimeReserveFailureNoAudioOrReplay",
-              "TestRealtimeInvalidClientEventsNeverReserve",
-              "TestRealtimeCancelAndMalformedTerminalNeverDebit",
-              "TestRealtimeUsageExactBoundaries",
-              "TestSyntheticGatewayExecutable",
-              "TestSyntheticGatewayAudioChatRealtimeDrain",
-              "TestSyntheticGatewayFencesPinnedPython",
-              "TestSyntheticPanelHTTPEntryAndConnection",
-              "TestSyntheticPanelHTTPLogScopeAndPagination",
-              "TestSyntheticPanelHTTPOverviewScoping",
-              "TestSyntheticPanelHTTPKeyListPrivacyAndCarry",
-              "TestSyntheticPanelHTTPGuardsAndNoMutation",
-              "TestASRSampleDurationAndStrictPCM",
-              "TestASRRouteOneDispatchAndTerminalAck",
-              "TestASRRouteRejectsAndUncertainOutcomes",
-              "TestASRAdmissionAndSharedConcurrencyGate",
-              "TestASRLoopbackAndTrustBoundaries",
-              "TestASRClientCancellationClosesOriginAndRecordsUnknown",
-              "TestSyntheticAudioSQLiteChargesBeforeSuccess",
-              "TestSyntheticAudioSQLiteRejectsAndKeepsUntrustedUnknown",
-              "TestSyntheticDisposalNoUsageAttribution",
-              "TestSyntheticDisposalDisconnectFlatPriceAndTolerance",
-              "TestSyntheticDisposalRunOnceBoundedAndResume",
-              "TestSyntheticProbeRouteSettlement",
-              "TestSyntheticProbeRouteAdvisoryFailures",
-              "TestSyntheticProbeRoutePostSurvivesClientCancel",
-              "TestSyntheticProbeRouteAtomicRollback",
-              "TestSyntheticMessagesNonstreamSQLiteFinishBeforeReply",
-              "TestMessagesNonstreamRouteWholeResponse",
-              "TestTTSFullChargeBeforeAudioAndSlotReleased",
-              "TestTTSAdmissionRejectsWithoutReservationOrPOST",
-              "TestTTSUpstreamFailuresAreNotRetriedOrExposed",
-              "TestTTSLocalClientCannotUseProductionOrUntrustedTLS",
-              "TestQuotaProbeExactEvidence",
-              "TestQuotaProbeStrictNestedSchema",
-              "TestQuotaProbeVerifiedLoopbackAndNoRedirect",
-              "TestSyntheticChatUpstreamEvidencePreventsUnknownRelease",
-              "TestSyntheticDisposalTimeoutExclusiveAndBoundaries",
-              "TestSyntheticDisposalRechecksAfterLateEvidence",
-              "TestSyntheticDisposalIncompleteEvidenceStaysForReview",
-              "TestSyntheticDisposalNoUsageReleaseAndAudit",
-              "TestSyntheticDisposalAuditFailureRollsBackDebit",
-              "TestSyntheticMessagesSQLiteSettlesBeforeTerminalAndSurvivesReopen",
-              "TestSyntheticMessagesSQLitePersistsUnknownEvidenceWithoutDebit",
-              "TestSyntheticMessagesSQLiteFinishFailureAndAmbiguousAck",
-              "TestNonstreamChatRouteRequiresOptInAndRejectsBeforeDispatch",
-              "TestNonstreamChatRouteForwardingAndHold",
-              "TestNonstreamChatRouteBeforeResponseWaitsForFinish",
-              "TestNonstreamChatRouteLostFinishACKDoesNotReplySuccessOrReplay",
-              "TestSyntheticChatNonstreamRouteDurableFinalize",
-              "TestMessagesRouteSettlesBeforeForwardingExactTerminal",
-              "TestMessagesRouteRejectsBeforeReadReserveOrDispatch",
-              "TestMessagesRouteHTTPStreamCompletionAndFailures",
-              "TestMessagesRouteClientCancelAndUpstreamTimeout",
-              "TestMessagesRouteCanonicalHoldDoesNotMutateClientCaps",
-          }
-          requirements.update(f"TestGoKeyDeletionSurvivesTwoLegacyStarts/{case}" for case in (
-              "original_single", "original_bulk", "rotated_single", "rotated_bulk",
-          ))
-          assert not (requirements - passed), sorted(requirements - passed)
-          assert not (requirements & skipped), sorted(requirements & skipped)
-          print("Named admission and rollback tests passed; no deployment approval.")
+          name = "TestSyntheticGatewayMemberInfoPythonParity"
+          events = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+          terminal = [e["Action"] for e in events if e.get("Test") == name and e["Action"] in {"pass", "fail", "skip"}]
+          assert terminal == ["pass"], terminal
+          print("Pinned Python/Go member-info HTTP parity test passed; no deployment approval.")
           PY
       - name: Save fixture evidence
         if: always()
