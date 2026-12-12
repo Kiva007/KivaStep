@@ -1,0 +1,78 @@
+name: Independent process retest launcher smoke
+
+on:
+  push:
+    branches: ['verify/go-independent-retest']
+    paths:
+      - '.github/workflows/go-independent-retest.yml'
+      - 'go-gateway/deploy/independent-process-retest.sh'
+      - 'go-gateway/deploy/INDEPENDENT-PROCESS-RETEST.md'
+
+permissions:
+  contents: read
+
+jobs:
+  independent-launcher:
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-independent-retest' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GO_ARCHIVE_SHA: ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          path: launcher
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 0c5c046cb4021eb39c0a94862086a024e6f23a6c
+          path: pinned-go
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 085e09a14892805db2cdd11abee9fe71d68c1d9a
+          path: pinned-python
+          persist-credentials: false
+      - name: Verify and prewarm public compiler and modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C launcher rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux
+          d="$RUNNER_TEMP/independent"
+          mkdir -p "$d/sdk" "$d/mod"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 https://go.dev/dl/go1.26.10.linux-amd64.tar.gz -o "$d/go.tgz"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA" "$d/go.tgz" | sha256sum --strict --check
+          tar -xzf "$d/go.tgz" -C "$d/sdk"
+          export PATH="$d/sdk/go/bin:/usr/bin:/bin" GOMODCACHE="$d/mod" GOWORK=off GOTOOLCHAIN=local GOENV=off
+          export GOFLAGS=-mod=readonly GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+          cd pinned-go/go-gateway/experiments/stateproof
+          go mod download all
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Decline UID zero, then exercise exact independent launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/independent"
+          script="$GITHUB_WORKSPACE/launcher/go-gateway/deploy/independent-process-retest.sh"
+          if sudo -n env -i PATH=/usr/sbin:/usr/bin:/bin /bin/bash -p "$script" --isolated-host 0 \
+              "$PWD/pinned-go" "$PWD/pinned-python" "$d/go.tgz" "$d/mod" >"$d/root-refusal.log" 2>&1; then
+            echo "UID zero unexpectedly accepted" >&2; exit 1
+          fi
+          grep -F 'fixture UID/GID must be non-root' "$d/root-refusal.log"
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/bin /bin/bash -p "$script" --isolated-host "$(id -u)" \
+              "$PWD/pinned-go" "$PWD/pinned-python" "$d/go.tgz" "$d/mod" | tee "$d/retest.log"
+      - name: Preserve pass/skip evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: independent-process-launcher-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/independent/root-refusal.log
+            ${{ runner.temp }}/independent/retest.log
+          if-no-files-found: warn
+          retention-days: 7
