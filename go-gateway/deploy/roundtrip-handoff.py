@@ -63,7 +63,12 @@ def run_handoff(g, local):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pending = pool.submit(g["one_stream"], payload, headers)
                 try:
-                    assert first.wait(8), f"first SSE not visible in phase {index+1}"
+                    if not first.wait(8):
+                        print("missing first SSE", index+1, "rows", rows(), "model_posts", len(posts),
+                              "probes", len(probes), "mock_errors", g["mistakes"], flush=True)
+                        if pending.done():
+                            pending.result()
+                        raise AssertionError(f"first SSE not visible in phase {index+1}")
                     assert [r[0] for r in rows()] == ["settled"] * index + ["inflight"]
                     edge_mode(port, True)
                     assert req(19091, "POST", "/step_plan/v1/chat/completions", payload, headers)[0] == 503

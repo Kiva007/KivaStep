@@ -157,7 +157,13 @@ def one_stream(payload, headers):
     try:
         conn.request("POST", "/step_plan/v1/chat/completions", payload, headers)
         with conn.getresponse() as resp:
-            assert resp.status == 200, resp.status
+            if resp.status != 200:
+                raw = resp.read(1024)
+                try:
+                    code = json.loads(raw).get("error",{}).get("code")
+                except (ValueError, AttributeError):
+                    code = None
+                raise AssertionError(("SSE admission", resp.status, code))
             first = resp.readline()
             assert b"fixture-first" in first, first[:100]
             saw_first.set()
