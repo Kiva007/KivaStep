@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: 1da376379de70907cc3d31c45025eac86541abbc
+      REVIEWED_SHA: bb22004dfe84bc909d8b72f1ddbcae8b610c705e
       LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
       LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
       GO_VERSION: '1.26.10'
@@ -105,6 +105,7 @@ jobs:
                   go build ./...
                 )
                 python3 -I -B testdata/live_chat_hold_oracle.py \"\$(dirname \"\$KIVASTEP_LEGACY_LEDGER_FIXTURE\")\" | tee \"\$2/report/python-chat-hold.json\"
+                python3 -I -B testdata/live_panel_key_oracle.py \"\$KIVASTEP_LEGACY_LEDGER_FIXTURE\" | tee \"\$2/report/python-panel-key.json\"
               " nested-stateproof "$5" "$4"
           ' isolate "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$d" \
             "$GITHUB_WORKSPACE/candidate/go-gateway/experiments/stateproof" "$GITHUB_WORKSPACE/legacy-oracle/ledger.py"
@@ -165,6 +166,8 @@ jobs:
               "TestRealtimeCancelAndMalformedTerminalNeverDebit",
               "TestRealtimeUsageExactBoundaries",
               "TestSyntheticGatewayExecutable",
+              "TestSyntheticGatewayMemberInfoPythonParity",
+              "TestSyntheticPanelHTTPKeyCopyLogout",
               "TestSyntheticGatewayAudioChatRealtimeDrain",
               "TestSyntheticGatewayFencesPinnedPython",
               "TestSyntheticPanelHTTPEntryAndConnection",
