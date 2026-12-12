@@ -23,3 +23,7 @@ python3 -IB go-gateway/deploy/production-parity/disposer_witness.py
 python3 -IB go-gateway/deploy/production-parity/disposer_witness.py --exact-stdin < "$PRIVATE_ORACLE_SOURCE"
 ```
 No external DB path is accepted. Script stdout reports which source hash it really ran. A green run with exact=false is a redacted-fixture run only. The CI intentionally does not fetch production files.
+
+## Guard integration: same SQLite, real business logic
+
+Run `python3 -IB go-gateway/deploy/production-parity/guard_integration.py` as a non-root account on a clean isolated machine with only loopback. The pinned synthetic timer wrapper is from rehearsal commit 52969456039babd203bec67a6835a178c3c6a8b6. Its exact lock/authority/ambiguous-intent prefix is preserved; only its previous stand-in payload is replaced with the SHA-verified disposer entry. The same temporary DB is held through three process invocations: ambiguous intent denies without any ledger or audit change/backup, Go owner denies, then an explicitly adjudicated clean legacy handoff permits a 127-credit timeout settlement. That synthetic adjudication is not an automatic production policy. Optional privately supplied source via --exact-stdin is hash checked; CI runs redacted. The CI job executes inside a transient non-root systemd unit with PrivateNetwork=yes. This does not prove the actual production timer points at the guard. Any rollout must verify the actual installed ExecStart and late/stale invocation, before arming either timer. 
