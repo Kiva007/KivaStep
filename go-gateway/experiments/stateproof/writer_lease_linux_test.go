@@ -180,6 +180,9 @@ func TestSyntheticWriterLeaseRejectsUnsafePaths(t *testing.T) {
 	}
 	open := func(dir string) error { return withSyntheticWriter(ctx, dir, defaultBusy, writerFixtureNow, never) }
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := open(dir); !errors.Is(err, errNotSynthetic) {
 		t.Fatalf("unmarked directory: %v", err)
 	}
