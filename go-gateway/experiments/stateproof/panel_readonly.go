@@ -19,7 +19,7 @@ import (
 // syntheticPanel serves the read-only slice of the unified Python panel. It
 // only accepts the marked fixture ledger; no production route is registered.
 type syntheticPanel struct {
-	state *ledger
+	state       *ledger
 	adminDigest [sha256.Size]byte
 }
 
@@ -178,23 +178,23 @@ WHERE login=? AND enabled=1 AND deleted=0`, login).Scan(&id, &stored)
 }
 
 type panelReadMember struct {
-	Name string
-	Enabled bool
+	Name                                           string
+	Enabled                                        bool
 	Budget, Concurrency, Settled, Unknown, Running int64
 }
 
 type panelReadKey struct {
 	Name, Owner, Prefix string
-	Enabled, Limited bool
-	Budget, Used int64
+	Enabled, Limited    bool
+	Budget, Used        int64
 }
 
 type panelReadView struct {
 	Admin, KeysView, LogsView, ConnectionView, More bool
-	Period, Base string
-	Logs panelLogView
-	Members []panelReadMember
-	Keys []panelReadKey
+	Period, Base                                    string
+	Logs                                            panelLogView
+	Members                                         []panelReadMember
+	Keys                                            []panelReadKey
 }
 
 func panelReadMembers(ctx context.Context, conn *sqliteConn, owner any, period string) ([]panelReadMember, bool, error) {
@@ -218,7 +218,7 @@ WHERE m.deleted=0 AND (? IS NULL OR m.id=?) GROUP BY m.id ORDER BY m.name,m.id L
 		if err = rows.Scan(&m.Name, &m.Enabled, &m.Budget, &m.Concurrency, &m.Settled, &m.Unknown, &m.Running); err != nil {
 			return nil, false, err
 		}
-		items = append(items,m)
+		items = append(items, m)
 	}
 	return items, false, rows.Err()
 }
@@ -228,12 +228,12 @@ func panelReadKeys(ctx context.Context, conn *sqliteConn, owner any, period, sor
 	if direction == "desc" {
 		dir = "DESC"
 	}
-	order := "k.created_at "+dir+",k.id"
+	order := "k.created_at " + dir + ",k.id"
 	switch sort {
 	case "member":
-		order = "m.name "+dir+",k.created_at,k.id"
+		order = "m.name " + dir + ",k.created_at,k.id"
 	case "status":
-		order = "k.enabled "+dir+",k.created_at,k.id"
+		order = "k.enabled " + dir + ",k.created_at,k.id"
 	case "", "created":
 	default:
 		order = "k.created_at ASC,k.id"
@@ -264,15 +264,15 @@ WHERE (? IS NULL OR k.member_id=?) ORDER BY ` + order + " LIMIT ?"
 		if !panelFixturePrefix.MatchString(k.Prefix) {
 			k.Prefix = "—"
 		}
-		k.Limited,k.Budget = cap.Valid,cap.Int64
-		items = append(items,k)
+		k.Limited, k.Budget = cap.Valid, cap.Int64
+		items = append(items, k)
 	}
 	return items, false, rows.Err()
 }
 
 var panelFixtureHTML = template.Must(template.New("panel").Funcs(template.FuncMap{
 	"logStatuses": panelLogStatuses,
-	"logSorts": panelLogSorts,
+	"logSorts":    panelLogSorts,
 }).Parse(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KivaStep</title></head>
 <body><h1>KivaStep {{if .Admin}}管理台{{else}}成员面板{{end}}</h1><p>隔离只读预览 · {{.Period}}</p>
@@ -296,4 +296,4 @@ var panelFixtureHTML = template.Must(template.New("panel").Funcs(template.FuncMa
 <td>{{.Budget}}</td><td>{{.Concurrency}}</td><td>{{.Settled}}</td><td>{{.Unknown}}</td><td>{{.Running}}</td></tr>
 {{else}}<tr><td>没有记录</td></tr>{{end}}</tbody></table>
 {{end}}{{if .More}}<p>隔离预览仅显示前 200 条。</p>{{end}}</main></body></html>
-`+panelLogHTML))
+` + panelLogHTML))
