@@ -1,14 +1,18 @@
-name: Isolated pinned Python gateway rehearsal stage
+name: Isolated real Python Go fixture Python SSE round trip
 on:
   push:
     branches: ['verify/go-host-rehearsal']
 permissions:
   contents: read
 jobs:
-  legacy:
+  roundtrip:
     if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-host-rehearsal'
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
+    env:
+      GO_FIXTURE_SHA: add19a095d7e9a4dfeb7af652f8ba0d52320cc4b
+      GO_VERSION: '1.26.10'
+      GO_ARCHIVE_SHA: ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -18,9 +22,30 @@ jobs:
           ref: 085e09a14892805db2cdd11abee9fe71d68c1d9a
           path: pinned-legacy
           persist-credentials: false
-      - name: Verify runner host and Python dependency
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ env.GO_FIXTURE_SHA }}
+          path: pinned-go
+          persist-credentials: false
+      - name: Verify pinned inputs and build synthetic Go executable
+        shell: bash
         run: |
+          set -euo pipefail
+          umask 077
+          [[ "$GO_FIXTURE_SHA" =~ ^[0-9a-f]{40}$ && "$(git -C pinned-go rev-parse HEAD)" = "$GO_FIXTURE_SHA" ]]
           test -e /run/systemd/system
           /usr/bin/python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM'
-      - name: Boot actual Python CLI and drain one synthetic Chat stream through Nginx
-        run: go-gateway/deploy/legacy-daemon-stage.sh
+          out="$RUNNER_TEMP/roundtrip-artifacts"
+          mkdir -m 700 "$out" "$out/sdk" "$out/cache" "$out/mod"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "$out/go.tgz"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA" "$out/go.tgz" | sha256sum --strict --check
+          tar -xzf "$out/go.tgz" -C "$out/sdk"
+          export PATH="$out/sdk/go/bin:/usr/bin:/bin" GOWORK=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOENV=off GOMODCACHE="$out/mod" GOCACHE="$out/cache"
+          test "$(go version)" = "go version go${GO_VERSION} linux/amd64"
+          cd pinned-go/go-gateway/experiments/stateproof
+          go mod download all
+          go mod verify
+          GOPROXY=off go build -trimpath -o "$out/kivastep-go-fixture" ./cmd/kivastep-go-fixture
+          git diff --exit-code -- go.mod go.sum
+      - name: Same SQLite and Nginx, three real processes; legacy timer stays stopped
+        run: go-gateway/deploy/roundtrip-handoff.sh
