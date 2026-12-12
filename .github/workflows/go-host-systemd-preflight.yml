@@ -1,11 +1,11 @@
-name: Synthetic systemd and Nginx host preflight
+name: Isolated pinned Python gateway rehearsal stage
 on:
   push:
     branches: ['verify/go-host-rehearsal']
 permissions:
   contents: read
 jobs:
-  host:
+  legacy:
     if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-host-rehearsal'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -13,5 +13,14 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
-      - name: Check systemd, isolated Nginx, same synthetic SQLite across units
-        run: go-gateway/deploy/host-rehearsal-preflight.sh
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 085e09a14892805db2cdd11abee9fe71d68c1d9a
+          path: pinned-legacy
+          persist-credentials: false
+      - name: Verify runner host and Python dependency
+        run: |
+          test -e /run/systemd/system
+          /usr/bin/python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM'
+      - name: Boot actual Python CLI and drain one synthetic Chat stream through Nginx
+        run: go-gateway/deploy/legacy-daemon-stage.sh
