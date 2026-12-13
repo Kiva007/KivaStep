@@ -23,3 +23,9 @@ This checklist is for an isolated, disposable guest and a synthetic ledger only.
 | Clean return to Python | Once the write owner is released and the guard permits return, the pinned Python service and controlled job can run on the same inode without restoring an older database. |
 
 For each row report exact source and artifact pins, observed exit results, whether the callback executed, the writer owner before/after, and synthetic ledger/audit deltas. A skipped case is not a pass. The complete-gateway acceptance remains separate: include member isolation, no static member connectivity card, and separate admin pending-review/in-flight Credits lines. No real requests, production credentials, live SQLite or production permission mutations in this rehearsal.
+
+## Runnable first slice
+
+Run `bash go-gateway/deploy/ssh-disposition-rehearsal.sh` from a clean checked-out candidate on an already approved disposable host. Use the hostname/marker and canonical `GITHUB_WORKSPACE`/`RUNNER_TEMP` directions in FULL-GATEWAY-REHEARSAL.md, with Go 1.26.10, OpenSSH server installed and `/run/sshd` present. This script uses local fixture keys, a temporary system account and a loopback-only OpenSSH daemon; it refuses production paths. It compiles a standalone standard-library Go lease contender with the network off (GOPROXY=off). Clean up the existing disposable marker as documented after the run.
+
+This first slice proves SSH disconnect/remote job tracking, the real kernel lock with a Go contender, permission refusal for the temporary identity, delayed legacy refusal, and once-only crediting through a synthetic operator RPC. It does not wire the full Go gateway or production permissions, run the real disposer, verify the live backup race, or add an actual scheduler. Those matrix rows remain open.

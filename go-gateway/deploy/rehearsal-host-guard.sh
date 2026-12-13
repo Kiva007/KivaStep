@@ -42,6 +42,11 @@ rehearsal_guard() {
   fi
   [[ -n "${GITHUB_WORKSPACE:-}" && "$(realpath -e -- "$GITHUB_WORKSPACE")" = "$GITHUB_WORKSPACE" && -d "$GITHUB_WORKSPACE" ]] ||
     rehearsal_die 'set GITHUB_WORKSPACE to the canonical rehearsal checkout path'
+  if [[ "${1:-}" = ssh-disposition ]]; then
+    sudo -n true || rehearsal_die 'passwordless sudo required on disposable VM'
+    printf 'kivastep SSH rehearsal preflight passed: %s\n' "$REHEARSAL_MODE"
+    return 0
+  fi
   [[ "${GO_FIXTURE_SHA:-}" = a94ea4683ebdb7542c175c2ee52bf3fff7af1de0 ]] || rehearsal_die 'unexpected Go fixture pin'
   [[ "$(git -C "$GITHUB_WORKSPACE/pinned-legacy" rev-parse HEAD)" = 085e09a14892805db2cdd11abee9fe71d68c1d9a ]] ||
     rehearsal_die 'Python fixture is not at the required pin'

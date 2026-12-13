@@ -1,0 +1,34 @@
+name: SSH disposition handoff fixture
+on:
+  push:
+    branches: [verify/go-host-rehearsal]
+    paths:
+      - '.github/workflows/go-ssh-disposition.yml'
+      - 'go-gateway/deploy/ssh-disposition-*'
+      - 'go-gateway/deploy/rehearsal-host-guard.sh'
+permissions:
+  contents: read
+jobs:
+  isolated-ssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin toolchain and OpenSSH
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/go.tar.gz"
+          curl -fsSL https://go.dev/dl/go1.26.10.linux-amd64.tar.gz -o "$archive"
+          echo "ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5  $archive" | sha256sum -c
+          mkdir "$RUNNER_TEMP/ssh-go"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/ssh-go"
+          echo "$RUNNER_TEMP/ssh-go/go/bin" >>"$GITHUB_PATH"
+          if ! test -x /usr/sbin/sshd; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
+      - name: Run real loopback SSH with the restricted fixture identity
+        run: bash go-gateway/deploy/ssh-disposition-rehearsal.sh
