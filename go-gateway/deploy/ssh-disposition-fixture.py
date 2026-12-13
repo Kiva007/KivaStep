@@ -128,7 +128,7 @@ def main(helper):
                             state = "completed"
                         else:
                             state = "blocked"
-                    if cmd == "wait" and process is not None:
+                    if cmd in {"hold","wait"} and process is not None:
                         process.wait(timeout=32)
                         state = "terminated"
                     try:
@@ -165,9 +165,8 @@ def main(helper):
                 r = sp.run(ssh + ["status 0000000000000000"], capture_output=True, timeout=3)
                 return r.returncode == 0
             until(ready)
-            assert call("hold 0000000000000001")["state"] == "running"
-            waiter = sp.Popen(ssh + ["wait 0000000000000001"], stdout=sp.DEVNULL)
-            time.sleep(.25)
+            waiter = sp.Popen(ssh + ["hold 0000000000000001"], stdout=sp.DEVNULL)
+            until(lambda: call("status 0000000000000001")["state"] == "running")
             assert waiter.poll() is None
             waiter.kill()
             waiter.wait(timeout=3)
