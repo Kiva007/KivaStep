@@ -245,8 +245,8 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 			realtimeRoute = realtimeHTTPFixture{enabled: true, state: l, slots: slots, origin: origin}
 		}
 		message := &messages.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
-		// The old audio proofs settle durably but have not yet been ported
-		// to explicit dispatch phase tracking. This binary is fixture-only.
+		// ASR and TTS share the durable dispatch phase lifecycle.
+		// Their origin clients in this binary remain fixture-only.
 		audio := audioAdmission{state: l}
 		recognize := &asr.Handler{Admission: audio, Client: recognition, Slots: slots}
 		speak := &tts.Handler{Ledger: audio, Client: speech, Slots: slots,

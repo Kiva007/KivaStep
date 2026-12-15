@@ -34,7 +34,27 @@ def run_handoff(g, local):
     settled = ("settled", 394, "stream_done_usage")
     assert rows() == [settled] and old.poll() is None and dispatch_schema() is None
     assert req(19091, "GET", "/mode")[0] == 202
-    direct = http.server.ThreadingHTTPServer(("127.0.0.1", 0), g["Origin"])
+    observed_audio_intent = set()
+    audio_routes = {
+        "/step_plan/v1/audio/asr/sse": "stepaudio-2.5-asr",
+        "/step_plan/v1/audio/speech": "stepaudio-2.5-tts",
+    }
+
+    class DispatchOrigin(g["Origin"]):
+        def do_POST(self):
+            if self.path in audio_routes:
+                model = audio_routes[self.path]
+                with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
+                    states = c.execute(
+                        "SELECT r.status,d.phase FROM requests r JOIN go_dispatch d ON r.id=d.request_id "
+                        "WHERE r.model=? ORDER BY r.rowid",
+                        (model,),
+                    ).fetchall()
+                assert states == [("inflight", "send_intent")], (model, states)
+                observed_audio_intent.add(model)
+            return super().do_POST()
+
+    direct = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DispatchOrigin)
     direct.socket = g["tls"].wrap_socket(direct.socket, server_side=True)
     threading.Thread(target=direct.serve_forever, daemon=True).start()
     config = base / "deployment-fixture.json"
@@ -190,6 +210,14 @@ def run_handoff(g, local):
             go_rows = c.execute("SELECT count(*) FROM requests r JOIN go_dispatch d ON r.id=d.request_id "
                                 "WHERE d.phase='finalized' AND r.probe_delta=394 AND r.probe_status='ok'").fetchone()[0]
             assert go_rows == 1
+            assert observed_audio_intent == set(audio_routes.values())
+            final_audio = c.execute(
+                "SELECT r.model,r.status,d.phase,r.consumed FROM requests r JOIN go_dispatch d ON r.id=d.request_id "
+                "WHERE r.model IN (?,?) ORDER BY r.model",
+                tuple(audio_routes.values()),
+            ).fetchall()
+            assert final_audio == [("stepaudio-2.5-asr","settled","finalized",1000),
+                                   ("stepaudio-2.5-tts","settled","finalized",580)], final_audio
         assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
         assert dispatch_schema() == migrated
         assert not g["mistakes"]
@@ -197,7 +225,7 @@ def run_handoff(g, local):
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()

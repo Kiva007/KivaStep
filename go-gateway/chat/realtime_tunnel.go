@@ -31,11 +31,11 @@ type realtimeFixture struct {
 	host string
 	tls  *tls.Config
 	wait time.Duration
+	dial func(context.Context, string, string) (net.Conn, error)
 }
 
-// The only v9 constructor is deliberately loopback-only. Do not add this
-// capability to StepPlanWorker.ServeUnix. A later production connector
-// would need fixed realtimeURIAuthority, system trust and its own review.
+// The private v9 worker constructor is deliberately loopback-only.
+// The separate fixed-origin client is not registered in StepPlanWorker.
 func newRealtimeFixture(addr string, roots *x509.CertPool, wait time.Duration) (*realtimeFixture, error) {
 	host, port, err := net.SplitHostPort(addr)
 	p, perr := strconv.ParseUint(port, 10, 16)
@@ -61,7 +61,11 @@ func headerHasToken(value, expected string) bool {
 // upgrade owns only verified TLS+HTTP. Every WS wire byte after the checked
 // HTTP 101, including bytes buffered in that very read, goes back to Python.
 func (t *realtimeFixture) upgrade(ctx context.Context, key string) (_ net.Conn, _ io.Reader, _ func(), err error) {
-	raw, err := (&net.Dialer{Timeout: t.wait}).DialContext(ctx, "tcp", t.addr)
+	dial := t.dial
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: t.wait}).DialContext
+	}
+	raw, err := dial(ctx, "tcp", t.addr)
 	if err != nil {
 		return nil, nil, nil, err
 	}

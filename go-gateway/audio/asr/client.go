@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Kiva007/KivaStep/go-gateway/stepplan"
 )
 
 const (
@@ -49,9 +51,19 @@ func NewLoopbackClient(addr, key string, roots *x509.CertPool) (*Client, error) 
 		!net.ParseIP(host).IsLoopback() || roots == nil {
 		return nil, errFixtureAddress
 	}
-	dialer := &net.Dialer{Timeout: asrTimeout}
+	return newClient(addr,"https://"+addr+StepPlanPath,key,roots.Clone(),false),nil
+}
+
+// NewStepPlanClient keeps ASR's idle read/write limits on the fixed origin.
+func NewStepPlanClient(key string) (*Client,error) {
+ if !stepplan.ValidProviderKey(key) { return nil,codeError("upstream_key_invalid") }
+ return newClient("api.stepfun.com:443",stepplan.Origin+StepPlanPath,key,nil,true),nil
+}
+
+func newClient(addr, endpoint, key string, roots *x509.CertPool, fixed bool) *Client {
+ dialer := &net.Dialer{Timeout: asrTimeout}
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots.Clone()},
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
 		DisableKeepAlives: true,
 		DisableCompression: true,
 		ResponseHeaderTimeout: asrTimeout,
@@ -69,13 +81,15 @@ func NewLoopbackClient(addr, key string, roots *x509.CertPool) (*Client, error) 
 			return idleConn{c}, nil
 		},
 	}
+	var rt http.RoundTripper = transport
+	if fixed { rt = stepplan.Guard(transport) }
 	return &Client{
-		http: &http.Client{Transport: transport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		http: &http.Client{Transport: rt, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
-		url: "https://" + addr + StepPlanPath,
+		url: endpoint,
 		key: key,
-	}, nil
+	}
 }
 
 type idleConn struct { net.Conn }
