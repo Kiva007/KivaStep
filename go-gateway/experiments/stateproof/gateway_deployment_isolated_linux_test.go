@@ -42,6 +42,7 @@ func TestDeploymentIsolatedExecutable(t *testing.T) {
 	t.Run("go_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe) })
 	t.Run("audio_chat_and_realtime", func(t *testing.T) { testGatewayAudioChatRealtimeDrain(t, exe, true) })
 	t.Run("pinned_Python_same_inode_writer_fencing", func(t *testing.T) { testGatewayFencesPinnedPython(t, exe, true) })
+	t.Run("dispatch_activation_rejects_inflight_or_incompatible", testDispatchActivationGuards)
 }
 
 func useGatewayTestBinary(t *testing.T, ctx context.Context, exe string) string {
@@ -70,6 +71,7 @@ func gatewayTestCommand(t *testing.T, ctx context.Context, exe string, deploymen
 	f.BoolVar(&provisioned, "provisioned", false, "")
 	f.BoolVar(&cfg.AudioChat, "audio-chat", false, "")
 	f.BoolVar(&cfg.ManualDisposal, "manual-disposition", false, "")
+	f.BoolVar(&cfg.ActivateDispatchSchema, "activate-dispatch-schema", false, "")
 	f.BoolVar(&cfg.Realtime, "realtime", false, "")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
 		t.Fatalf("invalid test arguments: %v", err)

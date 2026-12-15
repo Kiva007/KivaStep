@@ -44,6 +44,7 @@ type FixtureGatewayConfig struct {
 	EnableAudioChat bool   // opt-in; only synthetic member-a
 	ManualDisposal  bool   // opt-in to guarded local admin evidence review
 	EnableRealtime  bool   // opt-in; only synthetic fixture member/key
+	ActivateDispatchSchema bool // opt-in additive migration on a marked fixture only
 	Provisioned     bool   // require separate synthetic credential files
 }
 
@@ -290,6 +291,11 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 			}
 		})
 		return serveGatewayListener(ctx, cfg.Listen, fixtureMemberGuard(dispatch), func() error {
+			if cfg.ActivateDispatchSchema {
+				if err := l.activateDispatchSchema(ctx); err != nil {
+					return fmt.Errorf("dispatch schema activation: %w", err)
+				}
+			}
 			if err := l.recoverSynthetic(ctx); err != nil {
 				return fmt.Errorf("fixture recovery: %w", err)
 			}

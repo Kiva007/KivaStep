@@ -22,13 +22,17 @@ def run_handoff(g, local):
     def rows():
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
             return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE model='step-5' AND (settle_reason='stream_done_usage' OR status='inflight') ORDER BY rowid").fetchall()
+    def dispatch_schema():
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+            return c.execute("SELECT sql FROM sqlite_schema WHERE name='go_dispatch'").fetchone()
+
     stopped, first = g["release"], g["saw_first"]
     posts, probes = g["posts"], g["quota_reads"]
     py_args, env = local["args"], local["env"]
     old, edge = local["gateway"], local["proxy"]
     payload, headers = local["payload"], local["headers"]
     settled = ("settled", 394, "stream_done_usage")
-    assert rows() == [settled] and old.poll() is None
+    assert rows() == [settled] and old.poll() is None and dispatch_schema() is None
     assert req(19091, "GET", "/mode")[0] == 202
     direct = http.server.ThreadingHTTPServer(("127.0.0.1", 0), g["Origin"])
     direct.socket = g["tls"].wrap_socket(direct.socket, server_side=True)
@@ -42,7 +46,7 @@ def run_handoff(g, local):
         assert secret.stat().st_mode & 0o777 == 0o600
     config.write_text(json.dumps({"mode":"isolated-provisioned","listen":"127.0.0.1:0",
         "isolated_state_dir":str(base),"isolated_tls_mock":f"127.0.0.1:{direct.server_port}",
-        "isolated_audio_chat":True,"isolated_realtime":True}))
+        "isolated_audio_chat":True,"isolated_realtime":True,"isolated_activate_dispatch_schema":True}))
     assert config.stat().st_mode & 0o777 == 0o600
     go_args = [str(go), "-config", str(config)]
     go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8"}
@@ -52,7 +56,7 @@ def run_handoff(g, local):
         busy = subprocess.run(go_args, env=go_env, cwd=base, timeout=5, capture_output=True)
         assert busy.returncode != 0 and b"READY" not in busy.stdout
         assert b"writer already active" in busy.stderr, busy.stderr[-500:]
-        assert rows() == [settled] and len(posts) == 1 and not probes
+        assert rows() == [settled] and len(posts) == 1 and not probes and dispatch_schema() is None
         old.terminate()
         old.wait(timeout=6)
 
@@ -119,6 +123,15 @@ def run_handoff(g, local):
             assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
 
         assert not guarded_db_lock()
+        job_lock = base / ".kivastep-stateproof.writer.lock"
+        lockfd = os.open(job_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lockfd, "rb+") as job:
+            fcntl.flock(job, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = subprocess.run(go_args, env=go_env, cwd=base, timeout=5, capture_output=True)
+            assert busy.returncode != 0 and b"READY" not in busy.stdout
+            assert b"writer already active" in busy.stderr, busy.stderr[-500:]
+            assert dispatch_schema() is None and not guarded_db_lock()
+            assert rows() == [settled] and len(posts) == 1 and not probes
         gout = base / "go-ready"
         gerr = base / "go-stderr"
         with gout.open("wb") as out, gerr.open("wb") as err, subprocess.Popen(go_args, stdout=out, stderr=err,
@@ -131,6 +144,10 @@ def run_handoff(g, local):
                 port = int(gout.read_text().strip().split(":")[-1])
                 assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "synthetic-go-fixture"
                 assert guarded_db_lock() and rows() == [settled]
+                migrated = dispatch_schema()
+                assert migrated and "REFERENCES requests(id)" in migrated[0]
+                with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+                    assert c.execute("SELECT count(*) FROM go_dispatch").fetchone()[0] == 0
                 # Confirm old Python also refuses before Ledger startup or migration.
                 other_ready = base/"refused-ready"
                 conflict = subprocess.run(py_args[:-1]+[str(other_ready)], env=env, cwd=base, timeout=6, capture_output=True)
@@ -174,12 +191,13 @@ def run_handoff(g, local):
                                 "WHERE d.phase='finalized' AND r.probe_delta=394 AND r.probe_status='ok'").fetchone()[0]
             assert go_rows == 1
         assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
+        assert dispatch_schema() == migrated
         assert not g["mistakes"]
         print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()
