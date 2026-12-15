@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Kiva007/KivaStep/go-gateway/audio/asr"
+	"github.com/Kiva007/KivaStep/go-gateway/audio/tts"
 	"github.com/Kiva007/KivaStep/go-gateway/chat"
 )
 
