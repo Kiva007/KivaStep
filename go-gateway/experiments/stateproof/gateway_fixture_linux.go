@@ -261,56 +261,66 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				http.NotFound(w, r)
 			}
 		})
-		listener, err := net.Listen("tcp4", cfg.Listen)
-		if err != nil {
-			return fmt.Errorf("fixture listener: %w", err)
-		}
-		defer listener.Close()
-		if err = l.recoverSynthetic(ctx); err != nil {
-			return fmt.Errorf("fixture recovery: %w", err)
-		}
+		return serveGatewayListener(ctx, cfg.Listen, dispatch, func() error {
+			if err := l.recoverSynthetic(ctx); err != nil {
+				return fmt.Errorf("fixture recovery: %w", err)
+			}
+			return nil
+		}, ready)
+	})
+}
 
-		ingress := &fixtureIngress{router: dispatch}
-		reqCtx, cancelReq := context.WithCancel(context.Background())
-		defer cancelReq()
-		server := &http.Server{
-			Handler: ingress, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
-			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10,
-			BaseContext: func(net.Listener) context.Context { return reqCtx },
+func serveGatewayListener(ctx context.Context, address string, handler http.Handler, beforeReady func() error, ready func(net.Addr) error) error {
+	listener, err := net.Listen("tcp4", address)
+	if err != nil {
+		return fmt.Errorf("gateway listener: %w", err)
+	}
+	defer listener.Close()
+	if beforeReady != nil {
+		if err := beforeReady(); err != nil {
+			return err
 		}
-		ended := make(chan error, 1)
-		go func() { ended <- server.Serve(listener) }()
-		err = ready(listener.Addr())
-		if err == nil {
-			select {
-			case <-ctx.Done():
-			case serveErr := <-ended:
-				if !errors.Is(serveErr, http.ErrServerClosed) {
-					err = serveErr
-				}
+	}
+	ingress := &fixtureIngress{router: handler}
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	server := &http.Server{
+		Handler: ingress, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
+		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10,
+		BaseContext: func(net.Listener) context.Context { return reqCtx },
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- server.Serve(listener) }()
+	err = ready(listener.Addr())
+	if err == nil {
+		select {
+		case <-ctx.Done():
+		case serveErr := <-ended:
+			if !errors.Is(serveErr, http.ErrServerClosed) {
+				err = serveErr
 			}
 		}
-		ingress.stop()
-		server.SetKeepAlivesEnabled(false)
-		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 125*time.Second)
-		defer cancelDrain()
-		// net/http ignores hijacked WebSockets. Trigger cancellation even
-		// when Shutdown returns before an accepted WebSocket has drained.
-		stopDeadline := context.AfterFunc(drainCtx, cancelReq)
-		defer stopDeadline()
-		shutdownErr := server.Shutdown(drainCtx)
-		if shutdownErr != nil {
-			cancelReq()
-			_ = server.Close()
-			err = errors.Join(err, shutdownErr)
-		}
-		// The ingress handler remains active across hijack and terminal
-		// accounting. At the deadline, cancellation closes the wire
-		// endpoints, then the fixture still waits for detached settlement.
-		ingress.active.Wait()
-		if shutdownErr == nil && drainCtx.Err() != nil {
-			err = errors.Join(err, drainCtx.Err())
-		}
-		return err
-	})
+	}
+	ingress.stop()
+	server.SetKeepAlivesEnabled(false)
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 125*time.Second)
+	defer cancelDrain()
+	// net/http ignores hijacked WebSockets. Trigger cancellation even
+	// when Shutdown returns before an accepted WebSocket has drained.
+	stopDeadline := context.AfterFunc(drainCtx, cancelReq)
+	defer stopDeadline()
+	shutdownErr := server.Shutdown(drainCtx)
+	if shutdownErr != nil {
+		cancelReq()
+		_ = server.Close()
+		err = errors.Join(err, shutdownErr)
+	}
+	// The ingress handler remains active across hijack and terminal
+	// accounting. At the deadline, cancellation closes the wire
+	// endpoints, then the service still waits for detached settlement.
+	ingress.active.Wait()
+	if shutdownErr == nil && drainCtx.Err() != nil {
+		err = errors.Join(err, drainCtx.Err())
+	}
+	return err
 }
