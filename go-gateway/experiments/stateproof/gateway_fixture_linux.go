@@ -17,14 +17,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Kiva007/KivaStep/go-gateway/audio/asr"
-	"github.com/Kiva007/KivaStep/go-gateway/audio/audiochat"
 	"github.com/Kiva007/KivaStep/go-gateway/audio/tts"
 	"github.com/Kiva007/KivaStep/go-gateway/chat"
-	"github.com/Kiva007/KivaStep/go-gateway/messages"
 	"github.com/Kiva007/KivaStep/go-gateway/probe"
 )
 
@@ -104,42 +101,20 @@ func fixtureRoots(dir string) (*x509.CertPool, error) {
 	return roots, nil
 }
 
-type fixtureIngress struct {
-	mu     sync.Mutex
-	closed bool
-	active sync.WaitGroup
-	router http.Handler
-}
-
-func (g *fixtureIngress) stop() {
-	g.mu.Lock()
-	g.closed = true
-	g.mu.Unlock()
-}
-
-func (g *fixtureIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		w.Header().Set("Connection", "close")
-		http.Error(w, "draining", http.StatusServiceUnavailable)
-		return
-	}
-	g.active.Add(1)
-	g.mu.Unlock()
-	defer g.active.Done()
-
-	if !rtLoopback(r.RemoteAddr) || !panelFixtureHost.MatchString(r.Host) ||
-		r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
-		w.Header().Set("Connection", "close")
-		if fixtureMemberInfoPath(r.URL.EscapedPath()) {
-			fixtureMemberInfoError(w, 403, "local_host_required")
+func fixtureHostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !rtLoopback(r.RemoteAddr) || !panelFixtureHost.MatchString(r.Host) ||
+			r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
+			w.Header().Set("Connection", "close")
+			if fixtureMemberInfoPath(r.URL.EscapedPath()) {
+				fixtureMemberInfoError(w, 403, "local_host_required")
+				return
+			}
+			http.Error(w, "loopback only", http.StatusForbidden)
 			return
 		}
-		http.Error(w, "loopback only", http.StatusForbidden)
-		return
-	}
-	g.router.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Fixture-specific member tokens never enter the common lifecycle.
@@ -162,14 +137,6 @@ func fixtureMemberGuard(router http.Handler) http.Handler {
 		}
 		router.ServeHTTP(w, r)
 	})
-}
-
-func fixturePath(h http.Handler, local string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		copy := r.Clone(r.Context())
-		copy.URL.Path, copy.URL.RawPath = local, ""
-		h.ServeHTTP(w, copy)
-	}
 }
 
 // RunFixtureGateway serves a real HTTP listener but deliberately cannot use
@@ -219,78 +186,38 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		if err != nil {
 			return err
 		}
-		slots := &chat.Slots{}
 		admission := &probeRouteAdmission{state: l, client: p, mockKey: provider, durableDispatch: true}
-		completion := &chat.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
-		if cfg.EnableAudioChat {
-			talk := &audiochat.Handler{
-				Enabled: true, Members: map[string]struct{}{"member-a": {}},
-				Ledger: fixtureAudioChatAdmission{admission}, Transport: t,
-			}
-			completion.FixtureSpecialization = func(w http.ResponseWriter, r *http.Request, model string,
-				body []byte, member chat.AdmissionMember, token string, start time.Time) bool {
-				if model != audiochat.Model {
-					return false
-				}
-				talk.ServeAdmitted(w, r, body, member, token, start)
-				return true
-			}
+		// ASR/TTS fixture admission remains unchanged in this extraction.
+		audio := audioAdmission{state: l}
+		deps := gatewayRuntimeDependencies{
+			mode: "synthetic-go-fixture", transport: t, textAdmission: admission,
+			asrClient: recognition, asrAdmission: audio,
+			ttsClient: speech, ttsAdmission: audio,
+			loadTTSKey: func(context.Context) string { return provider },
+			panel: panel, memberInfo: http.HandlerFunc(l.fixtureMemberInfo),
+			hostPolicy: fixtureHostGuard, memberPolicy: fixtureMemberGuard,
 		}
-		var realtimeRoute http.Handler
+		if cfg.EnableAudioChat {
+			deps.audioChatAdmission = fixtureAudioChatAdmission{admission}
+			deps.audioChatMembers = map[string]struct{}{"member-a": {}}
+		}
 		if cfg.EnableRealtime {
 			origin, err := chat.NewRealtimeWireFixtureWithKey(cfg.Mock, roots, 5*time.Second, provider)
 			if err != nil {
 				return err
 			}
-			realtimeRoute = realtimeHTTPFixture{enabled: true, state: l, slots: slots, origin: origin}
-		}
-		message := &messages.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
-		// The old audio proofs settle durably but have not yet been ported
-		// to explicit dispatch phase tracking. This binary is fixture-only.
-		audio := audioAdmission{state: l}
-		recognize := &asr.Handler{Admission: audio, Client: recognition, Slots: slots}
-		speak := &tts.Handler{Ledger: audio, Client: speech, Slots: slots,
-			LoadKey: func(context.Context) string { return provider }}
-		dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.EscapedPath() {
-			case "/healthz":
-				if r.Method != http.MethodGet {
-					w.Header().Set("Allow", http.MethodGet)
-					w.WriteHeader(405)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Cache-Control", "no-store")
-				_, _ = io.WriteString(w, "{\"status\":\"ok\",\"mode\":\"synthetic-go-fixture\"}\n")
-			case "/v1/models", "/step_plan/v1/models", "/v1/usage", "/step_plan/v1/usage":
-				l.fixtureMemberInfo(w, r)
-			case "/step_plan/v1/chat/completions", "/v1/chat/completions":
-				completion.ServeHTTP(w, r)
-			case "/step_plan/v1/messages", "/v1/messages":
-				message.ServeHTTP(w, r)
-			case "/step_plan/v1/realtime", rtFixturePath:
-				if realtimeRoute == nil {
-					http.NotFound(w, r)
-					return
-				}
-				fixturePath(realtimeRoute, rtFixturePath)(w, r)
-			case tts.StepPlanPath, tts.Route:
-				fixturePath(speak, tts.Route)(w, r)
-			case asr.StepPlanPath, asr.Route:
-				fixturePath(recognize, asr.Route)(w, r)
-			case manualDisposalPath:
-				if !cfg.Provisioned || !cfg.ManualDisposal {
-					http.NotFound(w, r)
-					return
-				}
-				panel.manualDisposal(w, r)
-			case "/logout", "/admin/logout", "/admin/key", "/user/key", "/admin", "/admin/", "/admin/user", "/admin/members", "/user", "/user/", "/user/keys", "/dashboard", "/dashboard/":
-				panel.ServeHTTP(w, r)
-			default:
-				http.NotFound(w, r)
+			deps.realtime = func(slots *chat.Slots) (http.Handler, error) {
+				return realtimeHTTPFixture{enabled: true, state: l, slots: slots, origin: origin}, nil
 			}
-		})
-		return serveGatewayListener(ctx, cfg.Listen, fixtureMemberGuard(dispatch), func() error {
+		}
+		if cfg.Provisioned && cfg.ManualDisposal {
+			deps.manual = http.HandlerFunc(panel.manualDisposal)
+		}
+		router, err := assembleGatewayRuntime(deps)
+		if err != nil {
+			return err
+		}
+		return serveGatewayListener(ctx, cfg.Listen, router, func() error {
 			if cfg.ActivateDispatchSchema {
 				if err := l.activateDispatchSchema(ctx); err != nil {
 					return fmt.Errorf("dispatch schema activation: %w", err)
@@ -302,59 +229,4 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 			return nil
 		}, ready)
 	})
-}
-
-func serveGatewayListener(ctx context.Context, address string, handler http.Handler, beforeReady func() error, ready func(net.Addr) error) error {
-	listener, err := net.Listen("tcp4", address)
-	if err != nil {
-		return fmt.Errorf("gateway listener: %w", err)
-	}
-	defer listener.Close()
-	if beforeReady != nil {
-		if err := beforeReady(); err != nil {
-			return err
-		}
-	}
-	ingress := &fixtureIngress{router: handler}
-	reqCtx, cancelReq := context.WithCancel(context.Background())
-	defer cancelReq()
-	server := &http.Server{
-		Handler: ingress, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
-		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10,
-		BaseContext: func(net.Listener) context.Context { return reqCtx },
-	}
-	ended := make(chan error, 1)
-	go func() { ended <- server.Serve(listener) }()
-	err = ready(listener.Addr())
-	if err == nil {
-		select {
-		case <-ctx.Done():
-		case serveErr := <-ended:
-			if !errors.Is(serveErr, http.ErrServerClosed) {
-				err = serveErr
-			}
-		}
-	}
-	ingress.stop()
-	server.SetKeepAlivesEnabled(false)
-	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 125*time.Second)
-	defer cancelDrain()
-	// net/http ignores hijacked WebSockets. Trigger cancellation even
-	// when Shutdown returns before an accepted WebSocket has drained.
-	stopDeadline := context.AfterFunc(drainCtx, cancelReq)
-	defer stopDeadline()
-	shutdownErr := server.Shutdown(drainCtx)
-	if shutdownErr != nil {
-		cancelReq()
-		_ = server.Close()
-		err = errors.Join(err, shutdownErr)
-	}
-	// The ingress handler remains active across hijack and terminal
-	// accounting. At the deadline, cancellation closes the wire
-	// endpoints, then the service still waits for detached settlement.
-	ingress.active.Wait()
-	if shutdownErr == nil && drainCtx.Err() != nil {
-		err = errors.Join(err, drainCtx.Err())
-	}
-	return err
 }

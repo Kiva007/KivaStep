@@ -130,10 +130,10 @@ func RunDeploymentStandby(ctx context.Context, cfg DeploymentConfig, ready func(
 	if err := verifyDeploymentSnapshot(ctx, cfg.Snapshot); err != nil {
 		return err
 	}
-	return serveGatewayListener(ctx, cfg.Listen, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return serveGatewayListener(ctx, cfg.Listen, fixtureHostGuard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = io.WriteString(w, "{\"status\":\"standby\",\"traffic_ready\":false}\n")
-	}), nil, ready)
+	})), nil, ready)
 }

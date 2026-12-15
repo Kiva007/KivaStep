@@ -43,6 +43,7 @@ func TestDeploymentIsolatedExecutable(t *testing.T) {
 	t.Run("audio_chat_and_realtime", func(t *testing.T) { testGatewayAudioChatRealtimeDrain(t, exe, true) })
 	t.Run("pinned_Python_same_inode_writer_fencing", func(t *testing.T) { testGatewayFencesPinnedPython(t, exe, true) })
 	t.Run("dispatch_activation_rejects_inflight_or_incompatible", testDispatchActivationGuards)
+	t.Run("runtime_dependency_injection", testGatewayRuntimeDependencyInjection)
 }
 
 func useGatewayTestBinary(t *testing.T, ctx context.Context, exe string) string {
