@@ -72,7 +72,11 @@ assert hop.get("ws_charge") == 1507 and hop.get("new_upgrade_during_drain") == 5
 assert hop.get("extra_http_credits") == dict(messages=186, asr=1000, tts=580, audio_chat=2083)
 assert hop.get("row_ids_distinct") == 8 and hop.get("go_quota_gets") == 4
 assert hop.get("edge_pid_unchanged") is True and hop.get("bidirectional_conflicting_start") == "refused before work"
-print(json.dumps({"nginx_http_and_realtime_same_sqlite_roundtrip":"pass","scope":"isolated only, no production/cutover", "gateway_sha256":digest,
+large_asr = hop["large_unauthorized_asr"]
+assert set(large_asr) == {"python", "go"}
+assert large_asr["python"]["bytes"] == large_asr["go"]["bytes"] and large_asr["go"]["bytes"] > 250000
+assert all(v["http_status"] >= 400 and v["upstream_delta"] == v["ledger_delta"] == 0 for v in large_asr.values())
+print(json.dumps({"large_unauthorized_asr":large_asr,"nginx_http_and_realtime_same_sqlite_roundtrip":"pass","scope":"isolated only, no production/cutover", "gateway_sha256":digest,
     "core_routes_and_billing":"pass", "provisioned_credentials_and_billing":"pass", "audio_chat_and_realtime":"pass",
     "pinned_python_writer_fencing":"pass", "restricted_ssh_disposition":"pass"},sort_keys=True))
 PY

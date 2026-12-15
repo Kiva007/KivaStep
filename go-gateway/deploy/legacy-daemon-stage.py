@@ -260,6 +260,7 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalOnlyConnect) as mock
                     headers = {"Authorization":"Bearer " + token, "Content-Type":"application/json"}
                     assert request(19091, "POST", "/step_plan/v1/chat/completions", payload,
                                    {"Content-Type":"application/json"})[0] == 401 and rows() == [] and not posts
+                    python_large_asr = http_proof["large_unauthorized_asr"](globals()) if go_bin else None
                     with ThreadPoolExecutor(max_workers=1) as pool:
                         future = pool.submit(one_stream, payload, headers)
                         try:

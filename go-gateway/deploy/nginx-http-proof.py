@@ -43,6 +43,26 @@ def provider_reply(path, body):
     return None
 
 
+def asr_payload():
+    return {"audio": {"data": base64.b64encode(bytes(224002)).decode(), "input": {
+        "format": {"type": "pcm", "codec": "pcm_s16le", "rate": 16000, "bits": 16, "channel": 1},
+        "transcription": {"model": "stepaudio-2.5-asr"}}}}
+
+
+def large_unauthorized_asr(g):
+    # Match the exact upload through one Nginx edge in both gateway legs.
+    req, db = g["request"], g["state"]
+    def witness():
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
+            rows = c.execute("SELECT id,status,reserved,consumed FROM requests ORDER BY rowid").fetchall()
+        return rows, len(g["posts"]), len(g["extra_posts"]), len(g["quota_reads"])
+    before = witness()
+    raw = json.dumps(asr_payload()).encode()
+    code, _ = req(19091, "POST", ASR, raw, {"Content-Type": "application/json"})
+    assert code >= 400 and witness() == before, code
+    return {"http_status": code, "bytes": len(raw), "upstream_delta": 0, "ledger_delta": 0}
+
+
 def extra_http(g, headers):
     req, db = g["request"], g["state"]
     def rows():
@@ -57,9 +77,7 @@ def extra_http(g, headers):
     assert req(19091, "GET", "/step_plan/v1/usage", headers=headers)[0] == 200
     assert req(19091, "GET", "/step_plan/v1/models", headers=headers)[0] == 200
     assert req(19091, "POST", "/step_plan/v1/responses", b"{}", headers)[0] == 404
-    asr = {"audio": {"data": base64.b64encode(bytes(224002)).decode(), "input": {
-        "format": {"type": "pcm", "codec": "pcm_s16le", "rate": 16000, "bits": 16, "channel": 1},
-        "transcription": {"model": "stepaudio-2.5-asr"}}}}
+    asr = asr_payload()
     audio = base64.b64encode(b"\xff\xf3\x88\x00"+bytes(284)).decode()
     talk = {"model": "stepaudio-2.5-chat", "max_completion_tokens": 32, "messages": [
         {"role": "user", "content": [{"type": "input_audio", "input_audio": {"format": "mp3", "data": audio}}]}]}
@@ -77,9 +95,6 @@ def extra_http(g, headers):
         raw = json.dumps(payload).encode()
         old_rows = rows()
         old_calls = len(g["extra_posts"])
-        # The admission control is independent of audio size. Use a minimal
-        # body here so the early response is not masked by TCP close during
-        # post-buffer forwarding of a large unauthorized upload.
         denied, denial = req(19091, "POST", path, b"{}", {"Content-Type": "application/json"})
         assert denied == 401, (name, denied, denial[:200])
         assert rows() == old_rows and len(g["extra_posts"]) == old_calls, name
