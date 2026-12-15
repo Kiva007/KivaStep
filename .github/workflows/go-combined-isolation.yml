@@ -1,4 +1,4 @@
-name: Go config entry: integrated isolation and Nginx same-DB roundtrip
+name: "Go config entry: integrated isolation and Nginx same-DB roundtrip"
 
 on:
   push:
