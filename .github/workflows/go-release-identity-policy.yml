@@ -97,15 +97,7 @@ jobs:
             -E "GOPROXY=off" -E "GOSUMDB=off" -E "GOENV=off" -E "GOWORK=off" \
             -E "GOFLAGS=-mod=readonly" -E "GOTOOLCHAIN=local" \
             -E "KIVASTEP_LEGACY_LEDGER_FIXTURE=$GITHUB_WORKSPACE/legacy-oracle/ledger.py" \
-            "$d/sdk/go/bin/go" test -race -count=1 -v -run '^TestReleaseIdentityPolicies
-        if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: combined-go-isolation
-          retention-days: 7
-          if-no-files-found: error
-          path: ${{ runner.temp }}/stateproof/report/
- . \
+            "$d/sdk/go/bin/go" test -race -count=1 -v -run '^TestReleaseIdentityPolicies$' . \
               | tee "$d/report/release-identity.txt"
           grep -F -- '--- PASS: TestReleaseIdentityPolicies' "$d/report/release-identity.txt"
       - name: Save combined evidence
