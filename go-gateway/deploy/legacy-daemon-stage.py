@@ -63,6 +63,7 @@ else:
 if go_bin:
     ws = runpy.run_path(str(Path(__file__).resolve().parent / "nginx-ws-proof.py"))
     ws_state = ws["Session"](state)
+    http_proof = runpy.run_path(str(Path(__file__).resolve().parent / "nginx-http-proof.py"))
 db_identity = (state.stat().st_dev, state.stat().st_ino)
 cert, priv = base / "mock-ca.pem", base / "mock-ca.key"
 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -71,7 +72,7 @@ subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-da
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(cert, priv)
 lock = threading.Lock()
-posts, mistakes, quota_reads = [], [], []
+posts, mistakes, quota_reads, extra_posts = [], [], [], []
 release = threading.Event()
 saw_first = threading.Event()
 
@@ -88,10 +89,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
         with lock:
             quota_reads.append(self.path)
             i = len(quota_reads)
-        assert 1 <= i <= 2
+            spent = (394 if len(posts) >= 2 else 0) + (186 if "messages" in extra_posts else 0)
+        assert 1 <= i <= 4
         obj = {"schema_version":1,"scope":"personal_account","observed_at_ms":1700000000000+i,
                "quota":{"state":"known","allowed":True,"credit_buckets":[
-                   {"type":"daily","total":"1000000","remaining":str(1000000-394*(i-1))}]}}
+                   {"type":"daily","total":"1000000","remaining":str(1000000-spent)}]}}
         data = json.dumps(obj).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -100,9 +102,21 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        assert self.path == "/step_plan/v1/chat/completions"
         assert self.headers.get("Authorization") == "Bearer " + upstream.read_text()
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        extra = http_proof["provider_reply"](self.path, body) if go_bin else None
+        if extra is not None:
+            name, typ, data = extra
+            with lock:
+                assert name not in extra_posts, name
+                extra_posts.append(name)
+            self.send_response(200)
+            self.send_header("Content-Type", typ)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        assert self.path == "/step_plan/v1/chat/completions"
         assert body["model"] == "step-5" and body["stream"] is True and body["stream_options"]["include_usage"] is True
         with lock:
             posts.append(self.path)
@@ -191,6 +205,8 @@ conf = base / "stage-nginx.conf"
 def write_config(port, closed):
     assert not closed  # backend changes only with admissions closed and drained
     admission = f"if (-f {base}/admission.closed) {{ return 503; }} proxy_buffering off; proxy_pass http://127.0.0.1:{port}/v1/chat/completions;"
+    gate = f"if (-f {base}/admission.closed) {{ return 503; }}"
+    rest = f"{gate} proxy_buffering off; proxy_request_buffering on; proxy_next_upstream off; proxy_read_timeout 300s; proxy_send_timeout 300s; proxy_pass http://127.0.0.1:{port};"
     cfg = f"""daemon off;
 pid {base}/nginx.pid;
 error_log stderr error;
@@ -204,6 +220,10 @@ http {{
     location = /step_plan/v1/chat/completions {{ client_max_body_size 16m;
       proxy_read_timeout 300s; proxy_send_timeout 300s; proxy_request_buffering on;
       proxy_next_upstream off; {admission} }}
+    client_max_body_size 10m;
+    location = /step_plan/v1/messages {{ client_max_body_size 16m; {rest} }}
+    location /step_plan/v1/ {{ {rest} }}
+    location = /dashboard {{ {rest} }}
     location = /step_plan/v1/realtime {{ if (-f {base}/admission.closed) {{ return 503; }} proxy_http_version 1.1; proxy_pass http://127.0.0.1:{port}; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_buffering off; proxy_next_upstream off; }}
     location / {{ return 404; }}
   }}
@@ -271,10 +291,10 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalOnlyConnect) as mock
         expected = 3 if go_bin else 1
         chat_rows=[r for r in rows() if r[2]=="stream_done_usage"]
         assert chat_rows == [("settled", 394, "stream_done_usage")] * expected
-        if go_bin: assert len(rows())==4 and ws_state.witness()==[("settled",1507,"finalized")]
+        if go_bin: assert len(rows())==8 and ws_state.witness()==[("settled",1507,"finalized")]
         assert db_identity == (state.stat().st_dev, state.stat().st_ino)
 print(json.dumps({"legacy":"085e09a","actual_gateway_entry":True,"systemd_uid":os.getuid(),"egress":"lo-only",
                   "tls":"verified ephemeral CA","nginx":"atomic gate then drained backend reload","bad_auth":401,"maintenance":503,
                   "posts":len(posts),"held_sse_drained":True,"done_frames":len(posts),"settled_each":394,
                   "inflight_after":0,"same_db_inode":True,"legacy_lock_released":True,
-                  "gateway_sha256":gateway_digest,"scope":"pinned Python to Go config-entry isolation to Python; Chat SSE and opt-in WS drain; no production target proof"}))
+                  "gateway_sha256":gateway_digest,"scope":"pinned Python to Go config-entry isolation to Python; HTTP routes, admin smoke and opt-in WS drain; no production target proof"}))

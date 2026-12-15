@@ -21,7 +21,7 @@ def run_handoff(g, local):
     rows, req, wait = g["rows"], g["request"], g["wait_for"]
     def rows():
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
-            return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE model='step-5' ORDER BY rowid").fetchall()
+            return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE settle_reason='stream_done_usage' ORDER BY rowid").fetchall()
     stopped, first = g["release"], g["saw_first"]
     posts, probes = g["posts"], g["quota_reads"]
     py_args, env = local["args"], local["env"]
@@ -34,9 +34,15 @@ def run_handoff(g, local):
     direct.socket = g["tls"].wrap_socket(direct.socket, server_side=True)
     threading.Thread(target=direct.serve_forever, daemon=True).start()
     config = base / "deployment-fixture.json"
-    config.write_text(json.dumps({"mode":"isolated-fixture","listen":"127.0.0.1:0",
+    for basename, value in {"fixture-provider.key": g["upstream"].read_text(),
+                            "fixture-admin.password": g["http_proof"]["ADMIN"],
+                            "fixture-ledger.key": "synthetic-key:" + "01" * 32}.items():
+        secret = base / basename
+        secret.write_text(value + "\n")
+        assert secret.stat().st_mode & 0o777 == 0o600
+    config.write_text(json.dumps({"mode":"isolated-provisioned","listen":"127.0.0.1:0",
         "isolated_state_dir":str(base),"isolated_tls_mock":f"127.0.0.1:{direct.server_port}",
-        "isolated_realtime":True}))
+        "isolated_audio_chat":True,"isolated_realtime":True}))
     assert config.stat().st_mode & 0o777 == 0o600
     go_args = [str(go), "-config", str(config)]
     go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8"}
@@ -132,13 +138,16 @@ def run_handoff(g, local):
                 assert b"another gateway owns this state" in conflict.stderr
                 assert rows() == [settled] and not probes and len(posts) == 1
                 drain_request(port, 1, daemon, False)
+                edge_mode(port, False)
+                extra_receipts = g["http_proof"]["extra_http"](g, headers)
+                edge_mode(port, True)
                 g["ws"]["roundtrip"](g["ws_state"], port, edge_mode, daemon, guarded_db_lock)
             finally:
                 stopped.set()
                 if daemon.poll() is None:
                     daemon.terminate()
                     daemon.wait(timeout=8)
-        assert not guarded_db_lock() and len(probes) == 2
+        assert not guarded_db_lock() and len(probes) == 4
         assert req(19091, "GET", "/mode")[0] == 202
         # No copy, restore or replacement between these commands.
         back_ready = base/"python-back-ready"
@@ -157,7 +166,8 @@ def run_handoff(g, local):
         assert not guarded_db_lock()
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
             distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests").fetchone()
-            assert (distinct,count,total)==(4,4,2689)
+            assert (distinct,count,total)==(8,8,6538), (distinct,count,total)
+            assert c.execute("SELECT COUNT(*) FROM requests WHERE status != 'settled'").fetchone()[0] == 0
             assert g["ws_state"].witness()==[("settled",1507,"finalized")]
             go_rows = c.execute("SELECT count(*) FROM requests r JOIN go_dispatch d ON r.id=d.request_id "
                                 "WHERE d.phase='finalized' AND r.probe_delta=394 AND r.probe_status='ok'").fetchone()[0]
@@ -166,7 +176,7 @@ def run_handoff(g, local):
         assert not g["mistakes"]
         print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
-                          "settled_credits":[394,394,394],"row_ids_distinct":4,"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_post_pre_quota_gets":2,
+                          "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":4,
                           "go_finalized_probe":394,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
