@@ -40,6 +40,8 @@ func TestDeploymentIsolatedExecutable(t *testing.T) {
 	t.Run("core_HTTP_and_billing", func(t *testing.T) { testGatewayExecutable(t, exe, true) })
 	t.Run("provisioned_credentials_and_billing", func(t *testing.T) { testGatewayExecutable(t, exe, true, true) })
 	t.Run("go_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe) })
+	t.Run("installed_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe, true) })
+	t.Run("installed_credentials_rejected_before_activation", func(t *testing.T) { testInstalledCredentialStartupRefusals(t, ctx, exe) })
 	t.Run("audio_chat_and_realtime", func(t *testing.T) { testGatewayAudioChatRealtimeDrain(t, exe, true) })
 	t.Run("pinned_Python_same_inode_writer_fencing", func(t *testing.T) { testGatewayFencesPinnedPython(t, exe, true) })
 	t.Run("dispatch_activation_rejects_inflight_or_incompatible", testDispatchActivationGuards)
@@ -68,8 +70,9 @@ func gatewayTestCommand(t *testing.T, ctx context.Context, exe string, deploymen
 	f.StringVar(&cfg.StateDir, "state-dir", "", "")
 	f.StringVar(&cfg.Mock, "mock", "", "")
 	f.StringVar(&cfg.Listen, "listen", "127.0.0.1:0", "")
-	var provisioned bool
+	var provisioned, installed bool
 	f.BoolVar(&provisioned, "provisioned", false, "")
+	f.BoolVar(&installed, "installed", false, "")
 	f.BoolVar(&cfg.AudioChat, "audio-chat", false, "")
 	f.BoolVar(&cfg.ManualDisposal, "manual-disposition", false, "")
 	f.BoolVar(&cfg.ActivateDispatchSchema, "activate-dispatch-schema", false, "")
@@ -79,6 +82,11 @@ func gatewayTestCommand(t *testing.T, ctx context.Context, exe string, deploymen
 	}
 	if provisioned {
 		cfg.Mode = "isolated-provisioned"
+	}
+	if installed {
+		cfg.Mode = "isolated-installed"
+		cfg.Installed = &isolatedInstalledConfig{StateRoot: cfg.StateDir, MockTLS: cfg.Mock}
+		cfg.StateDir, cfg.Mock = "", ""
 	}
 	payload, err := json.Marshal(cfg)
 	if err != nil {
@@ -98,6 +106,10 @@ func TestDeploymentIsolatedConfigRefusesMixedInputs(t *testing.T) {
 		`{"mode":"isolated-fixture","listen":"127.0.0.1:0","isolated_state_dir":"/tmp/test","isolated_tls_mock":"203.0.113.1:443"}`,
 		`{"mode":"isolated-fixture","listen":"127.0.0.1:0","isolated_state_dir":"/tmp/test","isolated_tls_mock":"127.0.0.1:443","isolated_manual_disposition":true}`,
 		`{"mode":"serve","listen":"127.0.0.1:0"}`,
+		`{"mode":"isolated-installed","listen":"127.0.0.1:0","isolated_installed":{"state_root":"/var/lib/kivastep","mock_tls":"127.0.0.1:443"}}`,
+		`{"mode":"isolated-installed","listen":"127.0.0.1:0","isolated_installed":{"state_root":"/tmp/kivastep-stateproof-a","mock_tls":"api.stepfun.com:443"}}`,
+		`{"mode":"isolated-installed","listen":"127.0.0.1:0","isolated_activate_dispatch_schema":true,"isolated_installed":{"state_root":"/tmp/kivastep-stateproof-a","mock_tls":"127.0.0.1:443"}}`,
+		`{"mode":"standby","listen":"127.0.0.1:0","sqlite_snapshot":"/tmp/state.snapshot.sqlite","isolated_installed":{"state_root":"/tmp/kivastep-stateproof-a","mock_tls":"127.0.0.1:443"}}`,
 	} {
 		if _, err := ParseDeploymentConfig(strings.NewReader(input)); err == nil {
 			t.Fatal("accepted an unsafe config")

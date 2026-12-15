@@ -38,15 +38,17 @@ def run_handoff(g, local):
     direct.socket = g["tls"].wrap_socket(direct.socket, server_side=True)
     threading.Thread(target=direct.serve_forever, daemon=True).start()
     config = base / "deployment-fixture.json"
-    for basename, value in {"fixture-provider.key": g["upstream"].read_text(),
-                            "fixture-admin.password": g["http_proof"]["ADMIN"],
-                            "fixture-ledger.key": "synthetic-key:" + "01" * 32}.items():
-        secret = base / basename
-        secret.write_text(value + "\n")
+    credential_dir = base / "credentials"
+    credential_dir.mkdir(mode=0o700)
+    for basename, value in {"stepfun.key":g["upstream"].read_text().strip().encode()+b"\n",
+                            "admin.password":g["http_proof"]["ADMIN"].strip().encode()+b"\n",
+                            "key-encryption.key":g["enc"].read_bytes()}.items():
+        secret = credential_dir / basename
+        secret.write_bytes(value)
         assert secret.stat().st_mode & 0o777 == 0o600
-    config.write_text(json.dumps({"mode":"isolated-provisioned","listen":"127.0.0.1:0",
-        "isolated_state_dir":str(base),"isolated_tls_mock":f"127.0.0.1:{direct.server_port}",
-        "isolated_audio_chat":True,"isolated_realtime":True,"isolated_activate_dispatch_schema":True}))
+    config.write_text(json.dumps({"mode":"isolated-installed","listen":"127.0.0.1:0",
+        "isolated_installed":{"state_root":str(base),"mock_tls":f"127.0.0.1:{direct.server_port}"},
+        "isolated_audio_chat":True,"isolated_realtime":True}))
     assert config.stat().st_mode & 0o777 == 0o600
     go_args = [str(go), "-config", str(config)]
     go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8"}
@@ -142,7 +144,7 @@ def run_handoff(g, local):
                 except RuntimeError:
                     raise RuntimeError("Go readiness: " + gerr.read_text()[-500:])
                 port = int(gout.read_text().strip().split(":")[-1])
-                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "synthetic-go-fixture"
+                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "isolated-installed"
                 assert guarded_db_lock() and rows() == [settled]
                 migrated = dispatch_schema()
                 assert migrated and "REFERENCES requests(id)" in migrated[0]
@@ -197,7 +199,7 @@ def run_handoff(g, local):
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"installed_config_entry":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()

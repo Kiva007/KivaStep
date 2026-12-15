@@ -21,7 +21,8 @@ import (
 	"time"
 )
 
-func testGatewayManualDisposal(t *testing.T, ctx context.Context, exe string) {
+func testGatewayManualDisposal(t *testing.T, ctx context.Context, exe string, useInstalled ...bool) {
+	installed := len(useInstalled) == 1 && useInstalled[0]
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", fixtureTempPrefix)
 	if err != nil { t.Fatal(err) }
@@ -48,6 +49,9 @@ func testGatewayManualDisposal(t *testing.T, ctx context.Context, exe string) {
 	}))
 	defer origin.Close()
 	admin := "fixture-admin-ManualOperator42"
+	if installed {
+		writeInstalledTestCredentials(t, dir, rotatedFixtureProviderKey, admin)
+	}
 	for name, data := range map[string][]byte{
 		fixtureCertificate: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: origin.Certificate().Raw}),
 		provisionedProviderFile: []byte(rotatedFixtureProviderKey+"\n"),
@@ -71,7 +75,9 @@ func testGatewayManualDisposal(t *testing.T, ctx context.Context, exe string) {
 	mock := strings.TrimPrefix(origin.URL, "https://")
 	start := func(enabled bool) (string, func()) {
 		t.Helper()
-		args := []string{"-state-dir",dir,"-mock",mock,"-provisioned"}
+		mode := "-provisioned"
+		if installed { mode = "-installed" }
+		args := []string{"-state-dir",dir,"-mock",mock,mode}
 		if enabled { args = append(args, "-manual-disposition") }
 		cmd := gatewayTestCommand(t, ctx, exe, true, args...)
 		var stderr bytes.Buffer

@@ -1,15 +1,15 @@
-name: "Go runtime dependency assembly: same-binary isolation and roundtrip"
+name: "Go isolated installed entry: same-binary isolation and roundtrip"
 
 on:
   push:
-    branches: ['verify/go-runtime-dependency-assembly']
+    branches: ['verify/go-installed-config-activation']
 
 permissions:
   contents: read
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-runtime-dependency-assembly' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-installed-config-activation' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

@@ -16,7 +16,13 @@ import (
 	"syscall"
 )
 
+type isolatedInstalledConfig struct {
+	StateRoot string `json:"state_root"`
+	MockTLS   string `json:"mock_tls"`
+}
+
 type DeploymentConfig struct {
+	Installed *isolatedInstalledConfig `json:"isolated_installed,omitempty"`
 	Mode      string `json:"mode"`
 	Listen    string `json:"listen"`
 	Snapshot  string `json:"sqlite_snapshot,omitempty"`
@@ -46,12 +52,15 @@ func (c DeploymentConfig) valid() bool {
 	}
 	switch c.Mode {
 	case "standby":
-		return c.StateDir == "" && c.Mock == "" && !c.AudioChat && !c.Realtime && !c.ManualDisposal && !c.ActivateDispatchSchema &&
+		return c.Installed == nil && c.StateDir == "" && c.Mock == "" && !c.AudioChat && !c.Realtime && !c.ManualDisposal && !c.ActivateDispatchSchema &&
 			filepath.IsAbs(c.Snapshot) && filepath.Clean(c.Snapshot) == c.Snapshot &&
 			filepath.Base(c.Snapshot) == "state.snapshot.sqlite"
 	case "isolated-fixture", "isolated-provisioned":
-		return c.Snapshot == "" && c.StateDir != "" && fixturePort(c.Mock, false) &&
+		return c.Installed == nil && c.Snapshot == "" && c.StateDir != "" && fixturePort(c.Mock, false) &&
 			(!c.ManualDisposal || c.Mode == "isolated-provisioned")
+	case "isolated-installed":
+		return c.Snapshot == "" && c.StateDir == "" && c.Mock == "" && !c.ActivateDispatchSchema &&
+			c.Installed != nil && fixturePort(c.Installed.MockTLS, false) && installedFixtureRoot(c.Installed.StateRoot)
 	default:
 		return false
 	}
@@ -65,6 +74,9 @@ func RunDeploymentGateway(ctx context.Context, cfg DeploymentConfig, ready func(
 	}
 	if cfg.Mode == "standby" {
 		return RunDeploymentStandby(ctx, cfg, ready)
+	}
+	if cfg.Mode == "isolated-installed" {
+		return runInstalledFixture(ctx, cfg, ready)
 	}
 	return RunFixtureGateway(ctx, FixtureGatewayConfig{
 		StateDir: cfg.StateDir, Listen: cfg.Listen, Mock: cfg.Mock,
