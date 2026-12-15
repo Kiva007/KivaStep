@@ -21,13 +21,18 @@ import (
 type syntheticPanel struct {
 	state       *ledger
 	adminDigest [sha256.Size]byte
+	access panelRequestPolicy
 }
 
 func newSyntheticPanel(state *ledger, adminDigest [sha256.Size]byte) (*syntheticPanel, error) {
+	return newPanelWithRequestPolicy(state, adminDigest, panelRequestPolicy{})
+}
+
+func newPanelWithRequestPolicy(state *ledger, adminDigest [sha256.Size]byte, access panelRequestPolicy) (*syntheticPanel, error) {
 	if state == nil || state.db == nil || adminDigest == [sha256.Size]byte{} {
 		return nil, errInput
 	}
-	return &syntheticPanel{state: state, adminDigest: adminDigest}, nil
+	return &syntheticPanel{state: state, adminDigest: adminDigest, access: access}, nil
 }
 
 var panelFixtureHost = regexp.MustCompile(`^(127\.0\.0\.1|localhost)(:[0-9]{1,5})?$`)
@@ -55,7 +60,7 @@ func panelReadError(w http.ResponseWriter, status int, code string) {
 
 func (p *syntheticPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	panelReadHeaders(w)
-	if !panelFixtureHost.MatchString(r.Host) || r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
+	if !p.access.accepts(r) {
 		panelReadError(w, 403, "local_host_required")
 		return
 	}

@@ -29,6 +29,20 @@ func installedFixtureRoot(path string) bool {
 		strings.HasPrefix(filepath.Base(path), fixtureTempPrefix)
 }
 
+func validInstalledRehearsalRoster(ids []string) bool {
+	if len(ids) > 64 { return false }
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if len(id) == 0 || len(id) > 64 { return false }
+		for _, c := range id {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '_') { return false }
+		}
+		if _, exists := seen[id]; exists { return false }
+		seen[id] = struct{}{}
+	}
+	return true
+}
+
 func runInstalledFixture(ctx context.Context, cfg DeploymentConfig, ready func(net.Addr) error) error {
 	if os.Geteuid() == 0 || ready == nil || cfg.Mode != "isolated-installed" || !cfg.valid() {
 		return errors.New("installed rehearsal requires private isolated configuration and non-root")
@@ -40,10 +54,18 @@ func runInstalledFixture(ctx context.Context, cfg DeploymentConfig, ready func(n
 			return err
 		}
 		defer clear(key)
+		mode := "isolated-installed"
+		var members map[string]struct{}
+		if cfg.Installed.RehearseIdentity {
+			mode = "isolated-release-identity"
+			members = make(map[string]struct{}, len(cfg.Installed.AudioMembers))
+			for _, id := range cfg.Installed.AudioMembers { members[id] = struct{}{} }
+		}
 		return runIsolatedLockedGateway(ctx, FixtureGatewayConfig{
 			StateDir: root, Listen: cfg.Listen, Mock: cfg.Installed.MockTLS,
 			EnableAudioChat: cfg.AudioChat, EnableRealtime: cfg.Realtime,
-			ActivateDispatchSchema: true, Provisioned: true, ManualDisposal: cfg.ManualDisposal, runtimeMode: "isolated-installed",
+			ActivateDispatchSchema: true, Provisioned: true, ManualDisposal: cfg.ManualDisposal, runtimeMode: mode,
+			rehearseIdentity: cfg.Installed.RehearseIdentity, audioMembers: members,
 		}, l, provider, admin, key, ready)
 	})
 }

@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import secrets
 import runpy
-from unittest.mock import patch
 import signal
 import socket
 import socketserver
@@ -50,11 +49,9 @@ upstream.write_text("synthetic-provider-fixture-not-a-secret" if go_bin else "mo
 assert all(stat.S_IMODE(f.stat().st_mode) == 0o600 for f in (enc, admin, upstream))
 assert not state.exists()
 if go_bin:
-    # The executable rejects arbitrary keys. This patched generator is confined to
-    # disposable DB seeding, never imported into either real gateway process.
-    with patch.object(secrets, "token_urlsafe", return_value="fixture_b"), patch.object(secrets, "token_hex", side_effect=["member-a","fixture-key-b"]):
-        member, token = Ledger(state, enc).create("synthetic-stage-member", 1000000)
-    assert token == "ksm_fixture_b"
+    # Mint a disposable Key using the unchanged legacy issuer.
+    member, token = Ledger(state, enc).create("synthetic-stage-member", 1000000)
+    assert token.startswith("ksm_") and not token.startswith("ksm_fixture_")
     marker = base / ".kivastep-stateproof"
     with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         f.write("KivaStep stateproof database (synthetic only)\n")
@@ -158,10 +155,16 @@ class LocalOnlyConnect(socketserver.BaseRequestHandler):
             mistakes.append(type(exc).__name__)
 
 
+RELEASE_HOST = "api.kivaspace.com"
+
+
 def request(port, method, path, payload=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=25)
     try:
-        conn.request(method, path, payload, headers or {})
+        headers = dict(headers or {})
+        if port == 19091:
+            headers.setdefault("Host", RELEASE_HOST)
+        conn.request(method, path, payload, headers)
         with conn.getresponse() as resp:
             return resp.status, resp.read()
     finally:
@@ -183,7 +186,7 @@ def wait_for(predicate, why):
 def one_stream(payload, headers):
     conn = http.client.HTTPConnection("127.0.0.1", 19091, timeout=25)
     try:
-        conn.request("POST", "/step_plan/v1/chat/completions", payload, headers)
+        conn.request("POST", "/step_plan/v1/chat/completions", payload, {"Host": RELEASE_HOST, **headers})
         with conn.getresponse() as resp:
             if resp.status != 200:
                 raw = resp.read(1024)
@@ -207,11 +210,12 @@ def rows():
 
 
 conf = base / "stage-nginx.conf"
-def write_config(port, closed):
+def write_config(port, closed, identity_rehearsal=False):
     assert not closed  # backend changes only with admissions closed and drained
-    admission = f"if (-f {base}/admission.closed) {{ return 503; }} proxy_buffering off; proxy_pass http://127.0.0.1:{port}/v1/chat/completions;"
+    host_header = "proxy_set_header Host $http_host;" if identity_rehearsal else ""
+    admission = f"{host_header} if (-f {base}/admission.closed) {{ return 503; }} proxy_buffering off; proxy_pass http://127.0.0.1:{port}/v1/chat/completions;"
     gate = f"if (-f {base}/admission.closed) {{ return 503; }}"
-    rest = f"{gate} proxy_buffering off; proxy_request_buffering on; proxy_next_upstream off; proxy_read_timeout 300s; proxy_send_timeout 300s;"
+    rest = f"{host_header} {gate} proxy_buffering off; proxy_request_buffering on; proxy_next_upstream off; proxy_read_timeout 300s; proxy_send_timeout 300s;"
     cfg = f"""daemon off;
 pid {base}/nginx.pid;
 error_log stderr error;
@@ -229,7 +233,7 @@ http {{
     location = /step_plan/v1/messages {{ client_max_body_size 16m; {rest} proxy_pass http://127.0.0.1:{port}/v1/messages; }}
     location /step_plan/v1/ {{ {rest} proxy_pass http://127.0.0.1:{port}/v1/; }}
     location = /dashboard {{ {rest} proxy_pass http://127.0.0.1:{port}; }}
-    location = /step_plan/v1/realtime {{ if (-f {base}/admission.closed) {{ return 503; }} proxy_http_version 1.1; proxy_pass http://127.0.0.1:{port}; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_buffering off; proxy_next_upstream off; }}
+    location = /step_plan/v1/realtime {{ {host_header} if (-f {base}/admission.closed) {{ return 503; }} proxy_http_version 1.1; proxy_pass http://127.0.0.1:{port}; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_buffering off; proxy_next_upstream off; }}
     location / {{ return 404; }}
   }}
 }}

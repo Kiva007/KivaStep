@@ -1,0 +1,3 @@
+# Release identity policy
+
+`newReleaseIdentityPolicies` is a private dependency constructor, not a production listener. It uses the fixed public Host from a loopback proxy, an operator-supplied Python-compatible admin password, a 32-byte AEAD key and the already activated Go ledger. It does not trust forwarded host/proto for the browser origin or admit a fixture Key list. Mutations still use principal-scoped CSRF and the existing ledger transaction. A public router must not mount `/admin/disposition`, regardless of the incoming Host: a reverse proxy on loopback is indistinguishable from a direct local caller by peer address alone. The isolated private disposition witness is unchanged. Live activation remains closed.

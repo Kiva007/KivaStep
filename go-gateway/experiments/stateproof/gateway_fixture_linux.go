@@ -41,6 +41,8 @@ type FixtureGatewayConfig struct {
 	EnableRealtime  bool   // opt-in; only synthetic fixture member/key
 	ActivateDispatchSchema bool // opt-in additive migration on a marked fixture only
 	runtimeMode     string // private entry-point health provenance
+	rehearseIdentity bool
+	audioMembers map[string]struct{}
 	Provisioned     bool   // require separate synthetic credential files
 }
 
@@ -172,10 +174,6 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 	if err != nil {
 		return err
 	}
-	panel, err := credentialedFixtureAdminPanel(l, admin, key)
-	if err != nil {
-		return err
-	}
 	admission := &probeRouteAdmission{state: l, client: clients.probe, mockKey: provider, durableDispatch: true}
 	// ASR/TTS share the durable dispatch lifecycle. Their transport is fixture-only.
 	audio := audioAdmission{state: l}
@@ -188,21 +186,33 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 		asrClient: clients.asr, asrAdmission: audio,
 		ttsClient: clients.tts, ttsAdmission: audio,
 		loadTTSKey: func(context.Context) string { return provider },
-		panel: panel, memberInfo: http.HandlerFunc(l.fixtureMemberInfo),
-		hostPolicy: fixtureHostGuard, memberPolicy: fixtureMemberGuard,
+	}
+	members := map[string]struct{}{"member-a": {}}
+	rtIngress, rtToken := realtimeFixtureIngress, allowedFixtureKey
+	if cfg.rehearseIdentity {
+		identity, err := newReleaseIdentityPolicies(l, releaseIdentityConfig{PublicHost: releasePolicyHost, AdminPassword: admin, AEAD: key})
+		if err != nil { return err }
+		deps.panel, deps.memberInfo = identity.panel, identity.memberInfo
+		deps.hostPolicy, deps.memberPolicy = identity.hostPolicy, identity.memberPolicy
+		members = cfg.audioMembers
+		rtIngress = func(r *http.Request) bool { return r.Host == releasePolicyHost && localProxyPeer(r.RemoteAddr) }
+		rtToken = func(token string) bool { return strings.HasPrefix(token, "ksm_") }
+	} else {
+		panel, err := credentialedFixtureAdminPanel(l, admin, key)
+		if err != nil { return err }
+		deps.panel, deps.memberInfo = panel, http.HandlerFunc(l.fixtureMemberInfo)
+		deps.hostPolicy, deps.memberPolicy = fixtureHostGuard, fixtureMemberGuard
+		if cfg.Provisioned && cfg.ManualDisposal { deps.manual = http.HandlerFunc(panel.manualDisposal) }
 	}
 	if cfg.EnableAudioChat {
 		deps.audioChatAdmission = fixtureAudioChatAdmission{admission}
-		deps.audioChatMembers = map[string]struct{}{"member-a": {}}
+		deps.audioChatMembers = members
 	}
 	if cfg.EnableRealtime {
 		deps.realtime = func(slots *chat.Slots) (http.Handler, error) {
 			return newGatewayRealtimeRoute(l, slots, clients.realtime, provider,
-				realtimeFixtureIngress, allowedFixtureKey, map[string]struct{}{"member-a": {}}), nil
+				rtIngress, rtToken, members), nil
 		}
-	}
-	if cfg.Provisioned && cfg.ManualDisposal {
-		deps.manual = http.HandlerFunc(panel.manualDisposal)
 	}
 	router, err := assembleGatewayRuntime(deps)
 	if err != nil {

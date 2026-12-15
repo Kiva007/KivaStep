@@ -67,7 +67,8 @@ def run_handoff(g, local):
         secret.write_bytes(value)
         assert secret.stat().st_mode & 0o777 == 0o600
     config.write_text(json.dumps({"mode":"isolated-installed","listen":"127.0.0.1:0",
-        "isolated_installed":{"state_root":str(base),"mock_tls":f"127.0.0.1:{direct.server_port}"},
+        "isolated_installed":{"state_root":str(base),"mock_tls":f"127.0.0.1:{direct.server_port}",
+                              "rehearse_release_identity":True,"audio_member_ids":[g["member"]]},
         "isolated_audio_chat":True,"isolated_realtime":True}))
     assert config.stat().st_mode & 0o777 == 0o600
     go_args = [str(go), "-config", str(config)]
@@ -90,6 +91,7 @@ def run_handoff(g, local):
                     return True
                 return False
 
+        release_port = None
         def edge_mode(port, closed):
             gate = base / "admission.closed"
             if closed:
@@ -103,7 +105,7 @@ def run_handoff(g, local):
                 children = Path(f"/proc/{edge.pid}/task/{edge.pid}/children")
                 prior = set(children.read_text().split())
                 assert prior
-                g["write_config"](port, False)
+                g["write_config"](port, False, identity_rehearsal=(port == release_port))
                 edge.send_signal(signal.SIGHUP)
                 def fresh_generation():
                     current = set(children.read_text().split())
@@ -164,7 +166,8 @@ def run_handoff(g, local):
                 except RuntimeError:
                     raise RuntimeError("Go readiness: " + gerr.read_text()[-500:])
                 port = int(gout.read_text().strip().split(":")[-1])
-                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "isolated-installed"
+                release_port = port
+                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "isolated-release-identity"
                 assert guarded_db_lock() and rows() == [settled]
                 migrated = dispatch_schema()
                 assert migrated and "REFERENCES requests(id)" in migrated[0]
@@ -180,8 +183,12 @@ def run_handoff(g, local):
                 edge_mode(port, False)
                 go_large_asr = g["http_proof"]["large_unauthorized_asr"](g)
                 extra_receipts = g["http_proof"]["extra_http"](g, headers)
+                assert req(19091, "GET", "/step_plan/v1/models", headers={**headers, "Host":"alternate.invalid"})[0] == 403
+                assert req(19091, "GET", "/step_plan/v1/models", headers={**headers, "X-Forwarded-Host":g["RELEASE_HOST"]})[0] == 403
+                assert req(port, "GET", "/admin/disposition")[0] == 404
+                assert not g["token"].startswith("ksm_fixture_")
                 edge_mode(port, True)
-                g["ws"]["roundtrip"](g["ws_state"], port, edge_mode, daemon, guarded_db_lock)
+                g["ws"]["roundtrip"](g["ws_state"], port, edge_mode, daemon, guarded_db_lock, g["token"], g["RELEASE_HOST"])
             finally:
                 stopped.set()
                 if daemon.poll() is None:
@@ -227,7 +234,7 @@ def run_handoff(g, local):
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"installed_config_entry":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()

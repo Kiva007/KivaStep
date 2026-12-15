@@ -35,3 +35,13 @@ The installed Realtime test uses a different valid member Key for the WebSocket
 than the HTTP request and checks that the chosen Key, shared member concurrency
 slot and durable settlement are used. The production service mode is still not
 enabled: fixed clients are constructed by preflight, not selected by serving.
+
+The same executable runs the release-profile offline check, the guarded
+resource factory on disposable paths, and the private Unix review gate.
+In the Nginx round trip, the Go leg uses the explicit installed rehearsal
+release-identity policy, a new Key issued by the pinned legacy ledger,
+and an explicit audio member roster. It requires the canonical public Host
+through loopback; a wrong Host or forged forwarded Host is denied. The
+public-profile route excludes private manual disposition. All origin
+traffic is loopback TLS; the fixed Step Plan factory runs separately with
+no socket or request. The actual release service entry remains locked.

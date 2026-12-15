@@ -55,10 +55,10 @@ def origin(h,s):
         send(h.wfile,DONE,False)
     except BaseException as e:s.error=repr(e);raise
     finally:s.exit.set()
-def roundtrip(s,port,edge_mode,daemon,locked):
+def roundtrip(s,port,edge_mode,daemon,locked,token,host):
     edge_mode(port,False)
     key=base64.b64encode(os.urandom(16)).decode()
-    hdr={"Host":"127.0.0.1:19091","Authorization":"Bearer ksm_fixture_b","Upgrade":"websocket","Connection":"Upgrade","Sec-WebSocket-Version":"13","Sec-WebSocket-Key":key}
+    hdr={"Host":host,"Authorization":"Bearer "+token,"Upgrade":"websocket","Connection":"Upgrade","Sec-WebSocket-Version":"13","Sec-WebSocket-Key":key}
     with socket.create_connection(("127.0.0.1",19091),timeout=12) as client,client.makefile("rb") as f,client.makefile("wb") as w:
         w.write(("GET "+PATH+" HTTP/1.1\r\n"+"".join(k+": "+v+"\r\n" for k,v in hdr.items())+"\r\n").encode());w.flush()
         status=f.readline(1024); assert b" 101 " in status,status

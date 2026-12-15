@@ -1,0 +1,3 @@
+# Release profile: offline preflight
+
+The release profile is recognized only with explicit enablement, fixed loopback bind, the approved public host and fixed state/credential paths. Serving is still closed before opening any of those paths; do not deploy this candidate. `-preflight-snapshot` accepts only a completed owner-private `state.snapshot.sqlite` within a `/tmp/kivastep-release-preflight-*` directory. It queries the pinned Python table/column and migration contract and reports in-flight/dispatch-intent flags without exposing rows, binding a listener or opening production credentials. `serving:false` is mandatory. Use the existing combined isolation command on the pinned SHA for verification.

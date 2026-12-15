@@ -32,6 +32,7 @@ func sqliteErr(err error) error {
 type sqlite struct {
 	file   string
 	busyMS int
+	verifyIdentity func() error
 }
 
 type sqliteConn struct {
@@ -42,6 +43,11 @@ type sqliteConn struct {
 // A fresh, non-creating physical connection per operation mirrors Python.
 // The driver sets both pragmas on every open. Never set journal_mode/synchronous.
 func (d *sqlite) connect(ctx context.Context) (*sqliteConn, error) {
+	if d.verifyIdentity != nil {
+		if err := d.verifyIdentity(); err != nil {
+			return nil, err
+		}
+	}
 	query := url.Values{"mode": {"rw"}, "_txlock": {"immediate"},
 		"_pragma": {"busy_timeout=" + strconv.Itoa(d.busyMS), "foreign_keys=ON"}}
 	dsn := url.URL{Scheme: "file", Path: d.file, RawQuery: query.Encode()}
@@ -53,6 +59,13 @@ func (d *sqlite) connect(ctx context.Context) (*sqliteConn, error) {
 	if err != nil {
 		_ = owner.Close()
 		return nil, sqliteErr(err)
+	}
+	if d.verifyIdentity != nil {
+		if err := d.verifyIdentity(); err != nil {
+			_ = conn.Close()
+			_ = owner.Close()
+			return nil, err
+		}
 	}
 	return &sqliteConn{owner: owner, conn: conn}, nil
 }

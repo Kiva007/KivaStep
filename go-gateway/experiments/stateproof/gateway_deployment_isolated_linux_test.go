@@ -42,9 +42,13 @@ func TestDeploymentIsolatedExecutable(t *testing.T) {
 	t.Run("go_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe) })
 	t.Run("installed_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe, true) })
 	t.Run("installed_credentials_rejected_before_activation", func(t *testing.T) { testInstalledCredentialStartupRefusals(t, ctx, exe) })
+	t.Run("release_profile_offline_only", func(t *testing.T) { testReleaseProfilePreflight(t, ctx, exe) })
+	t.Run("release_resource_factory", testReleaseResourceFactory)
+	t.Run("private_unix_manual_disposition", testPrivateUnixDisposition)
 	t.Run("audio_chat_and_realtime", func(t *testing.T) { testGatewayAudioChatRealtimeDrain(t, exe, true) })
 	t.Run("installed_realtime_ledger_auth", func(t *testing.T) { testGatewayAudioChatRealtimeDrain(t, exe, true, true) })
 	t.Run("offline_fixed_provider_factory", func(t *testing.T) { testInstalledFixedProviderFactory(t, ctx, exe) })
+	t.Run("installed_release_config_rejects_mixed_inputs", TestDeploymentIsolatedConfigRefusesMixedInputs)
 	t.Run("pinned_Python_same_inode_writer_fencing", func(t *testing.T) { testGatewayFencesPinnedPython(t, exe, true) })
 	t.Run("dispatch_activation_rejects_inflight_or_incompatible", testDispatchActivationGuards)
 	t.Run("runtime_dependency_injection", testGatewayRuntimeDependencyInjection)
@@ -103,6 +107,9 @@ func gatewayTestCommand(t *testing.T, ctx context.Context, exe string, deploymen
 
 func TestDeploymentIsolatedConfigRefusesMixedInputs(t *testing.T) {
 	for _, input := range []string{
+		`{"mode":"isolated-installed","listen":"127.0.0.1:0","isolated_manual_disposition":true,"isolated_installed":{"state_root":"/tmp/kivastep-stateproof-a","mock_tls":"127.0.0.1:443","rehearse_release_identity":true}}`,
+		`{"mode":"isolated-installed","listen":"127.0.0.1:0","isolated_realtime":true,"isolated_installed":{"state_root":"/tmp/kivastep-stateproof-a","mock_tls":"127.0.0.1:443","rehearse_release_identity":true}}`,
+		`{"mode":"isolated-installed","listen":"127.0.0.1:0","isolated_realtime":true,"isolated_installed":{"state_root":"/tmp/kivastep-stateproof-a","mock_tls":"127.0.0.1:443","rehearse_release_identity":true,"audio_member_ids":["dup","dup"]}}`,
 		`{"mode":"isolated-fixture","listen":"127.0.0.1:0","isolated_state_dir":"/tmp/test","isolated_tls_mock":"127.0.0.1:443","sqlite_snapshot":"/tmp/state.snapshot.sqlite"}`,
 		`{"mode":"standby","listen":"127.0.0.1:0","sqlite_snapshot":"/tmp/state.snapshot.sqlite","isolated_audio_chat":true}`,
 		`{"mode":"isolated-fixture","listen":"127.0.0.1:0","isolated_state_dir":"/tmp/test","isolated_tls_mock":"203.0.113.1:443"}`,

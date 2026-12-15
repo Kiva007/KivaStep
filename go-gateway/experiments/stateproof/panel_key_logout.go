@@ -16,7 +16,7 @@ func (h *syntheticPanelActions) serveKeyLogout(w http.ResponseWriter,r *http.Req
  path:=r.URL.EscapedPath()
  switch path {case "/logout","/admin/logout","/admin/key","/user/key":default:return false}
  panelReadHeaders(w)
- if !panelFixtureHost.MatchString(r.Host)||r.URL.IsAbs()||len(r.Header.Values("X-Forwarded-Host"))!=0 {panelReadError(w,403,"local_host_required");return true}
+ if !h.panel.access.accepts(r) {panelReadError(w,403,"local_host_required");return true}
  if path=="/logout"||path=="/admin/logout" {
   if r.Method!="GET"{panelReadError(w,404,"not_found");return true}
   u,_,_:=r.BasicAuth()
@@ -36,9 +36,7 @@ func (h *syntheticPanelActions) serveKeyLogout(w http.ResponseWriter,r *http.Req
  var typ string
  if len(ct)==1{typ,_,_=mime.ParseMediaType(ct[0])}
  if typ!="application/x-www-form-urlencoded"{panelReadError(w,415,"expected_form");return true}
- scheme:="http"; if r.TLS!=nil{scheme="https"}
- origin:=r.Header.Values("Origin")
- if len(origin)!=1||origin[0]!=scheme+"://"+r.Host{panelReadError(w,403,"invalid_origin");return true}
+ if !h.panel.access.sameOrigin(r){panelReadError(w,403,"invalid_origin");return true}
  form,err:=panelActionForm(r);if err!=nil{panelActionError(w,err);return true}
  if len(form)>16{panelReadError(w,400,"invalid_form");return true}
  for _,v:=range form{if len(v)!=1{panelReadError(w,400,"repeated_form_value");return true}}

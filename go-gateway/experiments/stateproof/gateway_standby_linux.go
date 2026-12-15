@@ -19,9 +19,12 @@ import (
 type isolatedInstalledConfig struct {
 	StateRoot string `json:"state_root"`
 	MockTLS   string `json:"mock_tls"`
+	RehearseIdentity bool `json:"rehearse_release_identity,omitempty"`
+	AudioMembers []string `json:"audio_member_ids,omitempty"`
 }
 
 type DeploymentConfig struct {
+	Release   *releaseProfile `json:"release,omitempty"`
 	Installed *isolatedInstalledConfig `json:"isolated_installed,omitempty"`
 	Mode      string `json:"mode"`
 	Listen    string `json:"listen"`
@@ -47,7 +50,12 @@ func ParseDeploymentConfig(r io.Reader) (DeploymentConfig, error) {
 }
 
 func (c DeploymentConfig) valid() bool {
-	if !fixturePort(c.Listen, true) {
+	if c.Mode == "release" {
+		return c.Release.valid() && c.Listen == releaseListen &&
+			c.Installed == nil && c.Snapshot == "" && c.StateDir == "" && c.Mock == "" &&
+			!c.AudioChat && !c.Realtime && !c.ManualDisposal && !c.ActivateDispatchSchema
+	}
+	if c.Release != nil || !fixturePort(c.Listen, true) {
 		return false
 	}
 	switch c.Mode {
@@ -59,8 +67,16 @@ func (c DeploymentConfig) valid() bool {
 		return c.Installed == nil && c.Snapshot == "" && c.StateDir != "" && fixturePort(c.Mock, false) &&
 			(!c.ManualDisposal || c.Mode == "isolated-provisioned")
 	case "isolated-installed":
-		return c.Snapshot == "" && c.StateDir == "" && c.Mock == "" && !c.ActivateDispatchSchema &&
-			c.Installed != nil && fixturePort(c.Installed.MockTLS, false) && installedFixtureRoot(c.Installed.StateRoot)
+		if c.Snapshot != "" || c.StateDir != "" || c.Mock != "" || c.ActivateDispatchSchema ||
+			c.Installed == nil || !fixturePort(c.Installed.MockTLS, false) || !installedFixtureRoot(c.Installed.StateRoot) {
+			return false
+		}
+		if !c.Installed.RehearseIdentity {
+			return len(c.Installed.AudioMembers) == 0
+		}
+		// Public-profile routing never mounts private manual review.
+		return !c.ManualDisposal && (c.AudioChat || c.Realtime) == (len(c.Installed.AudioMembers) > 0) &&
+			validInstalledRehearsalRoster(c.Installed.AudioMembers)
 	default:
 		return false
 	}
@@ -71,6 +87,9 @@ func (c DeploymentConfig) valid() bool {
 func RunDeploymentGateway(ctx context.Context, cfg DeploymentConfig, ready func(net.Addr) error) error {
 	if !cfg.valid() {
 		return errors.New("invalid gateway configuration")
+	}
+	if cfg.Mode == "release" {
+		return errReleaseNotServing
 	}
 	if cfg.Mode == "standby" {
 		return RunDeploymentStandby(ctx, cfg, ready)
