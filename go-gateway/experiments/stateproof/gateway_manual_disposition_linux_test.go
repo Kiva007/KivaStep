@@ -37,7 +37,11 @@ func testGatewayManualDisposal(t *testing.T, ctx context.Context, exe string) {
 	const auditFaultID = "manual-release-audit-fault"
 	reason := "no_frames_no_usage"
 	seedDisposalTarget(t,l,auditFaultID,disposalFixturePrior, final{status:"unknown",reason:&reason})
-	if _,err:=l.db.ExecContext(ctx,"CREATE TRIGGER manual_audit_fail BEFORE INSERT ON audit WHEN NEW.action=\x27manual_release\x27 BEGIN SELECT RAISE(ABORT, \x27fixture\x27); END");err!=nil { t.Fatal(err) }
+	seedTx, err := l.db.BeginTx(ctx, nil)
+	if err != nil { t.Fatal(err) }
+	defer seedTx.Rollback()
+	if _,err:=seedTx.ExecContext(ctx,"CREATE TRIGGER manual_audit_fail BEFORE INSERT ON audit WHEN NEW.action=\x27manual_release\x27 BEGIN SELECT RAISE(ABORT, \x27fixture\x27); END");err!=nil { t.Fatal(err) }
+	if err := seedTx.Commit(); err != nil { t.Fatal(err) }
 	var upstream atomic.Int64
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		upstream.Add(1); w.WriteHeader(500)
