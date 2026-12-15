@@ -335,10 +335,10 @@ func testGatewayExecutable(t *testing.T, exe string, deployment bool, useProvisi
 
 	var rows, settled, debited, tracked, probed int64
 	err = l.db.QueryRowContext(ctx, `SELECT COUNT(*),SUM(CASE WHEN status='settled' THEN 1 ELSE 0 END),SUM(consumed),
-(SELECT COUNT(*) FROM go_dispatch WHERE phase='finalized'),
+(SELECT COUNT(*) FROM go_dispatch d JOIN requests q ON d.request_id=q.id WHERE q.id!='prior' AND d.phase='finalized'),
 SUM(CASE WHEN probe_status='ok' AND probe_delta=1 THEN 1 ELSE 0 END) FROM requests WHERE id!='prior'`).
 		Scan(&rows, &settled, &debited, &tracked, &probed)
-	if err != nil || rows != 5 || settled != 5 || debited != 2554 || tracked != 3 || probed != 3 {
+	if err != nil || rows != 5 || settled != 5 || debited != 2554 || tracked != 5 || probed != 3 {
 		t.Fatalf("reopen state rows=%d settled=%d debit=%d tracked=%d probed=%d err=%v", rows, settled, debited, tracked, probed, err)
 	}
 	if gets.Load() != 6 || chatPOST.Load() != 2 || messagePOST.Load() != 1 || asrPOST.Load() != 1 || ttsPOST.Load() != 1 {
