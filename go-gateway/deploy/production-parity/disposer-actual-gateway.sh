@@ -25,7 +25,13 @@ if [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_ENVIRONMENT:-}" != github-hoste
     exit 1
   fi
 fi
-[[ "$#" = 1 ]] || { echo "usage: $0 <pinned legacy checkout>"; exit 1; }
+transport=direct
+if [[ "${1:-}" = --ssh ]]; then
+  transport=ssh
+  shift
+  [[ -x /usr/sbin/sshd && -d /run/sshd ]] || { echo "requires disposable OpenSSH server and /run/sshd"; exit 1; }
+fi
+[[ "$#" = 1 ]] || { echo "usage: $0 [--ssh] <pinned legacy checkout>"; exit 1; }
 legacy=$(realpath -e -- "$1")
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 [[ -z "$(git -C "$root" status --porcelain)" && -z "$(git -C "$legacy" status --porcelain)" ]]
@@ -43,9 +49,13 @@ sudo -n /usr/bin/unshare --net -- /bin/bash -euo pipefail -c '
   test "$(/usr/sbin/ip -o link show | wc -l)" -eq 1
   test -z "$(/usr/sbin/ip route show default)"
   test -z "$(/usr/sbin/ip -6 route show default)"
+  if [[ "$7" = ssh ]]; then
+    exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin LANG=C.UTF-8 TZ=UTC \
+      /usr/bin/python3 -IB "$(dirname -- "$4")/disposer_gateway_ssh_broker.py" "$2" "$3" "$5" "$6"
+  fi
   exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
     --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
     /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin LANG=C.UTF-8 TZ=UTC \
     /usr/bin/python3 -IB "$4" test "$5" "$6"
 ' isolate "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" \
-  "$root/go-gateway/deploy/production-parity/disposer_actual_gateway.py" "$scratch/actual-gateway" "$legacy"
+  "$root/go-gateway/deploy/production-parity/disposer_actual_gateway.py" "$scratch/actual-gateway" "$legacy" "$transport"

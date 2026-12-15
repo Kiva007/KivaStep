@@ -245,17 +245,41 @@ def legacy_serving(legacy, state):
                 raise
 
 
-def test(gateway, legacy):
-    with tempfile.TemporaryDirectory(prefix="kivastep-stateproof-disposer-", dir="/tmp") as raw:
+def test(gateway, legacy, ssh_config=None, state_override=None):
+    workspace = (contextlib.nullcontext(state_override) if ssh_config else
+                 tempfile.TemporaryDirectory(prefix="kivastep-stateproof-disposer-", dir="/tmp"))
+    with workspace as raw:
         state = Path(raw)
         ledger, member, key, req = prepare(state, legacy)
         start = evidence(state)
         locks = [inode((state/name).stat()) for name in LOCKS]
         go = [str(gateway), "-state-dir", raw, "-listen", "127.0.0.1:0", "-mock", "127.0.0.1:1"]
-        invoke = lambda mode: [sys.executable, "-IB", __file__, mode, raw]
+        if ssh_config:
+            ssh = ["ssh", "-F", ssh_config, "disposition"]
+            rejected = subprocess.run(ssh + ["sudo -n python3"], text=True, capture_output=True, timeout=5)
+            assert rejected.returncode == 126, rejected
+            invoke = lambda mode: ssh + [mode]
+            def remote_state():
+                return json.loads(run(ssh + ["status"], stdout=subprocess.PIPE).stdout)["state"]
+        else:
+            invoke = lambda mode: [sys.executable, "-IB", __file__, mode, raw]
         ready = state / "descendant-ready"
         with legacy_serving(legacy, state) as old:
-            run(invoke("detach"))
+            if ssh_config:
+                client = subprocess.Popen(invoke("detach"), stdout=subprocess.DEVNULL)
+                try:
+                    wait_for(lambda: remote_state() == "running")
+                    assert client.poll() is None
+                    # This is the original submission channel, not a separate waiter.
+                    client.kill()
+                    assert client.wait(timeout=5) == -signal.SIGKILL
+                    assert remote_state() == "running"
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+                        client.wait(timeout=5)
+            else:
+                run(invoke("detach"))
             wait_for(lambda: ready.is_file() and ready.stat().st_size > 0)
             child = json.loads(ready.read_text())
             assert child["locks"] == locks[1:]
@@ -280,6 +304,8 @@ def test(gateway, legacy):
                 (state / "complete").touch()
                 assert select.select([pidfd], [], [], 15)[0], "orphan writer process has not terminated"
                 assert (state / "descendant-result").read_text() == "0"
+                if ssh_config:
+                    assert remote_state() == "terminated"
                 assert old.poll() is None
         settled = evidence(state)
         assert (settled[0] == start[0] and settled[1] == [(req,"settled",200000,127,127.0,None,None)]
@@ -337,7 +363,8 @@ def test(gateway, legacy):
             "go_blocked_before_ready":True,"legacy_blocked_no_mutation_while_go_active":True,
             "legacy_redacted_settled_once":127,"same_database_inode":True,
             "ambiguous_dispatched_hold_unchanged":True,"legacy_exact_source":False,
-            "real_ssh_in_this_test":False,"production_cutover":False}))
+            "real_ssh_in_this_test":bool(ssh_config),"original_ssh_client_killed_before_writer_exit":bool(ssh_config),
+            "legacy_privileged_ssh_command_rejected":bool(ssh_config),"production_cutover":False}))
 
 
 if __name__ == "__main__":
@@ -346,6 +373,9 @@ if __name__ == "__main__":
     if mode == "test":
         assert len(args) == 2
         test(Path(args[0]).resolve(strict=True), Path(args[1]).resolve(strict=True))
+    elif mode == "test-ssh":
+        assert len(args) == 4
+        test(Path(args[0]).resolve(strict=True), Path(args[1]).resolve(strict=True), args[2], args[3])
     else:
         assert mode in {"callback", "detach", "descendant"}
         raise SystemExit(worker(Path(args[0]), mode, args[1:]))
