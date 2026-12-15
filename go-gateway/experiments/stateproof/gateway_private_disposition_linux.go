@@ -35,6 +35,7 @@ type privateDispositionService struct {
 	done chan struct{}
 	stopOnce sync.Once
 	active atomic.Bool
+	accepted atomic.Uint64
 	cancel func() bool
 }
 
@@ -94,6 +95,7 @@ func startPrivateDisposition(ctx context.Context, l *ledger, cfg privateDisposit
 			if err!=nil{return}
 			if ctx.Err()!=nil{conn.Close();return}
 			s.active.Store(true)
+			s.accepted.Add(1)
 			servePrivateDispositionConn(context.WithoutCancel(ctx),l,conn,cfg.operatorUID)
 			s.active.Store(false)
 		}

@@ -95,6 +95,7 @@ func testPrivateUnixDisposition(t *testing.T) {
 		}
 		// Prove that close does not release the socket/lifecycle while an
 		// authorized command has been accepted but still awaits its final byte.
+		acceptedBefore:=service.accepted.Load()
 		pending,err:=net.DialTimeout("unix",sock,time.Second)
 		must(err)
 		defer pending.Close()
@@ -102,8 +103,9 @@ func testPrivateUnixDisposition(t *testing.T) {
 		_,err=io.WriteString(pending,strings.TrimSuffix(do(timeoutFixtureID),"\n"))
 		must(err)
 		deadline:=time.Now().Add(time.Second)
-		for !service.active.Load() && time.Now().Before(deadline) {time.Sleep(5*time.Millisecond)}
-		if !service.active.Load(){t.Fatal("socket did not admit the drain witness")}
+		admitted:=func()bool{return service.accepted.Load()>acceptedBefore&&service.active.Load()}
+		for !admitted() && time.Now().Before(deadline) {time.Sleep(5*time.Millisecond)}
+		if !admitted(){t.Fatal("socket did not admit the drain witness")}
 		drained:=make(chan struct{})
 		go func(){service.Close();close(drained)}()
 		select{
