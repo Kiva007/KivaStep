@@ -1,0 +1,19 @@
+name: Fixed Step Plan audio adapter proof
+on:
+  push:
+    branches: [verify/go-fixed-audio-adapters]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - run: go test -race -count=1 -v ./...
+        working-directory: go-gateway
+      - run: go vet ./... && go build ./...
+        working-directory: go-gateway

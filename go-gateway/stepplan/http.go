@@ -33,12 +33,15 @@ func NewHTTPClient() *http.Client {
 
 func client(next http.RoundTripper) *http.Client {
  return &http.Client{
-  Transport: guardedTransport{next},
+  Transport: guardedTransport{next: next},
   CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect },
  }
 }
 
-type guardedTransport struct { next http.RoundTripper }
+type guardedTransport struct {
+ next http.RoundTripper
+ preserveRedirect bool
+}
 
 func (g guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
  if g.next == nil || r == nil || r.URL == nil { return nil, errDestination }
@@ -61,7 +64,7 @@ func (g guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
  req := r.Clone(r.Context())
  req.GetBody = nil
  resp, err := g.next.RoundTrip(req)
- if err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+ if !g.preserveRedirect && err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
   resp.Body.Close()
   return nil, errRedirect
  }
@@ -76,13 +79,15 @@ func replayHeader(h http.Header) bool {
 }
 
 // Guard applies the Step Plan URL and replay policy to an adapter's existing
-// direct, different-deadline HTTP transport.
+// direct, different-deadline HTTP transport. The caller must use a client
+// that returns the original redirect response without following it. That
+// preserves the provider's explicit rejection for ledger release.
 func Guard(next *http.Transport) http.RoundTripper {
  if next == nil || next.Proxy != nil || !next.DisableKeepAlives ||
   (next.TLSClientConfig != nil && next.TLSClientConfig.InsecureSkipVerify) {
   return guardedTransport{}
  }
- return guardedTransport{next}
+ return guardedTransport{next: next, preserveRedirect: true}
 }
 
 // ValidProviderKey follows the gateway's visible ASCII provider-key contract.
