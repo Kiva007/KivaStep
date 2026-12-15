@@ -23,6 +23,7 @@ type DeploymentConfig struct {
 	StateDir  string `json:"isolated_state_dir,omitempty"`
 	Mock      string `json:"isolated_tls_mock,omitempty"`
 	AudioChat bool   `json:"isolated_audio_chat,omitempty"`
+	ManualDisposal bool `json:"isolated_manual_disposition,omitempty"`
 	Realtime  bool   `json:"isolated_realtime,omitempty"`
 }
 
@@ -44,11 +45,12 @@ func (c DeploymentConfig) valid() bool {
 	}
 	switch c.Mode {
 	case "standby":
-		return c.StateDir == "" && c.Mock == "" && !c.AudioChat && !c.Realtime &&
+		return c.StateDir == "" && c.Mock == "" && !c.AudioChat && !c.Realtime && !c.ManualDisposal &&
 			filepath.IsAbs(c.Snapshot) && filepath.Clean(c.Snapshot) == c.Snapshot &&
 			filepath.Base(c.Snapshot) == "state.snapshot.sqlite"
 	case "isolated-fixture", "isolated-provisioned":
-		return c.Snapshot == "" && c.StateDir != "" && fixturePort(c.Mock, false)
+		return c.Snapshot == "" && c.StateDir != "" && fixturePort(c.Mock, false) &&
+			(!c.ManualDisposal || c.Mode == "isolated-provisioned")
 	default:
 		return false
 	}
@@ -65,7 +67,7 @@ func RunDeploymentGateway(ctx context.Context, cfg DeploymentConfig, ready func(
 	}
 	return RunFixtureGateway(ctx, FixtureGatewayConfig{
 		StateDir: cfg.StateDir, Listen: cfg.Listen, Mock: cfg.Mock,
-		EnableAudioChat: cfg.AudioChat, EnableRealtime: cfg.Realtime, Provisioned: cfg.Mode == "isolated-provisioned",
+		EnableAudioChat: cfg.AudioChat, EnableRealtime: cfg.Realtime, ManualDisposal: cfg.ManualDisposal, Provisioned: cfg.Mode == "isolated-provisioned",
 	}, ready)
 }
 

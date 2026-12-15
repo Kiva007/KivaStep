@@ -42,6 +42,7 @@ type FixtureGatewayConfig struct {
 	Listen          string // 127.0.0.1:0 is preferred
 	Mock            string // literal 127.0.0.1:nonzero TLS mock; no URL or fallback
 	EnableAudioChat bool   // opt-in; only synthetic member-a
+	ManualDisposal  bool   // opt-in to guarded local admin evidence review
 	EnableRealtime  bool   // opt-in; only synthetic fixture member/key
 	Provisioned     bool   // require separate synthetic credential files
 }
@@ -66,7 +67,7 @@ func fixtureAdminPanel(l *ledger) (http.Handler, error) {
 	return credentialedFixtureAdminPanel(l, FixtureAdminPassword, key)
 }
 
-func credentialedFixtureAdminPanel(l *ledger, admin string, key []byte) (http.Handler, error) {
+func credentialedFixtureAdminPanel(l *ledger, admin string, key []byte) (*syntheticPanelActions, error) {
 	p, err := newSyntheticPanel(l, sha256.Sum256([]byte("admin:"+admin)))
 	if err != nil {
 		return nil, err
@@ -276,6 +277,12 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				fixturePath(speak, tts.Route)(w, r)
 			case asr.StepPlanPath, asr.Route:
 				fixturePath(recognize, asr.Route)(w, r)
+			case manualDisposalPath:
+				if !cfg.Provisioned || !cfg.ManualDisposal {
+					http.NotFound(w, r)
+					return
+				}
+				panel.manualDisposal(w, r)
 			case "/logout", "/admin/logout", "/admin/key", "/user/key", "/admin", "/admin/", "/admin/user", "/admin/members", "/user", "/user/", "/user/keys", "/dashboard", "/dashboard/":
 				panel.ServeHTTP(w, r)
 			default:

@@ -2,14 +2,14 @@ name: "Go config entry: integrated isolation and Nginx same-DB roundtrip"
 
 on:
   push:
-    branches: ['verify/go-consolidated-isolation']
+    branches: ['verify/go-manual-disposition']
 
 permissions:
   contents: read
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-consolidated-isolation' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-manual-disposition' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

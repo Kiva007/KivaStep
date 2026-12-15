@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// All three gates below start the very same isolated deployment executable.
+// All gates below start the very same isolated deployment executable.
 // The older fixture entry continues to exercise equivalent gates separately.
 func TestDeploymentIsolatedExecutable(t *testing.T) {
 	if os.Geteuid() == 0 {
@@ -39,6 +39,7 @@ func TestDeploymentIsolatedExecutable(t *testing.T) {
 	t.Logf("isolated deployment executable SHA-256=%x", sha256.Sum256(artifact))
 	t.Run("core_HTTP_and_billing", func(t *testing.T) { testGatewayExecutable(t, exe, true) })
 	t.Run("provisioned_credentials_and_billing", func(t *testing.T) { testGatewayExecutable(t, exe, true, true) })
+	t.Run("go_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe) })
 	t.Run("audio_chat_and_realtime", func(t *testing.T) { testGatewayAudioChatRealtimeDrain(t, exe, true) })
 	t.Run("pinned_Python_same_inode_writer_fencing", func(t *testing.T) { testGatewayFencesPinnedPython(t, exe, true) })
 }
@@ -68,6 +69,7 @@ func gatewayTestCommand(t *testing.T, ctx context.Context, exe string, deploymen
 	var provisioned bool
 	f.BoolVar(&provisioned, "provisioned", false, "")
 	f.BoolVar(&cfg.AudioChat, "audio-chat", false, "")
+	f.BoolVar(&cfg.ManualDisposal, "manual-disposition", false, "")
 	f.BoolVar(&cfg.Realtime, "realtime", false, "")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
 		t.Fatalf("invalid test arguments: %v", err)
@@ -91,6 +93,7 @@ func TestDeploymentIsolatedConfigRefusesMixedInputs(t *testing.T) {
 		`{"mode":"isolated-fixture","listen":"127.0.0.1:0","isolated_state_dir":"/tmp/test","isolated_tls_mock":"127.0.0.1:443","sqlite_snapshot":"/tmp/state.snapshot.sqlite"}`,
 		`{"mode":"standby","listen":"127.0.0.1:0","sqlite_snapshot":"/tmp/state.snapshot.sqlite","isolated_audio_chat":true}`,
 		`{"mode":"isolated-fixture","listen":"127.0.0.1:0","isolated_state_dir":"/tmp/test","isolated_tls_mock":"203.0.113.1:443"}`,
+		`{"mode":"isolated-fixture","listen":"127.0.0.1:0","isolated_state_dir":"/tmp/test","isolated_tls_mock":"127.0.0.1:443","isolated_manual_disposition":true}`,
 		`{"mode":"serve","listen":"127.0.0.1:0"}`,
 	} {
 		if _, err := ParseDeploymentConfig(strings.NewReader(input)); err == nil {

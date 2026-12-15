@@ -42,6 +42,14 @@ func (l *ledger) previewDisposal(ctx context.Context, id string) (disposalOutcom
 // All predicates are recalculated on the same BEGIN IMMEDIATE connection
 // that applies the update, including matches against competing rows.
 func (l *ledger) applyDisposal(ctx context.Context, id string) (disposalOutcome, error) {
+	return l.applyEvidenceDisposal(ctx, id, false)
+}
+
+func (l *ledger) applyManualDisposal(ctx context.Context, id string) (disposalOutcome, error) {
+	return l.applyEvidenceDisposal(ctx, id, true)
+}
+
+func (l *ledger) applyEvidenceDisposal(ctx context.Context, id string, manual bool) (disposalOutcome, error) {
 	t, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return disposalOutcome{}, err
@@ -69,6 +77,13 @@ WHERE id=? AND status='unknown'`, id)
 	}
 	if err != nil {
 		return disposalOutcome{}, err
+	}
+	if manual {
+		if out.state == disposalSettled {
+			auditAction = "manual_settle"
+		} else {
+			auditAction = "manual_release"
+		}
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
