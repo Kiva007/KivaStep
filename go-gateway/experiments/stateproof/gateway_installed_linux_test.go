@@ -93,7 +93,7 @@ func testInstalledFixedProviderFactory(t *testing.T, ctx context.Context, exe st
 	db := filepath.Join(root, "state.sqlite")
 	old, err := os.ReadFile(db)
 	if err != nil { t.Fatal(err) }
-	writeInstalledTestCredentials(t, root, rotatedFixtureProviderKey, "fixture-admin-Provider42")
+	writeInstalledTestCredentials(t, root, rotatedFixtureProviderKey, "fixture-admin-ProviderOperator42")
 	// No fixture CA file or listening origin exists. The actual CLI can
 	// construct fixed clients but cannot enter readiness or touch SQLite.
 	cmd := gatewayTestCommand(t, ctx, exe, true, "-installed", "-state-dir", root, "-mock", "127.0.0.1:1")

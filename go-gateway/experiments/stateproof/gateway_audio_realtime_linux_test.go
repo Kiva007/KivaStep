@@ -66,7 +66,7 @@ func testGatewayAudioChatRealtimeDrain(t *testing.T, exe string, deployment bool
 		if _, err := tx.ExecContext(ctx, "UPDATE member_keys SET key_budget=NULL WHERE id='key-a'"); err != nil {
 			t.Fatal(err)
 		}
-		writeInstalledTestCredentials(t, dir, FixtureProviderKey, "fixture-admin-Realtime42")
+		writeInstalledTestCredentials(t, dir, FixtureProviderKey, "fixture-admin-RealtimeOperator42")
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
