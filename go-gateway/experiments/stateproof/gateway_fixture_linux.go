@@ -133,22 +133,29 @@ func (g *fixtureIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "loopback only", http.StatusForbidden)
 		return
 	}
-	switch r.URL.EscapedPath() {
-	case "/step_plan/v1/chat/completions", "/v1/chat/completions", "/step_plan/v1/messages", "/v1/messages",
-		tts.StepPlanPath, tts.Route, asr.StepPlanPath, asr.Route:
-		bearer := r.Header.Get("Authorization")
-		token, hasBearer := strings.CutPrefix(bearer, "Bearer ")
-		x := r.Header.Get("X-Api-Key")
-		// The fixture refuses even well-formed, non-fixture member keys.
-		if (bearer != "" && (!hasBearer || !allowedFixtureKey(token))) ||
-			(x != "" && !allowedFixtureKey(x)) ||
-			(bearer == "" && x == "") {
-			w.Header().Set("Connection", "close")
-			panelReadError(w, 401, "invalid_member_key")
-			return
-		}
-	}
 	g.router.ServeHTTP(w, r)
+}
+
+// Fixture-specific member tokens never enter the common lifecycle.
+func fixtureMemberGuard(router http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.EscapedPath() {
+		case "/step_plan/v1/chat/completions", "/v1/chat/completions", "/step_plan/v1/messages", "/v1/messages",
+			tts.StepPlanPath, tts.Route, asr.StepPlanPath, asr.Route:
+			bearer := r.Header.Get("Authorization")
+			token, hasBearer := strings.CutPrefix(bearer, "Bearer ")
+			x := r.Header.Get("X-Api-Key")
+			// The fixture refuses even well-formed, non-fixture member keys.
+			if (bearer != "" && (!hasBearer || !allowedFixtureKey(token))) ||
+				(x != "" && !allowedFixtureKey(x)) ||
+				(bearer == "" && x == "") {
+				w.Header().Set("Connection", "close")
+				panelReadError(w, 401, "invalid_member_key")
+				return
+			}
+		}
+		router.ServeHTTP(w, r)
+	})
 }
 
 func fixturePath(h http.Handler, local string) http.HandlerFunc {
@@ -261,7 +268,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 				http.NotFound(w, r)
 			}
 		})
-		return serveGatewayListener(ctx, cfg.Listen, dispatch, func() error {
+		return serveGatewayListener(ctx, cfg.Listen, fixtureMemberGuard(dispatch), func() error {
 			if err := l.recoverSynthetic(ctx); err != nil {
 				return fmt.Errorf("fixture recovery: %w", err)
 			}
