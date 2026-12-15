@@ -39,10 +39,11 @@ sudo -n /usr/bin/unshare --net -- /bin/bash -euo pipefail -c '
     GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local KIVASTEP_INTEGRATED_BINARY="$artifact" \
     KIVASTEP_LEGACY_LEDGER_FIXTURE="$1" "$tool" test -race -count=1 -timeout=4m -json -run "^TestDeploymentIsolatedExecutable$" .
 ' isolated "$(readlink /proc/self/ns/net)" "$module" "$(id -u)" "$(id -g)" "$go_bin" "$HOME" "$GOPATH" "$GOMODCACHE" "$GOCACHE" "$KIVASTEP_INTEGRATED_BINARY" "$legacy/ledger.py" | tee "$scratch/routes.out"
+bash "$root/go-gateway/deploy/nginx-config-entry-handoff.sh" "$legacy" "$KIVASTEP_INTEGRATED_BINARY" "$digest" | tee "$scratch/nginx.out"
 test "$(sha256sum "$KIVASTEP_INTEGRATED_BINARY" | cut -d' ' -f1)" = "$digest"
-python3 -I -B - "$scratch/routes.out" "$scratch/disposition.out" "$digest" <<'PY'
+python3 -I -B - "$scratch/routes.out" "$scratch/disposition.out" "$scratch/nginx.out" "$digest" <<'PY'
 import json, sys
-routes, disposition, digest = sys.argv[1:]
+routes, disposition, nginx, digest = sys.argv[1:]
 with open(routes, encoding="utf-8") as f:
     events = [json.loads(line) for line in f]
 root = "TestDeploymentIsolatedExecutable"
@@ -60,7 +61,15 @@ for field in ("deployment_config_entry", "real_ssh_in_this_test", "same_database
               "legacy_blocked_no_mutation_while_go_active", "ambiguous_dispatched_hold_unchanged"):
     assert d.get(field) is True, field
 assert d.get("legacy_redacted_settled_once") == 127
-print(json.dumps({"scope":"isolated only, no production/cutover", "gateway_sha256":digest,
+with open(nginx, encoding="utf-8") as f:
+    hops = [json.loads(line) for line in f if line.startswith('{"sequence"')]
+assert len(hops) == 1, hops
+hop = hops[0]
+assert hop.get("sequence") == ["python","go-config-entry","python"]
+assert hop.get("gateway_sha256") == digest and hop.get("db_inode_unchanged") is True
+assert hop.get("model_post_counts") == [1,1,1] and hop.get("settled_credits") == [394,394,394]
+assert hop.get("ws_charge") == 1507 and hop.get("new_upgrade_during_drain") == 503
+print(json.dumps({"nginx_chat_realtime_same_sqlite_roundtrip":"pass","scope":"isolated only, no production/cutover", "gateway_sha256":digest,
     "core_routes_and_billing":"pass", "audio_chat_and_realtime":"pass",
     "pinned_python_writer_fencing":"pass", "restricted_ssh_disposition":"pass"},sort_keys=True))
 PY

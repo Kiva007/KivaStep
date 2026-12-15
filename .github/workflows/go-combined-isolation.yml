@@ -1,15 +1,15 @@
-name: Combined Go serving and restricted SSH isolation
+name: Go config entry: integrated isolation and Nginx same-DB roundtrip
 
 on:
   push:
-    branches: ['verify/go-integrated-isolation']
+    branches: ['verify/go-nginx-handoff-config-entry']
 
 permissions:
   contents: read
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-integrated-isolation' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-nginx-handoff-config-entry' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -54,7 +54,7 @@ jobs:
           test "$(git -C legacy-oracle rev-parse HEAD)" = "$LEGACY_SHA"
           printf '%s  %s\n' "$LEGACY_LEDGER_SHA" "$PWD/legacy-oracle/ledger.py" | sha256sum --check --strict
           sudo apt-get -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux patch openssl openssh-server
+          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux patch openssl openssh-server nginx
           sudo install -d -m 0755 /run/sshd
           python3 -I -B -c 'import cryptography'
           test "$(uname -m)" = x86_64

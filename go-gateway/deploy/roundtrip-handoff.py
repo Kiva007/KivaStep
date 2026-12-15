@@ -1,0 +1,175 @@
+"""Part of the isolated synthetic rehearsal. Not a production management utility."""
+import contextlib
+import fcntl
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+import threading
+
+
+def run_handoff(g, local):
+    base, go, db = g["base"], g["go_bin"], g["state"]
+    assert base.parent == Path("/tmp") and base.name.startswith("kivastep-stateproof-")
+    assert go.is_file() and not go.is_symlink()
+    rows, req, wait = g["rows"], g["request"], g["wait_for"]
+    def rows():
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+            return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE model='step-5' ORDER BY rowid").fetchall()
+    stopped, first = g["release"], g["saw_first"]
+    posts, probes = g["posts"], g["quota_reads"]
+    py_args, env = local["args"], local["env"]
+    old, edge = local["gateway"], local["proxy"]
+    payload, headers = local["payload"], local["headers"]
+    settled = ("settled", 394, "stream_done_usage")
+    assert rows() == [settled] and old.poll() is None
+    assert req(19091, "GET", "/mode")[0] == 202
+    direct = http.server.ThreadingHTTPServer(("127.0.0.1", 0), g["Origin"])
+    direct.socket = g["tls"].wrap_socket(direct.socket, server_side=True)
+    threading.Thread(target=direct.serve_forever, daemon=True).start()
+    config = base / "deployment-fixture.json"
+    config.write_text(json.dumps({"mode":"isolated-fixture","listen":"127.0.0.1:0",
+        "isolated_state_dir":str(base),"isolated_tls_mock":f"127.0.0.1:{direct.server_port}",
+        "isolated_realtime":True}))
+    assert config.stat().st_mode & 0o777 == 0o600
+    go_args = [str(go), "-config", str(config)]
+    go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8"}
+    try:
+        # Run only against a pin whose common-lock and startup refusals passed preflight.
+        # New contender MUST refuse before boot, while the old Python still owns .lock.
+        busy = subprocess.run(go_args, env=go_env, cwd=base, timeout=5, capture_output=True)
+        assert busy.returncode != 0 and b"READY" not in busy.stdout
+        assert b"writer already active" in busy.stderr, busy.stderr[-500:]
+        assert rows() == [settled] and len(posts) == 1 and not probes
+        old.terminate()
+        old.wait(timeout=6)
+
+        def guarded_db_lock():
+            with Path(str(db)+".lock").open("a") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+
+        def edge_mode(port, closed):
+            gate = base / "admission.closed"
+            if closed:
+                gate.touch(exist_ok=False)
+            else:
+                assert gate.exists() and ("inflight" not in [r[0] for r in rows()])
+                # New-worker readiness alone does not retire the old accept socket.
+                # All generations see the same per-request gate. Keep it closed until
+                # every previously accepting worker has exited, not merely until one
+                # probe happens to hit a worker with the new backend.
+                children = Path(f"/proc/{edge.pid}/task/{edge.pid}/children")
+                prior = set(children.read_text().split())
+                assert prior
+                g["write_config"](port, False)
+                edge.send_signal(signal.SIGHUP)
+                def fresh_generation():
+                    current = set(children.read_text().split())
+                    return bool(current) and current.isdisjoint(prior)
+                wait(fresh_generation, "old Nginx worker still active; gate stays closed")
+                assert req(19091, "GET", "/mode")[0] == 202
+                gate.unlink()
+            wait(lambda: req(19091, "GET", "/mode")[0] == (202 if closed else 204), "edge did not switch")
+
+        def drain_request(port, index, daemon, stop_during):
+            assert rows() == [settled] * index and len(posts) == index
+            stopped.clear()
+            first.clear()
+            edge_mode(port, False)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(g["one_stream"], payload, headers)
+                try:
+                    if not first.wait(8):
+                        print("missing first SSE", index+1, "rows", rows(), "model_posts", len(posts),
+                              "probes", len(probes), "mock_errors", g["mistakes"], flush=True)
+                        if pending.done():
+                            pending.result()
+                        raise AssertionError(f"first SSE not visible in phase {index+1}")
+                    assert [r[0] for r in rows()] == ["settled"] * index + ["inflight"]
+                    edge_mode(port, True)
+                    assert req(19091, "POST", "/step_plan/v1/chat/completions", payload, headers)[0] == 503
+                    assert daemon.poll() is None and len(posts) == index+1 and guarded_db_lock()
+                    if stop_during:
+                        daemon.terminate()
+                        time.sleep(0.12)
+                        assert daemon.poll() is None and guarded_db_lock(), "Go dropped the write lock before finishing"
+                finally:
+                    stopped.set()
+                pending.result(timeout=10)
+            if stop_during:
+                assert daemon.wait(timeout=10) == 0
+            assert rows() == [settled] * (index+1)
+            assert len(posts) == index+1
+            assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
+
+        assert not guarded_db_lock()
+        gout = base / "go-ready"
+        gerr = base / "go-stderr"
+        with gout.open("wb") as out, gerr.open("wb") as err, subprocess.Popen(go_args, stdout=out, stderr=err,
+                                                                              cwd=base, env=go_env) as daemon:
+            try:
+                try:
+                    wait(lambda: gout.read_text().strip().startswith("READY http://127.0.0.1:"), "Go readiness failed")
+                except RuntimeError:
+                    raise RuntimeError("Go readiness: " + gerr.read_text()[-500:])
+                port = int(gout.read_text().strip().split(":")[-1])
+                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "synthetic-go-fixture"
+                assert guarded_db_lock() and rows() == [settled]
+                # Confirm old Python also refuses before Ledger startup or migration.
+                other_ready = base/"refused-ready"
+                conflict = subprocess.run(py_args[:-1]+[str(other_ready)], env=env, cwd=base, timeout=6, capture_output=True)
+                assert conflict.returncode != 0 and not other_ready.exists()
+                assert b"another gateway owns this state" in conflict.stderr
+                assert rows() == [settled] and not probes and len(posts) == 1
+                drain_request(port, 1, daemon, False)
+                g["ws"]["roundtrip"](g["ws_state"], port, edge_mode, daemon, guarded_db_lock)
+            finally:
+                stopped.set()
+                if daemon.poll() is None:
+                    daemon.terminate()
+                    daemon.wait(timeout=8)
+        assert not guarded_db_lock() and len(probes) == 2
+        assert req(19091, "GET", "/mode")[0] == 202
+        # No copy, restore or replacement between these commands.
+        back_ready = base/"python-back-ready"
+        with subprocess.Popen(py_args[:-1]+[str(back_ready)], env=env, cwd=base) as back:
+            try:
+                wait(lambda: back_ready.exists() and int(back_ready.read_text()) > 0, "legacy rollback boot")
+                port = int(back_ready.read_text())
+                assert req(port, "GET", "/healthz")[0] == 200 and guarded_db_lock()
+                assert rows() == [settled]*2 and len(posts)==2
+                drain_request(port, 2, back, False)
+            finally:
+                stopped.set()
+                if back.poll() is None:
+                    back.terminate()
+                back.wait(timeout=8)
+        assert not guarded_db_lock()
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+            distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests").fetchone()
+            assert (distinct,count,total)==(4,4,2689)
+            assert g["ws_state"].witness()==[("settled",1507,"finalized")]
+            go_rows = c.execute("SELECT count(*) FROM requests r JOIN go_dispatch d ON r.id=d.request_id "
+                                "WHERE d.phase='finalized' AND r.probe_delta=394 AND r.probe_status='ok'").fetchone()[0]
+            assert go_rows == 1
+        assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
+        assert not g["mistakes"]
+        print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
+                          "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
+                          "settled_credits":[394,394,394],"row_ids_distinct":4,"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_post_pre_quota_gets":2,
+                          "go_finalized_probe":394,"bidirectional_conflicting_start":"refused before work",
+                          "local_disposer":"not started","authority":"isolated CI, not production"}))
+    finally:
+        stopped.set()
+        direct.shutdown()
+        direct.server_close()
