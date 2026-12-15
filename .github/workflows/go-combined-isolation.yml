@@ -51,6 +51,7 @@ jobs:
           set -euo pipefail
           umask 077
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          bash -n candidate/go-gateway/deploy/combined-isolation.sh
           test "$(git -C legacy-oracle rev-parse HEAD)" = "$LEGACY_SHA"
           printf '%s  %s\n' "$LEGACY_LEDGER_SHA" "$PWD/legacy-oracle/ledger.py" | sha256sum --check --strict
           sudo apt-get -o APT::Update::Error-Mode=any update
