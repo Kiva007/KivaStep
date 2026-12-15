@@ -23,9 +23,14 @@ func TestDeploymentIsolatedExecutable(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	exe := filepath.Join(t.TempDir(), "kivastep-gateway")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", exe, "./cmd/kivastep-gateway").CombinedOutput(); err != nil {
-		t.Fatalf("build isolated deployment executable: %v\n%s", err, out)
+	exe := os.Getenv("KIVASTEP_INTEGRATED_BINARY")
+	if exe == "" {
+		exe = filepath.Join(t.TempDir(), "kivastep-gateway")
+		if out, err := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", exe, "./cmd/kivastep-gateway").CombinedOutput(); err != nil {
+			t.Fatalf("build isolated deployment executable: %v\n%s", err, out)
+		}
+	} else if !filepath.IsAbs(exe) || filepath.Base(exe) != "kivastep-gateway" {
+		t.Fatal("invalid integrated gateway binary path")
 	}
 	artifact, err := os.ReadFile(exe)
 	if err != nil {
