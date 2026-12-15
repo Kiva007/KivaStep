@@ -24,6 +24,8 @@ LEDGER_HASH = "5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492"
 GATEWAY_HASH = "5e1c14361570c1f16b4ec689ebbb518878d25b46"
 MARKER = b"KivaStep stateproof database (synthetic only)\n"
 LOCKS = ("state.sqlite.lock", ".kivastep-stateproof.writer.lock")
+JOB_LOCKS = LOCKS[1:]  # Python daemon owns the first; Go owns both.
+LEGACY_GATEWAY_HASH = "a4626eb4d01b26759e7244ee30a80e47e001c43024222b3e03a03625c349921a"
 BUSY = 73
 AMBIGUOUS = 74
 
@@ -63,7 +65,7 @@ def owned_locks(state):
     check_state(state)
     with contextlib.ExitStack() as closer:
         fds = []
-        for name in LOCKS:  # same order, names and inode as withFixtureGatewayWriter
+        for name in JOB_LOCKS:  # shared job fence acquired second by withFixtureGatewayWriter
             p = state / name
             fd = os.open(p, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
             closer.callback(os.close, fd)
@@ -78,7 +80,7 @@ def owned_locks(state):
 
 def verify_fds(state, fds):
     hashes = [inode(os.fstat(fd)) for fd in fds]
-    assert hashes == [inode((state / name).lstat()) for name in LOCKS]
+    assert hashes == [inode((state / name).lstat()) for name in JOB_LOCKS]
     return hashes
 
 
@@ -194,6 +196,55 @@ def prepare(state, legacy):
     return ledger, member, key, req
 
 
+def health(port, mode=None):
+    rpc = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    try:
+        rpc.request("GET", "/healthz")
+        response = rpc.getresponse()
+        assert response.status == 200
+        body = json.load(response)
+        if mode is not None:
+            assert body["mode"] == mode
+    finally:
+        rpc.close()
+
+
+@contextlib.contextmanager
+def legacy_serving(legacy, state):
+    for name, contents in [("fixture-upstream", "synthetic-provider-fixture-not-a-secret"),
+                           ("fixture-admin", "legacy-disposition-fixture-password")]:
+        (state / name).write_text(contents)
+    assert sha((legacy / "gateway.py").read_bytes()) == LEGACY_GATEWAY_HASH
+    ready = state / "legacy-ready"
+    ready.unlink(missing_ok=True)
+    env = dict(PATH="/usr/bin:/bin", HOME=str(state), LANG="C.UTF-8", TZ="UTC")
+    args = [sys.executable, "-B", str(legacy / "gateway.py"), "--port", "0",
+            "--state", str(state / "state.sqlite"), "--upstream-key-file", str(state / "fixture-upstream"),
+            "--admin-password-file", str(state / "fixture-admin"), "--key-encryption-file",
+            str(state / "fixture-enc"), "--ready-file", str(ready)]
+    with (state / "legacy-process.log").open("ab") as log:
+        proc = subprocess.Popen(args, cwd=state, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            def port():
+                assert proc.poll() is None, (state / "legacy-process.log").read_text()
+                value = ready.read_text().strip() if ready.exists() else ""
+                return int(value) if value.isdecimal() else None
+            health(wait_for(port))
+            with (state / LOCKS[0]).open("r+b") as lock, contextlib.suppress(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise AssertionError("pinned Python gateway does not own the daemon lock")
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise
+
+
 def test(gateway, legacy):
     with tempfile.TemporaryDirectory(prefix="kivastep-stateproof-disposer-", dir="/tmp") as raw:
         state = Path(raw)
@@ -202,11 +253,13 @@ def test(gateway, legacy):
         locks = [inode((state/name).stat()) for name in LOCKS]
         go = [str(gateway), "-state-dir", raw, "-listen", "127.0.0.1:0", "-mock", "127.0.0.1:1"]
         invoke = lambda mode: [sys.executable, "-IB", __file__, mode, raw]
-        run(invoke("detach"))
         ready = state / "descendant-ready"
-        wait_for(lambda: ready.is_file() and ready.stat().st_size > 0)
-        child = json.loads(ready.read_text())
-        assert child["locks"] == locks
+        with legacy_serving(legacy, state) as old:
+            run(invoke("detach"))
+            wait_for(lambda: ready.is_file() and ready.stat().st_size > 0)
+            child = json.loads(ready.read_text())
+            assert child["locks"] == locks[1:]
+            assert old.poll() is None and evidence(state) == start
         pidfd = os.pidfd_open(child["pid"])
         with contextlib.ExitStack() as close:
             close.callback(os.close, pidfd)
@@ -217,13 +270,17 @@ def test(gateway, legacy):
                     assert select.select([pidfd], [], [], 5)[0]
             close.callback(stop_orphan)
             assert not select.select([pidfd], [], [], 0)[0]
+            with (state / LOCKS[0]).open("r+b") as available:
+                fcntl.flock(available, fcntl.LOCK_EX | fcntl.LOCK_NB)
             blocked = subprocess.run(go, text=True, capture_output=True, timeout=10, check=False)
             assert blocked.returncode == 1 and blocked.stdout == "", blocked
             assert "synthetic SQLite writer already active" in blocked.stderr, blocked
             assert evidence(state) == start
-            (state / "complete").touch()
-            assert select.select([pidfd], [], [], 15)[0], "orphan writer process has not terminated"
-            assert (state / "descendant-result").read_text() == "0"
+            with legacy_serving(legacy, state) as old:
+                (state / "complete").touch()
+                assert select.select([pidfd], [], [], 15)[0], "orphan writer process has not terminated"
+                assert (state / "descendant-result").read_text() == "0"
+                assert old.poll() is None
         settled = evidence(state)
         assert (settled[0] == start[0] and settled[1] == [(req,"settled",200000,127,127.0,None,None)]
                 and settled[2:4] == start[2:4] and len(settled[4]) == 1), settled
@@ -274,7 +331,8 @@ def test(gateway, legacy):
         blocked = subprocess.run(invoke("callback"), timeout=10, check=False)
         assert blocked.returncode == AMBIGUOUS and evidence(state) == ambiguous
         assert [inode((state/name).stat()) for name in LOCKS] == locks
-        print(json.dumps({"actual_go_gateway_healthz":200,"shared_stable_lock_dev_inode":locks,
+        print(json.dumps({"actual_go_gateway_healthz":200,"gateway_stable_lock_dev_inodes":locks,
+            "shared_job_lock_dev_inode":locks[1],"legacy_daemon_and_guarded_disposer_coexisted":True,
             "launcher_exited_child_held_lease":True,"orphan_termination_confirmed_pidfd":True,
             "go_blocked_before_ready":True,"legacy_blocked_no_mutation_while_go_active":True,
             "legacy_redacted_settled_once":127,"same_database_inode":True,
