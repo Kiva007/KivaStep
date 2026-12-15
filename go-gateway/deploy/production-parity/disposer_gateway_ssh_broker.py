@@ -10,6 +10,7 @@ import select
 import signal
 import socket
 import socketserver
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -70,6 +71,30 @@ def main(uid, gid, gateway, legacy):
         sshd = server = None
         pidfd = None
         started = False
+        fd_dir = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        def state_text(name):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd_dir)
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(f.fileno())
+                assert stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
+                data = f.read(513)
+            assert len(data) <= 512
+            return data.decode("ascii")
+        def open_writer():
+            pid = json.loads(state_text("descendant-ready"))["pid"]
+            assert type(pid) is int and pid > 1
+            fd = os.pidfd_open(pid)
+            try:
+                proc = Path("/proc") / str(pid)
+                owner = next(line for line in (proc / "status").read_text().splitlines() if line.startswith("Uid:"))
+                assert [int(value) for value in owner.split()[1:]] == [uid] * 4
+                assert (proc / "ns/net").readlink() == Path("/proc/self/ns/net").readlink()
+                actual = (proc / "cmdline").read_bytes().split(b"\0")[1:5]
+                assert actual == [b"-IB", os.fsencode(nested), b"descendant", os.fsencode(state)]
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
         job_lock = threading.Lock()
         try:
             info = pwd.getpwnam(user)
@@ -120,9 +145,9 @@ def main(uid, gid, gateway, legacy):
                                 run(*lower, "detach", dbdir)
                                 ready = state / "descendant-ready"
                                 wait_for(ready.is_file, 8)
-                                pidfd = os.pidfd_open(json.loads(ready.read_text())["pid"])
+                                pidfd = open_writer()
                             assert select.select([pidfd], [], [], 35)[0], "remote child did not stop"
-                            result = {"exit": int((state / "descendant-result").read_text()), "state": "terminated"}
+                            result = {"exit": int(state_text("descendant-result")), "state": "terminated"}
                         else:
                             finished = sp.run(lower + ["callback", dbdir], capture_output=True, text=True, timeout=12)
                             result = {"exit": finished.returncode, "state": "completed"}
@@ -178,14 +203,12 @@ def main(uid, gid, gateway, legacy):
             if server:
                 server.shutdown()
                 server.server_close()
-            if pidfd is None and (state / "descendant-ready").is_file():
-                with contextlib.suppress(ProcessLookupError):
-                    pidfd = os.pidfd_open(json.loads((state / "descendant-ready").read_text())["pid"])
             if pidfd is not None:
                 with contextlib.suppress(ProcessLookupError):
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                 assert select.select([pidfd], [], [], 5)[0]
                 os.close(pidfd)
+            os.close(fd_dir)
             run("userdel", user)
 
 if __name__ == "__main__":
