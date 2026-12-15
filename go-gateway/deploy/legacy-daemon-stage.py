@@ -211,7 +211,7 @@ def write_config(port, closed):
     assert not closed  # backend changes only with admissions closed and drained
     admission = f"if (-f {base}/admission.closed) {{ return 503; }} proxy_buffering off; proxy_pass http://127.0.0.1:{port}/v1/chat/completions;"
     gate = f"if (-f {base}/admission.closed) {{ return 503; }}"
-    rest = f"{gate} proxy_buffering off; proxy_request_buffering on; proxy_next_upstream off; proxy_read_timeout 300s; proxy_send_timeout 300s; proxy_pass http://127.0.0.1:{port};"
+    rest = f"{gate} proxy_buffering off; proxy_request_buffering on; proxy_next_upstream off; proxy_read_timeout 300s; proxy_send_timeout 300s;"
     cfg = f"""daemon off;
 pid {base}/nginx.pid;
 error_log stderr error;
@@ -226,9 +226,9 @@ http {{
       proxy_read_timeout 300s; proxy_send_timeout 300s; proxy_request_buffering on;
       proxy_next_upstream off; {admission} }}
     client_max_body_size 10m;
-    location = /step_plan/v1/messages {{ client_max_body_size 16m; {rest} }}
-    location /step_plan/v1/ {{ {rest} }}
-    location = /dashboard {{ {rest} }}
+    location = /step_plan/v1/messages {{ client_max_body_size 16m; {rest} proxy_pass http://127.0.0.1:{port}/v1/messages; }}
+    location /step_plan/v1/ {{ {rest} proxy_pass http://127.0.0.1:{port}/v1/; }}
+    location = /dashboard {{ {rest} proxy_pass http://127.0.0.1:{port}; }}
     location = /step_plan/v1/realtime {{ if (-f {base}/admission.closed) {{ return 503; }} proxy_http_version 1.1; proxy_pass http://127.0.0.1:{port}; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_buffering off; proxy_next_upstream off; }}
     location / {{ return 404; }}
   }}
