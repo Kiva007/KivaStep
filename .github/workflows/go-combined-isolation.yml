@@ -1,4 +1,4 @@
-name: "Unified Go isolation: dispatch, fixed audio policy and Nginx same-DB roundtrip"
+name: "Unified Go installed-entry isolation and same-inode roundtrip"
 
 on:
   push:
