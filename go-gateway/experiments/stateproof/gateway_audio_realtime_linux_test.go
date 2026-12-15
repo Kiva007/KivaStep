@@ -36,7 +36,8 @@ func TestSyntheticGatewayAudioChatRealtimeDrain(t *testing.T) {
 	testGatewayAudioChatRealtimeDrain(t, "", false)
 }
 
-func testGatewayAudioChatRealtimeDrain(t *testing.T, exe string, deployment bool) {
+func testGatewayAudioChatRealtimeDrain(t *testing.T, exe string, deployment bool, installedOption ...bool) {
+	installed := len(installedOption) > 0 && installedOption[0]
 	if os.Geteuid() == 0 {
 		t.Skip("fixture executable refuses root")
 	}
@@ -60,6 +61,12 @@ func testGatewayAudioChatRealtimeDrain(t *testing.T, exe string, deployment bool
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, "UPDATE members SET budget=100000,concurrency_limit=1 WHERE id IN ('member-a','member-x')"); err != nil {
 		t.Fatal(err)
+	}
+	if installed {
+		if _, err := tx.ExecContext(ctx, "UPDATE member_keys SET key_budget=NULL WHERE id='key-a'"); err != nil {
+			t.Fatal(err)
+		}
+		writeInstalledTestCredentials(t, dir, FixtureProviderKey, "fixture-admin-Realtime42")
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
@@ -197,9 +204,9 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 	}
 
 	start := func(extra ...string) *exec.Cmd {
-		return gatewayTestCommand(t, ctx, exe, deployment, append([]string{
-			"-state-dir", dir, "-mock", strings.TrimPrefix(origin.URL, "https://"),
-		}, extra...)...)
+		args := []string{"-state-dir", dir, "-mock", strings.TrimPrefix(origin.URL, "https://")}
+		if installed { args = append(args, "-installed") }
+		return gatewayTestCommand(t, ctx, exe, deployment, append(args, extra...)...)
 	}
 	cmd := start("-audio-chat", "-realtime")
 	out, err := cmd.StdoutPipe()
@@ -268,6 +275,8 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 	}
 	realtimePath := "/step_plan/v1/realtime?model=" + realtime.Model
 	const member = "ksm_fixture_b"
+	realtimeKey, realtimeKeyRow := member, "key-b"
+	if installed { realtimeKey, realtimeKeyRow = "ksm_fixture_a", "key-a" }
 
 	want(request("POST", audiochat.StepPlanPath, raw, "ksm_fixture_x", false), 403, "audio_member_not_enabled")
 	want(request("GET", realtimePath, "", "ksm_fixture_x", true), 401, "")
@@ -292,7 +301,7 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 	if err := conn.SetDeadline(time.Now().Add(13 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", realtimePath, host, member); err != nil {
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", realtimePath, host, realtimeKey); err != nil {
 		t.Fatal(err)
 	}
 	peer := rtCheckUpgrade(t, conn)
@@ -347,7 +356,7 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 	resume()
 	read(rtFinish)
 	var realtimeRows, finalized int
-	if err := witness.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE model=? AND status='settled' AND consumed=1507", realtime.Model).Scan(&realtimeRows); err != nil || realtimeRows != 1 {
+	if err := witness.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE model=? AND key_id=? AND status='settled' AND consumed=1507", realtime.Model, realtimeKeyRow).Scan(&realtimeRows); err != nil || realtimeRows != 1 {
 		t.Fatalf("Realtime terminal preceded or lacked exactly one settlement: %d %v", realtimeRows, err)
 	}
 	read("\"credits\":1507")

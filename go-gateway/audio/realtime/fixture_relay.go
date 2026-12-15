@@ -20,8 +20,18 @@ var errFixtureRound = errors.New("realtime fixture incomplete")
 // This is stricter than the Python's response.done-before-finish ordering.
 func RunFixtureRound(parent context.Context, client *FixturePeer,
 	dial func(context.Context) (net.Conn,error), reserve Reserve,
-	finish func(context.Context, Decision) error) (err error) {
-	if client == nil || dial == nil || reserve == nil || finish == nil {
+	finish func(context.Context, Decision) error) error {
+	return RunRound(parent, client, dial, reserve, finish, func(raw []byte) bool {
+		return !bytes.Contains(raw, []byte("synthetic-provider-fixture-not-a-secret"))
+	})
+}
+
+// RunRound shares the conservative wire and settlement state machine with
+// configured callers. The caller supplies the origin credential filter.
+func RunRound(parent context.Context, client *FixturePeer,
+	dial func(context.Context) (net.Conn,error), reserve Reserve,
+	finish func(context.Context, Decision) error, originFrameOK func([]byte) bool) (err error) {
+	if client == nil || dial == nil || reserve == nil || finish == nil || originFrameOK == nil {
 		return errFixtureRound
 	}
 	ctx,cancel := context.WithTimeout(parent,180*time.Second)
@@ -111,7 +121,7 @@ func RunFixtureRound(parent context.Context, client *FixturePeer,
 			case 9:
 				if err := origin.write(10,ev.payload); err != nil { return err }
 			case 1:
-				if bytes.Contains(ev.payload,[]byte("synthetic-provider-fixture-not-a-secret")) { return errFixtureRound }
+				if !originFrameOK(ev.payload) { return errFixtureRound }
 				obj,valid := decode(ev.payload)
 				if !valid { return errFixtureRound }
 				kind := str(obj["type"])

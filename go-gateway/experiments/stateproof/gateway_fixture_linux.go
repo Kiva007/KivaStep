@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -19,10 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Kiva007/KivaStep/go-gateway/audio/asr"
-	"github.com/Kiva007/KivaStep/go-gateway/audio/tts"
 	"github.com/Kiva007/KivaStep/go-gateway/chat"
-	"github.com/Kiva007/KivaStep/go-gateway/probe"
 )
 
 // These strings are not secrets. This executable uses a synthetic ledger
@@ -170,23 +166,7 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 	if err != nil {
 		return err
 	}
-	t, err := chat.NewLocalTransport(chat.LocalTransportConfig{
-		Authority: cfg.Mock, MockKey: provider,
-		TLS:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-		FirstEvent: 100 * time.Second, Idle: 15 * time.Second, Connect: 5 * time.Second,
-	})
-	if err != nil {
-		return err
-	}
-	p, err := probe.NewLoopbackClient(cfg.Mock, roots)
-	if err != nil {
-		return err
-	}
-	recognition, err := asr.NewLoopbackClient(cfg.Mock, provider, roots)
-	if err != nil {
-		return err
-	}
-	speech, err := tts.NewLocalClient("https://"+cfg.Mock, roots)
+	clients, err := newFixtureProviderClients(cfg.Mock, provider, roots, cfg.EnableRealtime)
 	if err != nil {
 		return err
 	}
@@ -194,17 +174,17 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 	if err != nil {
 		return err
 	}
-	admission := &probeRouteAdmission{state: l, client: p, mockKey: provider, durableDispatch: true}
-	// ASR/TTS fixture admission remains unchanged in this extraction.
+	admission := &probeRouteAdmission{state: l, client: clients.probe, mockKey: provider, durableDispatch: true}
+	// ASR/TTS share the durable dispatch lifecycle. Their transport is fixture-only.
 	audio := audioAdmission{state: l}
 	mode := cfg.runtimeMode
 	if mode == "" {
 		mode = "synthetic-go-fixture"
 	}
 	deps := gatewayRuntimeDependencies{
-		mode: mode, transport: t, textAdmission: admission,
-		asrClient: recognition, asrAdmission: audio,
-		ttsClient: speech, ttsAdmission: audio,
+		mode: mode, transport: clients.chat, textAdmission: admission,
+		asrClient: clients.asr, asrAdmission: audio,
+		ttsClient: clients.tts, ttsAdmission: audio,
 		loadTTSKey: func(context.Context) string { return provider },
 		panel: panel, memberInfo: http.HandlerFunc(l.fixtureMemberInfo),
 		hostPolicy: fixtureHostGuard, memberPolicy: fixtureMemberGuard,
@@ -214,12 +194,9 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 		deps.audioChatMembers = map[string]struct{}{"member-a": {}}
 	}
 	if cfg.EnableRealtime {
-		origin, err := chat.NewRealtimeWireFixtureWithKey(cfg.Mock, roots, 5*time.Second, provider)
-		if err != nil {
-			return err
-		}
 		deps.realtime = func(slots *chat.Slots) (http.Handler, error) {
-			return realtimeHTTPFixture{enabled: true, state: l, slots: slots, origin: origin}, nil
+			return newGatewayRealtimeRoute(l, slots, clients.realtime, provider,
+				realtimeFixtureIngress, allowedFixtureKey, map[string]struct{}{"member-a": {}}), nil
 		}
 	}
 	if cfg.Provisioned && cfg.ManualDisposal {

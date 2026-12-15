@@ -16,6 +16,7 @@ import (
 
 func main() {
 	config := flag.String("config", "", "path to standby or isolated fixture JSON configuration")
+	checkFixed := flag.Bool("check-fixed-provider-factory", false, "construct fixed clients on installed rehearsal material without opening a listener")
 	flag.Parse()
 	if flag.NArg() != 0 || *config == "" {
 		fmt.Fprintln(os.Stderr, "usage: kivastep-gateway -config <gateway.json>")
@@ -31,6 +32,14 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	if *checkFixed {
+		if err := stateproof.CheckInstalledFixedProviderFactory(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, "FIXED_PROVIDER_FACTORY_OK chat messages quota asr tts realtime no-network")
+		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

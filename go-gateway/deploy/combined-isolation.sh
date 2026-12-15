@@ -59,7 +59,7 @@ for name in ("TestFixedStepPlanTTSTransport/trickle", "TestFixedStepPlanTTSTrans
 with open(routes, encoding="utf-8") as f:
     events = [json.loads(line) for line in f]
 root = "TestDeploymentIsolatedExecutable"
-names = [root, root+"/core_HTTP_and_billing", root+"/provisioned_credentials_and_billing", root+"/go_manual_disposition", root+"/installed_manual_disposition", root+"/installed_credentials_rejected_before_activation", root+"/runtime_dependency_injection", root+"/dispatch_activation_rejects_inflight_or_incompatible", root+"/audio_chat_and_realtime", root+"/pinned_Python_same_inode_writer_fencing", "TestSyntheticAudioSQLiteChargesBeforeSuccess", "TestSyntheticAudioSQLiteRejectsAndKeepsUntrustedUnknown", "TestSyntheticAudioSQLiteArmFailureDoesNotSend"]
+names = [root, root+"/core_HTTP_and_billing", root+"/provisioned_credentials_and_billing", root+"/go_manual_disposition", root+"/installed_manual_disposition", root+"/installed_credentials_rejected_before_activation", root+"/installed_realtime_ledger_auth", root+"/offline_fixed_provider_factory", root+"/runtime_dependency_injection", root+"/dispatch_activation_rejects_inflight_or_incompatible", root+"/audio_chat_and_realtime", root+"/pinned_Python_same_inode_writer_fencing", "TestSyntheticAudioSQLiteChargesBeforeSuccess", "TestSyntheticAudioSQLiteRejectsAndKeepsUntrustedUnknown", "TestSyntheticAudioSQLiteArmFailureDoesNotSend"]
 passed = {e.get("Test") for e in events if e.get("Action") == "pass"}
 assert all(n in passed for n in names), (names, sorted(str(n) for n in passed))
 assert any(f"isolated deployment executable SHA-256={digest}" in e.get("Output","") for e in events)
@@ -92,6 +92,6 @@ assert set(large_asr) == {"python", "go"}
 assert large_asr["python"]["bytes"] == large_asr["go"]["bytes"] and large_asr["go"]["bytes"] > 250000
 assert all(v["http_status"] >= 400 and v["upstream_delta"] == v["ledger_delta"] == 0 for v in large_asr.values())
 print(json.dumps({"large_unauthorized_asr":large_asr,"nginx_http_and_realtime_same_sqlite_roundtrip":"pass","additive_dispatch_migration_under_both_locks":"pass","fixed_upstream_audio_transport_tls":"pass","durable_asr_tts_dispatch":"pass","scope":"isolated only, no production/cutover", "gateway_sha256":digest,
-    "core_routes_and_billing":"pass", "provisioned_credentials_and_billing":"pass", "go_manual_disposition":"pass", "installed_manual_disposition":"pass", "installed_config_entry":"pass", "runtime_dependency_injection":"pass", "audio_chat_and_realtime":"pass",
+    "core_routes_and_billing":"pass", "provisioned_credentials_and_billing":"pass", "go_manual_disposition":"pass", "installed_manual_disposition":"pass", "installed_config_entry":"pass", "installed_realtime_ledger_auth":"pass", "offline_fixed_provider_factory":"pass", "runtime_dependency_injection":"pass", "audio_chat_and_realtime":"pass",
     "pinned_python_writer_fencing":"pass", "restricted_ssh_disposition":"pass"},sort_keys=True))
 PY

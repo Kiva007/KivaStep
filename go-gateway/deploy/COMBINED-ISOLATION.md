@@ -27,3 +27,11 @@ request and a finalized row afterwards. The SQLite route tests additionally
 require zero provider POSTs on arm failure and one debit after a lost Finish ACK.
 
 The isolated installed entry uses a non-root, loopback-only config, existing marked SQLite and a separate 0700 credentials directory. Under both stable writer locks, it reads the trimmed provider and admin files and exact 32 raw AEAD bytes with no symlinks, external paths, or fallback. It exposes no production mode. The Nginx handoff requires its distinct health report; a separate installed-entry end-to-end test requires authorized one-time manual settlement and restart replay.
+
+The exact deployment-entry binary also runs an installed-mode offline preflight
+that constructs the fixed Step Plan clients, using only marked rehearsal
+credentials. The process does not listen, open the ledger or dispatch any call.
+The installed Realtime test uses a different valid member Key for the WebSocket
+than the HTTP request and checks that the chosen Key, shared member concurrency
+slot and durable settlement are used. The production service mode is still not
+enabled: fixed clients are constructed by preflight, not selected by serving.

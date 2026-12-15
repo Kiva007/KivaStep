@@ -25,6 +25,19 @@ type realtimeHTTPFixture struct {
 	afterCommit func() error
 }
 
+// realtimeRoute does not choose credentials, members, ingress policy, or
+// origin dialer. Those are validated and supplied by the configured runtime.
+type realtimeRoute struct {
+	state          *ledger
+	slots          *chat.Slots
+	ingress        func(*http.Request) bool
+	authenticate   func(context.Context, string) (chat.AdmissionMember, error)
+	allowedMember  func(string) bool
+	dial           func(context.Context) (net.Conn, error)
+	originFrameOK  func([]byte) bool
+	afterCommit    func() error
+}
+
 const rtFixturePath = "/v1/realtime"
 
 func rtLoopback(addr string) bool {
@@ -55,9 +68,20 @@ func rtUpgradeHeader(req *http.Request) (string, bool) {
 }
 
 func (h realtimeHTTPFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !h.enabled || h.state == nil || h.origin == nil || h.slots == nil ||
+	if !h.enabled || h.state == nil || h.origin == nil {
+		http.NotFound(w, r)
+		return
+	}
+	route := newGatewayRealtimeRoute(h.state, h.slots, h.origin.Dial, FixtureProviderKey, realtimeFixtureIngress, func(key string) bool { return key == "ksm_fixture_b" }, map[string]struct{}{"member-a": {}})
+	route.afterCommit = h.afterCommit
+	route.ServeHTTP(w, r)
+}
+
+func (h realtimeRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.state == nil || h.slots == nil || h.ingress == nil || h.authenticate == nil ||
+		h.allowedMember == nil || h.dial == nil || h.originFrameOK == nil ||
 		r.URL.Path != rtFixturePath || r.URL.Query().Get("model") != realtime.Model ||
-		!rtLoopback(r.Host) || !rtLoopback(r.RemoteAddr) {
+		!h.ingress(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -65,13 +89,18 @@ func (h realtimeHTTPFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	const key = "ksm_fixture_b"
-	if r.Header.Get("Authorization") != "Bearer "+key {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
 		w.WriteHeader(401)
 		return
 	}
-	member, err := (messagesAdmission{state: h.state}).Authenticate(r.Context(), key)
-	if err != nil || member.ID != "member-a" {
+	key, bearer := strings.CutPrefix(values[0], "Bearer ")
+	if !bearer || key == "" || strings.ContainsAny(key, " \t\r\n,") {
+		w.WriteHeader(401)
+		return
+	}
+	member, err := h.authenticate(r.Context(), key)
+	if err != nil || member.ID == "" || !h.allowedMember(member.ID) {
 		w.WriteHeader(401)
 		return
 	}
@@ -125,7 +154,7 @@ func (h realtimeHTTPFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return errInput
 		}
 		f := final{status: d.State, reason: &d.Reason}
-		if d.ResponseID != "" && !strings.Contains(d.ResponseID, "synthetic-provider-fixture-not-a-secret") {
+		if d.ResponseID != "" && h.originFrameOK([]byte(d.ResponseID)) {
 			f.upstreamID = &d.ResponseID
 		}
 		if d.State == "settled" {
@@ -148,5 +177,5 @@ func (h realtimeHTTPFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	_ = realtime.RunFixtureRound(r.Context(), peer, h.origin.Dial, reserve, finish)
+	_ = realtime.RunRound(r.Context(), peer, h.dial, reserve, finish, h.originFrameOK)
 }

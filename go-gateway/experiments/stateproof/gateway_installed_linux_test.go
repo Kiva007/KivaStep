@@ -83,3 +83,35 @@ func testInstalledCredentialStartupRefusals(t *testing.T, ctx context.Context, e
 	check(os.WriteFile(key, bytes.Repeat([]byte{4}, 32), 0o600))
 	refused()
 }
+
+
+func testInstalledFixedProviderFactory(t *testing.T, ctx context.Context, exe string) {
+	root, err := os.MkdirTemp("/tmp", fixtureTempPrefix)
+	if err != nil { t.Fatal(err) }
+	defer os.RemoveAll(root)
+	oracle(t, "seed", root)
+	db := filepath.Join(root, "state.sqlite")
+	old, err := os.ReadFile(db)
+	if err != nil { t.Fatal(err) }
+	writeInstalledTestCredentials(t, root, rotatedFixtureProviderKey, "fixture-admin-Provider42")
+	// No fixture CA file or listening origin exists. The actual CLI can
+	// construct fixed clients but cannot enter readiness or touch SQLite.
+	cmd := gatewayTestCommand(t, ctx, exe, true, "-installed", "-state-dir", root, "-mock", "127.0.0.1:1")
+	cmd.Args = append(cmd.Args, "-check-fixed-provider-factory")
+	result, err := cmd.CombinedOutput()
+	want := "FIXED_PROVIDER_FACTORY_OK chat messages quota asr tts realtime no-network\n"
+	if err != nil || string(result) != want {
+		t.Fatalf("offline fixed provider preflight did not complete: %v %q",err,result)
+	}
+	if next, err := os.ReadFile(db); err != nil || !bytes.Equal(old,next) {
+		t.Fatal("offline fixed provider preflight changed SQLite")
+	}
+	// Removing the file is not permitted to fall back to an environment
+	// credential or built-in default.
+	if err := os.Remove(filepath.Join(root, installedCredentialDir, installedProviderFile)); err != nil { t.Fatal(err) }
+	bad := gatewayTestCommand(t, ctx, exe, true, "-installed", "-state-dir", root, "-mock", "127.0.0.1:1")
+	bad.Args = append(bad.Args, "-check-fixed-provider-factory")
+	if out, err := bad.CombinedOutput(); err == nil || !strings.Contains(string(out), errInstalledCredentials.Error()) {
+		t.Fatalf("fixed client preflight accepted missing credentials: %v %q",err,out)
+	}
+}
