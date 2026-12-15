@@ -1,15 +1,15 @@
-name: "Go isolated installed entry: same-binary isolation and roundtrip"
+name: "Go release-profile offline preflight and same-binary isolation"
 
 on:
   push:
-    branches: ['verify/go-installed-config-activation']
+    branches: ['verify/go-release-profile-preflight']
 
 permissions:
   contents: read
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-installed-config-activation' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-release-profile-preflight' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

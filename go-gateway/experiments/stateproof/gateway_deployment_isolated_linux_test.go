@@ -42,6 +42,7 @@ func TestDeploymentIsolatedExecutable(t *testing.T) {
 	t.Run("go_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe) })
 	t.Run("installed_manual_disposition", func(t *testing.T) { testGatewayManualDisposal(t, ctx, exe, true) })
 	t.Run("installed_credentials_rejected_before_activation", func(t *testing.T) { testInstalledCredentialStartupRefusals(t, ctx, exe) })
+	t.Run("release_profile_offline_only", func(t *testing.T) { testReleaseProfilePreflight(t, ctx, exe) })
 	t.Run("audio_chat_and_realtime", func(t *testing.T) { testGatewayAudioChatRealtimeDrain(t, exe, true) })
 	t.Run("pinned_Python_same_inode_writer_fencing", func(t *testing.T) { testGatewayFencesPinnedPython(t, exe, true) })
 	t.Run("dispatch_activation_rejects_inflight_or_incompatible", testDispatchActivationGuards)

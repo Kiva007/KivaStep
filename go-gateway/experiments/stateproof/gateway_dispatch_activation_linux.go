@@ -57,9 +57,7 @@ func (l *ledger) activateDispatchSchema(ctx context.Context) error {
 	// SQLite strips IF NOT EXISTS from the stored CREATE TABLE. Refuse a
 	// similarly named object, missing CHECK/FK, or altered table; never fix it
 	// in place. Whitespace is the only variation allowed.
-	normalize := func(s string) string { return strings.Join(strings.Fields(s), " ") }
-	expected := strings.Replace(createDispatchTable, " IF NOT EXISTS", "", 1)
-	if kind != "table" || name != "go_dispatch" || normalize(definition) != normalize(expected) {
+	if !validDispatchDefinition(kind, name, definition) {
 		return errDispatchActivation
 	}
 	var trigger bool
@@ -67,4 +65,10 @@ func (l *ledger) activateDispatchSchema(ctx context.Context) error {
 		return errDispatchActivation
 	}
 	return t.Commit()
+}
+
+func validDispatchDefinition(kind, name, definition string) bool {
+	normalize := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	expected := strings.Replace(createDispatchTable, " IF NOT EXISTS", "", 1)
+	return kind == "table" && name == "go_dispatch" && normalize(definition) == normalize(expected)
 }

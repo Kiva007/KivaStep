@@ -22,6 +22,7 @@ type isolatedInstalledConfig struct {
 }
 
 type DeploymentConfig struct {
+	Release   *releaseProfile `json:"release,omitempty"`
 	Installed *isolatedInstalledConfig `json:"isolated_installed,omitempty"`
 	Mode      string `json:"mode"`
 	Listen    string `json:"listen"`
@@ -47,7 +48,12 @@ func ParseDeploymentConfig(r io.Reader) (DeploymentConfig, error) {
 }
 
 func (c DeploymentConfig) valid() bool {
-	if !fixturePort(c.Listen, true) {
+	if c.Mode == "release" {
+		return c.Release.valid() && c.Listen == releaseListen &&
+			c.Installed == nil && c.Snapshot == "" && c.StateDir == "" && c.Mock == "" &&
+			!c.AudioChat && !c.Realtime && !c.ManualDisposal && !c.ActivateDispatchSchema
+	}
+	if c.Release != nil || !fixturePort(c.Listen, true) {
 		return false
 	}
 	switch c.Mode {
@@ -71,6 +77,9 @@ func (c DeploymentConfig) valid() bool {
 func RunDeploymentGateway(ctx context.Context, cfg DeploymentConfig, ready func(net.Addr) error) error {
 	if !cfg.valid() {
 		return errors.New("invalid gateway configuration")
+	}
+	if cfg.Mode == "release" {
+		return errReleaseNotServing
 	}
 	if cfg.Mode == "standby" {
 		return RunDeploymentStandby(ctx, cfg, ready)
