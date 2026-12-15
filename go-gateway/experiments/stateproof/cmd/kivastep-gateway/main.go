@@ -15,10 +15,10 @@ import (
 )
 
 func main() {
-	config := flag.String("config", "", "path to standby JSON configuration")
+	config := flag.String("config", "", "path to standby or isolated fixture JSON configuration")
 	flag.Parse()
 	if flag.NArg() != 0 || *config == "" {
-		fmt.Fprintln(os.Stderr, "usage: kivastep-gateway -config <standby.json>")
+		fmt.Fprintln(os.Stderr, "usage: kivastep-gateway -config <gateway.json>")
 		os.Exit(2)
 	}
 	f, err := os.Open(*config)
@@ -34,8 +34,12 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := stateproof.RunDeploymentStandby(ctx, cfg, func(addr net.Addr) error {
-		_, err := fmt.Fprintln(os.Stdout, "STANDBY http://"+addr.String())
+	if err := stateproof.RunDeploymentGateway(ctx, cfg, func(addr net.Addr) error {
+		state := "READY"
+		if cfg.Mode == "standby" {
+			state = "STANDBY"
+		}
+		_, err := fmt.Fprintln(os.Stdout, state+" http://"+addr.String())
 		return err
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -32,15 +32,16 @@ type assemblyResponse struct {
 }
 
 func TestSyntheticGatewayExecutable(t *testing.T) {
+	testGatewayExecutable(t, "", false)
+}
+
+func testGatewayExecutable(t *testing.T, exe string, deployment bool) {
 	if os.Geteuid() == 0 {
 		t.Skip("fixture executable refuses root")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
 	defer cancel()
-	exe := filepath.Join(t.TempDir(), "kivastep-go-fixture")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", exe, "./cmd/kivastep-go-fixture").CombinedOutput(); err != nil {
-		t.Fatalf("build real fixture executable: %v\n%s", err, out)
-	}
+	exe = useGatewayTestBinary(t, ctx, exe)
 	dir, err := os.MkdirTemp("/tmp", fixtureTempPrefix)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +139,7 @@ func TestSyntheticGatewayExecutable(t *testing.T) {
 	}
 	mock := strings.TrimPrefix(origin.URL, "https://")
 	cli := func(extra ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, exe, append([]string{"-state-dir", dir, "-mock", mock}, extra...)...)
+		return gatewayTestCommand(t, ctx, exe, deployment, append([]string{"-state-dir", dir, "-mock", mock}, extra...)...)
 	}
 	for _, extra := range [][]string{{"-listen", "0.0.0.0:0"}, {"-mock", "127.0.0.1:0"}, {"-mock", "192.0.2.1:443"}, {"-state-dir", "/var/lib/kivastep"}} {
 		if out, err := cli(extra...).CombinedOutput(); err == nil || strings.Contains(string(out), "READY") {

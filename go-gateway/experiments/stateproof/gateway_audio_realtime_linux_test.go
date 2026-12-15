@@ -33,15 +33,16 @@ const fixtureAudioChatComplete = "{" +
 	"\"usage\":{\"prompt_tokens\":143,\"completion_tokens\":7,\"total_tokens\":150,\"cached_tokens\":0}}"
 
 func TestSyntheticGatewayAudioChatRealtimeDrain(t *testing.T) {
+	testGatewayAudioChatRealtimeDrain(t, "", false)
+}
+
+func testGatewayAudioChatRealtimeDrain(t *testing.T, exe string, deployment bool) {
 	if os.Geteuid() == 0 {
 		t.Skip("fixture executable refuses root")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
 	defer cancel()
-	exe := filepath.Join(t.TempDir(), "kivastep-go-fixture")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", exe, "./cmd/kivastep-go-fixture").CombinedOutput(); err != nil {
-		t.Fatalf("build audio fixture executable: %v\n%s", err, out)
-	}
+	exe = useGatewayTestBinary(t, ctx, exe)
 	dir, err := os.MkdirTemp("/tmp", fixtureTempPrefix)
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +197,7 @@ WHERE r.model=? AND r.status='inflight'`, realtime.Model).Scan(&phase)
 	}
 
 	start := func(extra ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, exe, append([]string{
+		return gatewayTestCommand(t, ctx, exe, deployment, append([]string{
 			"-state-dir", dir, "-mock", strings.TrimPrefix(origin.URL, "https://"),
 		}, extra...)...)
 	}

@@ -17,9 +17,13 @@ import (
 )
 
 type DeploymentConfig struct {
-	Mode     string `json:"mode"`
-	Listen   string `json:"listen"`
-	Snapshot string `json:"sqlite_snapshot"`
+	Mode      string `json:"mode"`
+	Listen    string `json:"listen"`
+	Snapshot  string `json:"sqlite_snapshot,omitempty"`
+	StateDir  string `json:"isolated_state_dir,omitempty"`
+	Mock      string `json:"isolated_tls_mock,omitempty"`
+	AudioChat bool   `json:"isolated_audio_chat,omitempty"`
+	Realtime  bool   `json:"isolated_realtime,omitempty"`
 }
 
 func ParseDeploymentConfig(r io.Reader) (DeploymentConfig, error) {
@@ -29,15 +33,40 @@ func ParseDeploymentConfig(r io.Reader) (DeploymentConfig, error) {
 	d := json.NewDecoder(l)
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || l.N <= 0 || !cfg.valid() {
-		return DeploymentConfig{}, errors.New("invalid standby configuration")
+		return DeploymentConfig{}, errors.New("invalid gateway configuration")
 	}
 	return cfg, nil
 }
 
 func (c DeploymentConfig) valid() bool {
-	return c.Mode == "standby" && fixturePort(c.Listen, true) &&
-		filepath.IsAbs(c.Snapshot) && filepath.Clean(c.Snapshot) == c.Snapshot &&
-		filepath.Base(c.Snapshot) == "state.snapshot.sqlite"
+	if !fixturePort(c.Listen, true) {
+		return false
+	}
+	switch c.Mode {
+	case "standby":
+		return c.StateDir == "" && c.Mock == "" && !c.AudioChat && !c.Realtime &&
+			filepath.IsAbs(c.Snapshot) && filepath.Clean(c.Snapshot) == c.Snapshot &&
+			filepath.Base(c.Snapshot) == "state.snapshot.sqlite"
+	case "isolated-fixture":
+		return c.Snapshot == "" && c.StateDir != "" && fixturePort(c.Mock, false)
+	default:
+		return false
+	}
+}
+
+// RunDeploymentGateway selects an offline standby listener or the guarded
+// isolated router. No production-serving mode or credentials are accepted.
+func RunDeploymentGateway(ctx context.Context, cfg DeploymentConfig, ready func(net.Addr) error) error {
+	if !cfg.valid() {
+		return errors.New("invalid gateway configuration")
+	}
+	if cfg.Mode == "standby" {
+		return RunDeploymentStandby(ctx, cfg, ready)
+	}
+	return RunFixtureGateway(ctx, FixtureGatewayConfig{
+		StateDir: cfg.StateDir, Listen: cfg.Listen, Mock: cfg.Mock,
+		EnableAudioChat: cfg.AudioChat, EnableRealtime: cfg.Realtime,
+	}, ready)
 }
 
 func verifyDeploymentSnapshot(ctx context.Context, path string) error {
@@ -92,7 +121,7 @@ func verifyDeploymentSnapshot(ctx context.Context, path string) error {
 // no mutation-capable dependencies. It cannot accept provider credentials,
 // take a writer lease, change schema, or forward requests.
 func RunDeploymentStandby(ctx context.Context, cfg DeploymentConfig, ready func(net.Addr) error) error {
-	if os.Geteuid() == 0 || !cfg.valid() || ready == nil {
+	if os.Geteuid() == 0 || cfg.Mode != "standby" || !cfg.valid() || ready == nil {
 		return errors.New("standby requires a valid configuration and a non-root process")
 	}
 	if err := verifyDeploymentSnapshot(ctx, cfg.Snapshot); err != nil {

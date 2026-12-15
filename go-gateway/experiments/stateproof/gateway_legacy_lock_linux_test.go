@@ -24,6 +24,10 @@ import (
 const legacyGatewayHash = "a4626eb4d01b26759e7244ee30a80e47e001c43024222b3e03a03625c349921a"
 
 func TestSyntheticGatewayFencesPinnedPython(t *testing.T) {
+	testGatewayFencesPinnedPython(t, "", false)
+}
+
+func testGatewayFencesPinnedPython(t *testing.T, exe string, deployment bool) {
 	if os.Geteuid() == 0 {
 		t.Skip("fixture executable refuses root")
 	}
@@ -38,10 +42,7 @@ func TestSyntheticGatewayFencesPinnedPython(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	exe := filepath.Join(t.TempDir(), "kivastep-go-fixture")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", exe, "./cmd/kivastep-go-fixture").CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v\n%s", err, out)
-	}
+	exe = useGatewayTestBinary(t, ctx, exe)
 	dir, err := os.MkdirTemp("/tmp", fixtureTempPrefix)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +74,7 @@ func TestSyntheticGatewayFencesPinnedPython(t *testing.T) {
 		t.Fatal(err)
 	}
 	goCmd := func() *exec.Cmd {
-		return exec.CommandContext(ctx, exe, "-state-dir", dir, "-mock", strings.TrimPrefix(origin.URL, "https://"))
+		return gatewayTestCommand(t, ctx, exe, deployment, "-state-dir", dir, "-mock", strings.TrimPrefix(origin.URL, "https://"))
 	}
 	pythonCmd := func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, "python3", "-B", legacy, "--port", "0",
