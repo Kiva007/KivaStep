@@ -77,7 +77,11 @@ def extra_http(g, headers):
         raw = json.dumps(payload).encode()
         old_rows = rows()
         old_calls = len(g["extra_posts"])
-        assert req(19091, "POST", path, raw, {"Content-Type": "application/json"})[0] == 401, name
+        # The admission control is independent of audio size. Use a minimal
+        # body here so the early response is not masked by TCP close during
+        # post-buffer forwarding of a large unauthorized upload.
+        denied, denial = req(19091, "POST", path, b"{}", {"Content-Type": "application/json"})
+        assert denied == 401, (name, denied, denial[:200])
         assert rows() == old_rows and len(g["extra_posts"]) == old_calls, name
         code, body = req(19091, "POST", path, raw, headers)
         assert code == 200 and body.count(terminal) == 1, (name, code, body[:200])
