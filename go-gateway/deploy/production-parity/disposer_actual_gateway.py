@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Synthetic-only contention between the actual staged Go gateway and legacy callback."""
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+SOURCE_HASH = "b22176c58fd8f22f48cc7af0b5b71aa607a14a9c0dc9a5a4c02ab3dce21ebad4"
+BASE_HASH = "42ce041a282d0d4a1686c727aad8fb277d5da5cbb896745f9765376e00a32256"
+LEDGER_HASH = "5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492"
+GATEWAY_HASH = "5e1c14361570c1f16b4ec689ebbb518878d25b46"
+MARKER = b"KivaStep stateproof database (synthetic only)\n"
+LOCKS = ("state.sqlite.lock", ".kivastep-stateproof.writer.lock")
+BUSY = 73
+AMBIGUOUS = 74
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_isolation():
+    if (not __debug__ or os.getuid() == 0 or os.geteuid() != os.getuid()
+            or {name for _, name in socket.if_nameindex()} != {"lo"}
+            or any(Path(path).exists() or Path(path).is_symlink() for path in (
+                    "/etc/kivastep-prod", "/var/lib/kivastep-prod", "/opt/kivastep-prod",
+                    "/run/kivastep-go-switch", "/opt/kivastep-go/bin/kivastep-stepplan-worker"))):
+        raise SystemExit("refused: requires assertions, non-root and disposable loopback-only namespace")
+    os.umask(0o077)
+
+
+def inode(info):
+    return [info.st_dev, info.st_ino]
+
+
+def check_state(state):
+    assert state.parent == Path("/tmp") and state.name.startswith("kivastep-stateproof-disposer-")
+    assert state.resolve(strict=True) == state
+    info = state.stat()
+    assert info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+    assert (state / ".kivastep-stateproof").read_bytes() == MARKER
+    for name in ("state.sqlite", "legacy-redacted.py"):
+        info = (state / name).lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+        assert stat.S_IMODE(info.st_mode) == 0o600
+
+
+@contextlib.contextmanager
+def owned_locks(state):
+    check_state(state)
+    with contextlib.ExitStack() as closer:
+        fds = []
+        for name in LOCKS:  # same order, names and inode as withFixtureGatewayWriter
+            p = state / name
+            fd = os.open(p, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            closer.callback(os.close, fd)
+            s = os.fstat(fd)
+            assert stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1
+            assert stat.S_IMODE(s.st_mode) == 0o600 and s.st_size == 0
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fds.append(fd)
+        verify_fds(state, fds)
+        yield fds
+
+
+def verify_fds(state, fds):
+    hashes = [inode(os.fstat(fd)) for fd in fds]
+    assert hashes == [inode((state / name).lstat()) for name in LOCKS]
+    return hashes
+
+
+def open_db(state, mode):
+    return contextlib.closing(sqlite3.connect((state / "state.sqlite").as_uri() + "?mode=" + mode, uri=True))
+
+
+def evidence(state):
+    db = state / "state.sqlite"
+    with open_db(state, "ro") as conn:
+        return (inode(db.stat()), conn.execute(
+            "SELECT id, status, reserved, consumed, credits, prompt_tokens, completion_tokens FROM requests ORDER BY id"
+        ).fetchall(), conn.execute("SELECT * FROM audit ORDER BY rowid").fetchall(),
+            conn.execute("SELECT * FROM request_cache ORDER BY request_id").fetchall(),
+            sorted(p.name for p in (state / "backup").glob("*")))
+
+
+def callback(state):
+    check_state(state)
+    db = state / "state.sqlite"
+    with open_db(state, "ro") as conn:
+        dispatch = conn.execute("SELECT 1 FROM sqlite_schema WHERE name='go_dispatch'").fetchone()
+        if dispatch and conn.execute(
+                "SELECT 1 FROM go_dispatch WHERE phase='send_intent' LIMIT 1").fetchone():
+            return AMBIGUOUS
+    source = (state / "legacy-redacted.py").read_bytes()
+    assert sha(source) == SOURCE_HASH
+    sys.argv[:] = ["synthetic-disposer", str(db)]
+    ns = {"__name__": "synthetic_disposer"}
+    exec(compile(source, "redacted-legacy-disposer", "exec"), ns)
+    assert ns["DB"] == str(db)
+    ns["BACKUP_DIR"] = str(state / "backup")
+    return ns["main"]()
+
+
+def wait_for(check, seconds=12):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = check()
+        if value:
+            return value
+        time.sleep(.04)
+    raise RuntimeError("fixture barrier timed out")
+
+
+def worker(state, mode, args):
+    if mode == "descendant":
+        fds = [int(n) for n in args]
+        check_state(state)
+        check = verify_fds(state, fds)
+        # Verify inherited descriptors really hold the locks via an independent open.
+        try:
+            with owned_locks(state):
+                raise AssertionError("descendant should have inherited an active lease")
+        except BlockingIOError:
+            pass
+        (state / "descendant-ready.next").write_text(json.dumps({"pid": os.getpid(), "locks": check}))
+        (state / "descendant-ready.next").rename(state / "descendant-ready")
+        wait_for(lambda: (state / "complete").is_file())
+        result = callback(state)
+        (state / "descendant-result").write_text(str(result))
+        return result
+    try:
+        with owned_locks(state) as fds:
+            if mode == "detach":
+                with (state / "descendant.log").open("xb") as log:
+                    subprocess.Popen(
+                        [sys.executable, "-IB", __file__, "descendant", str(state), *(str(fd) for fd in fds)],
+                        pass_fds=fds, start_new_session=True, stdin=subprocess.DEVNULL,
+                        stdout=log, stderr=subprocess.STDOUT)
+                return 0
+            assert mode == "callback"
+            return callback(state)
+    except BlockingIOError:
+        return BUSY
+
+
+def run(argv, **kwargs):
+    return subprocess.run(argv, timeout=20, check=True, text=True, **kwargs)
+
+
+def prepare(state, legacy):
+    base = ROOT / "auto_dispose_unknown.py"
+    assert sha(base.read_bytes()) == BASE_HASH
+    patch = ROOT / "go-gateway/experiments/stateproof/testdata/live_disposer_d4e1ba16.patch"
+    red = subprocess.check_output(["patch", "--batch", "--fuzz=0", "-s", "-o", "-", str(base), str(patch)], timeout=10)
+    assert sha(red) == SOURCE_HASH
+    g = ROOT / "go-gateway/experiments/stateproof/cmd/kivastep-go-fixture/main.go"
+    gdata = g.read_bytes()
+    assert hashlib.sha1(f"blob {len(gdata)}\0".encode()+gdata).hexdigest() == GATEWAY_HASH
+    (state / "legacy-redacted.py").write_bytes(red)
+    (state / ".kivastep-stateproof").write_bytes(MARKER)
+    for name in LOCKS:
+        (state / name).touch(mode=0o600, exist_ok=False)
+    assert sha((legacy / "ledger.py").read_bytes()) == LEDGER_HASH
+    sys.path.insert(0, str(legacy))
+    from ledger import Ledger
+    keyfile = state / "fixture-enc"
+    keyfile.write_bytes(bytes([1])*32)
+    ledger = Ledger(state / "state.sqlite", keyfile)
+    member, key = ledger.create("private-synthetic-member", 1000000)
+    req = ledger.reserve(member, key, "step-5", 200000)
+    ledger.finish(req, "unknown", latency_ms=1000, settle_reason="upstream_timeout")
+    with open_db(state, "rw") as c, c:
+        c.execute("""UPDATE requests SET probe_delta=127, probe_status='ok',
+          probe_pre_remaining=9000, probe_post_remaining=8873, probe_other_credits=0 WHERE id=?""", (req,))
+        c.execute("""INSERT INTO frame_observations
+          (request_id,kind,frame_no,usage_input,usage_output,usage_cached,observed_at_ms)
+          VALUES (?, 'usage', 1, 200, 1, 0, 1)""", (req,))
+    run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+         "-days", "1", "-out", str(state/"mock-ca.pem"), "-keyout", str(state/"mock.pem")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return ledger, member, key, req
+
+
+def test(gateway, legacy):
+    with tempfile.TemporaryDirectory(prefix="kivastep-stateproof-disposer-", dir="/tmp") as raw:
+        state = Path(raw)
+        ledger, member, key, req = prepare(state, legacy)
+        start = evidence(state)
+        locks = [inode((state/name).stat()) for name in LOCKS]
+        go = [str(gateway), "-state-dir", raw, "-listen", "127.0.0.1:0", "-mock", "127.0.0.1:1"]
+        invoke = lambda mode: [sys.executable, "-IB", __file__, mode, raw]
+        run(invoke("detach"))
+        ready = state / "descendant-ready"
+        wait_for(lambda: ready.is_file() and ready.stat().st_size > 0)
+        child = json.loads(ready.read_text())
+        assert child["locks"] == locks
+        pidfd = os.pidfd_open(child["pid"])
+        with contextlib.ExitStack() as close:
+            close.callback(os.close, pidfd)
+            def stop_orphan():
+                if not select.select([pidfd], [], [], 0)[0]:
+                    with contextlib.suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    assert select.select([pidfd], [], [], 5)[0]
+            close.callback(stop_orphan)
+            assert not select.select([pidfd], [], [], 0)[0]
+            blocked = subprocess.run(go, text=True, capture_output=True, timeout=10, check=False)
+            assert blocked.returncode == 1 and blocked.stdout == "", blocked
+            assert "synthetic SQLite writer already active" in blocked.stderr, blocked
+            assert evidence(state) == start
+            (state / "complete").touch()
+            assert select.select([pidfd], [], [], 15)[0], "orphan writer process has not terminated"
+            assert (state / "descendant-result").read_text() == "0"
+        settled = evidence(state)
+        assert (settled[0] == start[0] and settled[1] == [(req,"settled",200000,127,127.0,None,None)]
+                and settled[2:4] == start[2:4] and len(settled[4]) == 1), settled
+        proc = subprocess.Popen(go, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert select.select([proc.stdout], [], [], 12)[0], "Go readiness timed out"
+            line = proc.stdout.readline().strip()
+            assert line.startswith("READY http://127.0.0.1:"), (line, proc.poll())
+            port = int(line.rsplit(":", 1)[-1])
+            rpc = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                rpc.request("GET", "/healthz")
+                response = rpc.getresponse()
+                assert response.status == 200 and json.load(response)["mode"] == "synthetic-go-fixture"
+            finally:
+                rpc.close()
+            process_locks = []
+            for fd in Path(f"/proc/{proc.pid}/fd").iterdir():
+                try:
+                    process_locks.append(inode(fd.stat()))
+                except FileNotFoundError:
+                    continue
+            assert all(lock in process_locks for lock in locks), (locks, process_locks)
+            blocked = subprocess.run(invoke("callback"), timeout=10, check=False)
+            assert blocked.returncode == BUSY and evidence(state) == settled, blocked
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+            try:
+                _, errors = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+        assert proc.returncode == 0, errors
+        run(invoke("callback"), stdout=subprocess.DEVNULL)
+        assert evidence(state) == settled  # a clean repeated invocation cannot settle twice
+        rid = ledger.reserve(member, key, "step-5", 200000)
+        ledger.finish(rid, "unknown", settle_reason="restart")
+        with open_db(state, "rw") as conn, conn:
+            # The gateway is already stopped. Model a committed ambiguity only;
+            # this deliberately does not simulate an upstream delivery or replay.
+            conn.execute("CREATE TABLE IF NOT EXISTS go_dispatch(request_id TEXT PRIMARY KEY, phase TEXT)")
+            have = {r[1] for r in conn.execute("PRAGMA table_info(go_dispatch)")}
+            assert have >= {"request_id", "phase"}
+            conn.execute("INSERT INTO go_dispatch(request_id,phase) VALUES (?, 'send_intent')", (rid,))
+        ambiguous = evidence(state)
+        blocked = subprocess.run(invoke("callback"), timeout=10, check=False)
+        assert blocked.returncode == AMBIGUOUS and evidence(state) == ambiguous
+        assert [inode((state/name).stat()) for name in LOCKS] == locks
+        print(json.dumps({"actual_go_gateway_healthz":200,"shared_stable_lock_dev_inode":locks,
+            "launcher_exited_child_held_lease":True,"orphan_termination_confirmed_pidfd":True,
+            "go_blocked_before_ready":True,"legacy_blocked_no_mutation_while_go_active":True,
+            "legacy_redacted_settled_once":127,"same_database_inode":True,
+            "ambiguous_dispatched_hold_unchanged":True,"legacy_exact_source":False,
+            "real_ssh_in_this_test":False,"production_cutover":False}))
+
+
+if __name__ == "__main__":
+    check_isolation()
+    mode, *args = sys.argv[1:]
+    if mode == "test":
+        assert len(args) == 2
+        test(Path(args[0]).resolve(strict=True), Path(args[1]).resolve(strict=True))
+    else:
+        assert mode in {"callback", "detach", "descendant"}
+        raise SystemExit(worker(Path(args[0]), mode, args[1:]))
