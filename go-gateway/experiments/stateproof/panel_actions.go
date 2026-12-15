@@ -100,7 +100,7 @@ func (h *syntheticPanelActions) ServeHTTP(w http.ResponseWriter, r *http.Request
 	path := r.URL.EscapedPath()
 	if path == "/admin/members" || path == "/user/keys" {
 		panelReadHeaders(w)
-		if !panelFixtureHost.MatchString(r.Host) || r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
+		if !h.panel.access.accepts(r) {
 			panelReadError(w, 403, "local_host_required")
 			return
 		}
@@ -116,7 +116,7 @@ func (h *syntheticPanelActions) ServeHTTP(w http.ResponseWriter, r *http.Request
 		q, err := url.ParseQuery(r.URL.RawQuery)
 		if err == nil && (q.Get("view") == "members" || (q.Get("view") == "keys" && q.Get("manage") == "1")) {
 			panelReadHeaders(w)
-			if !panelFixtureHost.MatchString(r.Host) || r.URL.IsAbs() || len(r.Header.Values("X-Forwarded-Host")) != 0 {
+			if !h.panel.access.accepts(r) {
 				panelReadError(w, 403, "local_host_required")
 				return
 			}
@@ -143,12 +143,7 @@ func (h *syntheticPanelActions) post(w http.ResponseWriter, r *http.Request, adm
 		panelReadError(w, 415, "expected_form")
 		return
 	}
-	origin := r.Header.Values("Origin")
-	scheme := "http"
-	if r.TLS != nil { scheme = "https" }
-	// The fixture has no trusted reverse proxy. Unlike Python direct
-	// loopback, require the actual transport's scheme as well as the host.
-	if len(origin) != 1 || origin[0] != scheme+"://"+r.Host {
+	if !h.panel.access.sameOrigin(r) {
 		panelReadError(w, 403, "invalid_origin")
 		return
 	}

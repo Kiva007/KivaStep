@@ -50,6 +50,10 @@ func fixtureMemberInfoError(w http.ResponseWriter, status int, code string) {
 }
 
 func (l *ledger) fixtureMemberInfo(w http.ResponseWriter, r *http.Request) {
+	l.memberInfoUnderPolicy(w, r, allowedFixtureKey)
+}
+
+func (l *ledger) memberInfoUnderPolicy(w http.ResponseWriter, r *http.Request, keyAllowed func(string) bool) {
 	if r.Method != "GET" {
 		fixtureMemberInfoError(w, 404, "not_found")
 		return
@@ -57,7 +61,7 @@ func (l *ledger) fixtureMemberInfo(w http.ResponseWriter, r *http.Request) {
 	token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	// The pinned Python GET endpoints ignore x-api-key; they do not use
 	// the separate Messages auth rules or prompt for panel credentials.
-	if !bearer || !allowedFixtureKey(token) {
+	if !bearer || keyAllowed == nil || !keyAllowed(token) {
 		fixtureMemberInfoError(w, 401, "invalid_member_key")
 		return
 	}

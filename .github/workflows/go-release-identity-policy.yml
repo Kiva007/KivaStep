@@ -1,0 +1,118 @@
+name: "Go release identity and panel policies against isolated ledger"
+
+on:
+  push:
+    branches: ['verify/go-release-identity-policy']
+
+permissions:
+  contents: read
+
+jobs:
+  stateproof:
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-release-identity-policy' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LEGACY_SHA: 085e09a14892805db2cdd11abee9fe71d68c1d9a
+      LEGACY_LEDGER_SHA: 5ce27ca475fb8618f8f6b633d17673471cc8d17a618fac2a6f257f23d2783492
+      GO_VERSION: '1.26.10'
+      GO_ARCHIVE_SHA: ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ env.LEGACY_SHA }}
+          path: legacy-oracle
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            /gateway.py
+            /ledger.py
+            /stepfun_adapter.py
+            /stepfun_worker.py
+            /asr_adapter.py
+            /audio_chat.py
+            /tts_adapter.py
+            /media_validation.py
+            /messages_usage.py
+            /model_catalog_view.py
+            /panel_analytics.py
+            /realtime_route.py
+            /realtime_usage.py
+            /realtime_ws.py
+          sparse-checkout-cone-mode: false
+      - name: Verify inputs and provision dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          bash -n candidate/go-gateway/deploy/combined-isolation.sh
+          test "$(git -C legacy-oracle rev-parse HEAD)" = "$LEGACY_SHA"
+          printf '%s  %s\n' "$LEGACY_LEDGER_SHA" "$PWD/legacy-oracle/ledger.py" | sha256sum --check --strict
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends python3-cryptography gcc libc6-dev iproute2 util-linux patch openssl openssh-server nginx
+          sudo install -d -m 0755 /run/sshd
+          python3 -I -B -c 'import cryptography'
+          test "$(uname -m)" = x86_64
+          d="$RUNNER_TEMP/stateproof"
+          mkdir -p "$d/sdk" "$d/gopath" "$d/mod" "$d/cache" "$d/home" "$d/report"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "$d/go.tgz"
+          printf '%s  %s\n' "$GO_ARCHIVE_SHA" "$d/go.tgz" | sha256sum --check --strict
+          tar -xzf "$d/go.tgz" -C "$d/sdk"
+          export PATH="$d/sdk/go/bin:/usr/bin:/bin"
+          test "$(go version)" = "go version go${GO_VERSION} linux/amd64"
+          export HOME="$d/home" GOPATH="$d/gopath" GOMODCACHE="$d/mod" GOCACHE="$d/cache" GOWORK=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOENV=off
+          cd candidate/go-gateway/experiments/stateproof
+          test "$(go env GOMOD)" = "$PWD/go.mod"
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+          go mod download all
+          go list -deps -test ./... >/dev/null
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          printf 'candidate=%s\nlegacy=%s\nlegacy_ledger_sha=%s\ngo=go%s\n' "$GITHUB_SHA" "$LEGACY_SHA" "$LEGACY_LEDGER_SHA" "$GO_VERSION" > "$d/report/provenance.txt"
+      - name: Run combined disposable-host command against one exact binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/stateproof"
+          export PATH="$d/sdk/go/bin:/usr/sbin:/usr/bin:/bin"
+          export GOPATH="$d/gopath" GOMODCACHE="$d/mod" GOCACHE="$d/cache"
+          bash candidate/go-gateway/deploy/combined-isolation.sh "$GITHUB_SHA" "$GITHUB_WORKSPACE/legacy-oracle" | tee "$d/report/combined.txt"
+      - name: Exercise release Host, panel Origin and ledger identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/stateproof"
+          cd candidate/go-gateway/experiments/stateproof
+          sudo -n systemd-run --quiet --pipe --wait --collect \
+            -p "User=$(id -un)" -p "Group=$(id -gn)" -p PrivateNetwork=yes -p NoNewPrivileges=yes \
+            -p "WorkingDirectory=$PWD" -p "UMask=0077" \
+            -E "PATH=$d/sdk/go/bin:/usr/bin:/bin" -E "HOME=$d/home" \
+            -E "GOPATH=$d/gopath" -E "GOMODCACHE=$d/mod" -E "GOCACHE=$d/cache" \
+            -E "GOPROXY=off" -E "GOSUMDB=off" -E "GOENV=off" -E "GOWORK=off" \
+            -E "GOFLAGS=-mod=readonly" -E "GOTOOLCHAIN=local" \
+            -E "KIVASTEP_LEGACY_LEDGER_FIXTURE=$GITHUB_WORKSPACE/legacy-oracle/ledger.py" \
+            "$d/sdk/go/bin/go" test -race -count=1 -v -run '^TestReleaseIdentityPolicies
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: combined-go-isolation
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/stateproof/report/
+ . \
+              | tee "$d/report/release-identity.txt"
+          grep -F -- '--- PASS: TestReleaseIdentityPolicies' "$d/report/release-identity.txt"
+      - name: Save combined evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: combined-go-isolation
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/stateproof/report/
