@@ -21,7 +21,7 @@ def run_handoff(g, local):
     rows, req, wait = g["rows"], g["request"], g["wait_for"]
     def rows():
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
-            return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE settle_reason='stream_done_usage' ORDER BY rowid").fetchall()
+            return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE model='step-5' AND (settle_reason='stream_done_usage' OR status='inflight') ORDER BY rowid").fetchall()
     stopped, first = g["release"], g["saw_first"]
     posts, probes = g["posts"], g["quota_reads"]
     py_args, env = local["args"], local["env"]
