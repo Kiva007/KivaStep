@@ -65,6 +65,10 @@ var releaseLegacyTables = []struct{ name, columns string }{
 	{"applied_migrations", "name,applied_at"},
 }
 
+const releaseRequiredMigrations = `SELECT COUNT(*) FROM main.applied_migrations WHERE name IN (
+		'initial_key_resurrection_cleanup_20261205','key_plaintext_20261206',
+		'key_encrypted_20261206','key_budget_20261206','key_used_carry_20261207')`
+
 type ReleasePreflightReport struct {
 	Serving          bool   `json:"serving"`
 	LegacySchema     bool   `json:"legacy_schema_compatible"`
@@ -110,11 +114,8 @@ func CheckReleaseProfile(ctx context.Context, cfg DeploymentConfig, snapshot str
 		}
 		rows.Close()
 	}
-	const migrations = `SELECT COUNT(*) FROM main.applied_migrations WHERE name IN (
-		'initial_key_resurrection_cleanup_20261205','key_plaintext_20261206',
-		'key_encrypted_20261206','key_budget_20261206','key_used_carry_20261207')`
 	var migrationsPresent int
-	if err := db.QueryRowContext(ctx, migrations).Scan(&migrationsPresent); err != nil || migrationsPresent != 5 {
+	if err := db.QueryRowContext(ctx, releaseRequiredMigrations).Scan(&migrationsPresent); err != nil || migrationsPresent != 5 {
 		return ReleasePreflightReport{}, errReleaseSnapshot
 	}
 	report := ReleasePreflightReport{
