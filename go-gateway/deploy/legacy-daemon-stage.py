@@ -73,6 +73,7 @@ tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(cert, priv)
 lock = threading.Lock()
 posts, mistakes, quota_reads, extra_posts = [], [], [], []
+origin_http_attempts = []
 release = threading.Event()
 saw_first = threading.Event()
 
@@ -84,13 +85,15 @@ class Origin(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if go_bin and self.path==ws["PATH"]:
             return ws["origin"](self,ws_state)
+        with lock:
+            origin_http_attempts.append(("GET", self.path))
         assert go_bin and self.path == "/step_plan/v1/usage"
         assert self.headers.get("Authorization") == "Bearer " + upstream.read_text()
         with lock:
             quota_reads.append(self.path)
             i = len(quota_reads)
-            spent = (394 if len(posts) >= 2 else 0) + (186 if "messages" in extra_posts else 0)
-        assert 1 <= i <= 4
+            spent = (394 if len(posts) >= 2 else 0) + (186 if "messages" in extra_posts else 0) + (2083 if "audio_chat" in extra_posts else 0)
+        assert 1 <= i <= 6, i
         obj = {"schema_version":1,"scope":"personal_account","observed_at_ms":1700000000000+i,
                "quota":{"state":"known","allowed":True,"credit_buckets":[
                    {"type":"daily","total":"1000000","remaining":str(1000000-spent)}]}}
@@ -102,6 +105,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        with lock:
+            origin_http_attempts.append(("POST", self.path))
         assert self.headers.get("Authorization") == "Bearer " + upstream.read_text()
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         extra = http_proof["provider_reply"](self.path, body) if go_bin else None

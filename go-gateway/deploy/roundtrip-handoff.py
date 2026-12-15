@@ -148,7 +148,7 @@ def run_handoff(g, local):
                 if daemon.poll() is None:
                     daemon.terminate()
                     daemon.wait(timeout=8)
-        assert not guarded_db_lock() and len(probes) == 4
+        assert not guarded_db_lock() and len(probes) == 6
         assert req(19091, "GET", "/mode")[0] == 202
         # No copy, restore or replacement between these commands.
         back_ready = base/"python-back-ready"
@@ -178,7 +178,7 @@ def run_handoff(g, local):
         print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
-                          "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":4,
+                          "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
                           "go_finalized_probe":394,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:

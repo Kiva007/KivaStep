@@ -55,7 +55,7 @@ def large_unauthorized_asr(g):
     def witness():
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
             rows = c.execute("SELECT id,status,reserved,consumed FROM requests ORDER BY rowid").fetchall()
-        return rows, len(g["posts"]), len(g["extra_posts"]), len(g["quota_reads"])
+        return rows, tuple(g["origin_http_attempts"])
     before = witness()
     raw = json.dumps(asr_payload()).encode()
     code, _ = req(19091, "POST", ASR, raw, {"Content-Type": "application/json"})
