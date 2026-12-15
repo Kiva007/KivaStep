@@ -47,7 +47,7 @@ routes, disposition, nginx, digest = sys.argv[1:]
 with open(routes, encoding="utf-8") as f:
     events = [json.loads(line) for line in f]
 root = "TestDeploymentIsolatedExecutable"
-names = [root, root+"/core_HTTP_and_billing", root+"/audio_chat_and_realtime", root+"/pinned_Python_same_inode_writer_fencing"]
+names = [root, root+"/core_HTTP_and_billing", root+"/provisioned_credentials_and_billing", root+"/audio_chat_and_realtime", root+"/pinned_Python_same_inode_writer_fencing"]
 passed = {e.get("Test") for e in events if e.get("Action") == "pass"}
 assert all(n in passed for n in names), (names, sorted(str(n) for n in passed))
 assert any(f"isolated deployment executable SHA-256={digest}" in e.get("Output","") for e in events)
@@ -70,6 +70,6 @@ assert hop.get("gateway_sha256") == digest and hop.get("db_inode_unchanged") is 
 assert hop.get("model_post_counts") == [1,1,1] and hop.get("settled_credits") == [394,394,394]
 assert hop.get("ws_charge") == 1507 and hop.get("new_upgrade_during_drain") == 503
 print(json.dumps({"nginx_chat_realtime_same_sqlite_roundtrip":"pass","scope":"isolated only, no production/cutover", "gateway_sha256":digest,
-    "core_routes_and_billing":"pass", "audio_chat_and_realtime":"pass",
+    "core_routes_and_billing":"pass", "provisioned_credentials_and_billing":"pass", "audio_chat_and_realtime":"pass",
     "pinned_python_writer_fencing":"pass", "restricted_ssh_disposition":"pass"},sort_keys=True))
 PY

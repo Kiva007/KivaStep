@@ -43,6 +43,7 @@ type FixtureGatewayConfig struct {
 	Mock            string // literal 127.0.0.1:nonzero TLS mock; no URL or fallback
 	EnableAudioChat bool   // opt-in; only synthetic member-a
 	EnableRealtime  bool   // opt-in; only synthetic fixture member/key
+	Provisioned     bool   // require separate synthetic credential files
 }
 
 func fixturePort(address string, allowZero bool) bool {
@@ -60,13 +61,16 @@ func fixturePort(address string, allowZero bool) bool {
 }
 
 func fixtureAdminPanel(l *ledger) (http.Handler, error) {
-	p, err := newSyntheticPanel(l, sha256.Sum256([]byte("admin:"+FixtureAdminPassword)))
+	key := bytes.Repeat([]byte{1}, 32)
+	defer clear(key)
+	return credentialedFixtureAdminPanel(l, FixtureAdminPassword, key)
+}
+
+func credentialedFixtureAdminPanel(l *ledger, admin string, key []byte) (http.Handler, error) {
+	p, err := newSyntheticPanel(l, sha256.Sum256([]byte("admin:"+admin)))
 	if err != nil {
 		return nil, err
 	}
-	// Matches the synthetic oracle. Never read a production encryption key.
-	key := bytes.Repeat([]byte{1}, 32)
-	defer clear(key)
 	proof, err := newAdminProof(l, key)
 	if err != nil {
 		return nil, err
@@ -174,13 +178,23 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		filepath.Clean(cfg.StateDir) != cfg.StateDir {
 		return errors.New("requires non-root, loopback and private /tmp/kivastep-stateproof-* fixture directory")
 	}
+	provider, admin := FixtureProviderKey, FixtureAdminPassword
+	key := bytes.Repeat([]byte{1}, 32)
+	defer func() { clear(key) }()
+	if cfg.Provisioned {
+		var err error
+		provider, admin, key, err = loadProvisionedFixture(cfg.StateDir)
+		if err != nil {
+			return err
+		}
+	}
 	return withFixtureGatewayWriter(ctx, cfg.StateDir, defaultBusy, time.Now, func(l *ledger) error {
 		roots, err := fixtureRoots(cfg.StateDir)
 		if err != nil {
 			return err
 		}
 		t, err := chat.NewLocalTransport(chat.LocalTransportConfig{
-			Authority: cfg.Mock, MockKey: FixtureProviderKey,
+			Authority: cfg.Mock, MockKey: provider,
 			TLS:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 			FirstEvent: 100 * time.Second, Idle: 15 * time.Second, Connect: 5 * time.Second,
 		})
@@ -191,7 +205,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		if err != nil {
 			return err
 		}
-		recognition, err := asr.NewLoopbackClient(cfg.Mock, FixtureProviderKey, roots)
+		recognition, err := asr.NewLoopbackClient(cfg.Mock, provider, roots)
 		if err != nil {
 			return err
 		}
@@ -199,12 +213,12 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		if err != nil {
 			return err
 		}
-		panel, err := fixtureAdminPanel(l)
+		panel, err := credentialedFixtureAdminPanel(l, admin, key)
 		if err != nil {
 			return err
 		}
 		slots := &chat.Slots{}
-		admission := &probeRouteAdmission{state: l, client: p, mockKey: FixtureProviderKey, durableDispatch: true}
+		admission := &probeRouteAdmission{state: l, client: p, mockKey: provider, durableDispatch: true}
 		completion := &chat.Handler{Transport: t, Ledger: admission, Slots: slots, EnableNonstream: true}
 		if cfg.EnableAudioChat {
 			talk := &audiochat.Handler{
@@ -222,7 +236,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		}
 		var realtimeRoute http.Handler
 		if cfg.EnableRealtime {
-			origin, err := chat.NewRealtimeWireFixture(cfg.Mock, roots, 5*time.Second)
+			origin, err := chat.NewRealtimeWireFixtureWithKey(cfg.Mock, roots, 5*time.Second, provider)
 			if err != nil {
 				return err
 			}
@@ -234,7 +248,7 @@ func RunFixtureGateway(ctx context.Context, cfg FixtureGatewayConfig, ready func
 		audio := audioAdmission{state: l}
 		recognize := &asr.Handler{Admission: audio, Client: recognition, Slots: slots}
 		speak := &tts.Handler{Ledger: audio, Client: speech, Slots: slots,
-			LoadKey: func(context.Context) string { return FixtureProviderKey }}
+			LoadKey: func(context.Context) string { return provider }}
 		dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.EscapedPath() {
 			case "/healthz":

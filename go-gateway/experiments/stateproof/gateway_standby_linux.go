@@ -47,7 +47,7 @@ func (c DeploymentConfig) valid() bool {
 		return c.StateDir == "" && c.Mock == "" && !c.AudioChat && !c.Realtime &&
 			filepath.IsAbs(c.Snapshot) && filepath.Clean(c.Snapshot) == c.Snapshot &&
 			filepath.Base(c.Snapshot) == "state.snapshot.sqlite"
-	case "isolated-fixture":
+	case "isolated-fixture", "isolated-provisioned":
 		return c.Snapshot == "" && c.StateDir != "" && fixturePort(c.Mock, false)
 	default:
 		return false
@@ -65,7 +65,7 @@ func RunDeploymentGateway(ctx context.Context, cfg DeploymentConfig, ready func(
 	}
 	return RunFixtureGateway(ctx, FixtureGatewayConfig{
 		StateDir: cfg.StateDir, Listen: cfg.Listen, Mock: cfg.Mock,
-		EnableAudioChat: cfg.AudioChat, EnableRealtime: cfg.Realtime,
+		EnableAudioChat: cfg.AudioChat, EnableRealtime: cfg.Realtime, Provisioned: cfg.Mode == "isolated-provisioned",
 	}, ready)
 }
 

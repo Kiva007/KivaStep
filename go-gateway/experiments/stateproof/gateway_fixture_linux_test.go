@@ -35,7 +35,12 @@ func TestSyntheticGatewayExecutable(t *testing.T) {
 	testGatewayExecutable(t, "", false)
 }
 
-func testGatewayExecutable(t *testing.T, exe string, deployment bool) {
+func testGatewayExecutable(t *testing.T, exe string, deployment bool, useProvisioning ...bool) {
+	provisioned := len(useProvisioning) == 1 && useProvisioning[0]
+	provider, admin := FixtureProviderKey, FixtureAdminPassword
+	if provisioned {
+		provider, admin = rotatedFixtureProviderKey, "fixture-admin-SeparatePassword42"
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("fixture executable refuses root")
 	}
@@ -74,7 +79,7 @@ func testGatewayExecutable(t *testing.T, exe string, deployment bool) {
 	var once [2]sync.Once
 	unblock := func(i int) { once[i].Do(func() { close(resume[i]) }) }
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+FixtureProviderKey {
+		if r.Header.Get("Authorization") != "Bearer "+provider {
 			t.Error("mock saw wrong upstream authorization")
 			w.WriteHeader(401)
 			return
@@ -139,11 +144,63 @@ func testGatewayExecutable(t *testing.T, exe string, deployment bool) {
 	}
 	mock := strings.TrimPrefix(origin.URL, "https://")
 	cli := func(extra ...string) *exec.Cmd {
-		return gatewayTestCommand(t, ctx, exe, deployment, append([]string{"-state-dir", dir, "-mock", mock}, extra...)...)
+		args := []string{"-state-dir", dir, "-mock", mock}
+		if provisioned {
+			args = append(args, "-provisioned")
+		}
+		return gatewayTestCommand(t, ctx, exe, deployment, append(args, extra...)...)
 	}
 	for _, extra := range [][]string{{"-listen", "0.0.0.0:0"}, {"-mock", "127.0.0.1:0"}, {"-mock", "192.0.2.1:443"}, {"-state-dir", "/var/lib/kivastep"}} {
 		if out, err := cli(extra...).CombinedOutput(); err == nil || strings.Contains(string(out), "READY") {
 			t.Fatalf("unsafe fixture arguments accepted: %v %q", extra, out)
+		}
+	}
+	if provisioned {
+		refused := func() {
+			t.Helper()
+			if out, err := cli().CombinedOutput(); err == nil || !strings.Contains(string(out), errProvisioning.Error()) ||
+				strings.Contains(string(out), "READY") {
+				t.Fatalf("invalid credential files were not refused before readiness (err=%v)", err)
+			}
+		}
+		refused()
+		providerPath := filepath.Join(dir, provisionedProviderFile)
+		for name, value := range map[string]string{
+			provisionedProviderFile: provider+"\n",
+			provisionedAdminFile: admin+"\n",
+			provisionedCipherFile: "synthetic-key:"+strings.Repeat("aa",32)+"\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(providerPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		refused()
+		if err := os.Chmod(providerPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target := providerPath+".target"
+		if err := os.Rename(providerPath,target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target,providerPath); err != nil {
+			t.Fatal(err)
+		}
+		refused()
+		if err := os.Remove(providerPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(target,providerPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(providerPath, []byte("not-a-synthetic-fixture-provider-key"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refused()
+		if err := os.WriteFile(providerPath, []byte(provider+"\n"), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
 	start := func() (string, *exec.Cmd, <-chan error) {
@@ -222,7 +279,10 @@ func testGatewayExecutable(t *testing.T, exe string, deployment bool) {
 	const key = "ksm_fixture_b"
 	want(request(base, "GET", "/healthz", "", ""), 200, "synthetic-go-fixture")
 	want(request(base, "GET", "/dashboard?view=logs", "", ""), 401, "panel_login_required")
-	want(request(base, "GET", "/dashboard?view=logs", "", "basic:"+FixtureAdminPassword), 200, "使用日志")
+	want(request(base, "GET", "/dashboard?view=logs", "", "basic:"+admin), 200, "使用日志")
+	if provisioned {
+		want(request(base, "GET", "/dashboard?view=logs", "", "basic:"+FixtureAdminPassword), 401, "panel_login_required")
+	}
 	want(request(base, "POST", messagePath, messageRequest, "not-a-fixture-key"), 401, "invalid_member_key")
 	want(request(base, "POST", "/step_plan/v1/responses", messageRequest, key), 404, "404")
 	want(request(base, "GET", "/step_plan/v1/realtime", "", ""), 404, "404")
