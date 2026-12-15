@@ -46,7 +46,7 @@ routes, disposition, digest = sys.argv[1:]
 with open(routes, encoding="utf-8") as f:
     events = [json.loads(line) for line in f]
 root = "TestDeploymentIsolatedExecutable"
-names = [root, root+"/core_HTTP_and_billing", root+"/audio_chat_and_realtime", root+"/pinned_Python_same_inode_writer_fencing"]
+names = [root, root+"/core_HTTP_and_billing", root+"/provisioned_credentials_and_billing", root+"/audio_chat_and_realtime", root+"/pinned_Python_same_inode_writer_fencing"]
 passed = {e.get("Test") for e in events if e.get("Action") == "pass"}
 assert all(n in passed for n in names), (names, sorted(str(n) for n in passed))
 assert any(f"isolated deployment executable SHA-256={digest}" in e.get("Output","") for e in events)
@@ -61,6 +61,6 @@ for field in ("deployment_config_entry", "real_ssh_in_this_test", "same_database
     assert d.get(field) is True, field
 assert d.get("legacy_redacted_settled_once") == 127
 print(json.dumps({"scope":"isolated only, no production/cutover", "gateway_sha256":digest,
-    "core_routes_and_billing":"pass", "audio_chat_and_realtime":"pass",
+    "core_routes_and_billing":"pass", "provisioned_credentials_and_billing":"pass", "audio_chat_and_realtime":"pass",
     "pinned_python_writer_fencing":"pass", "restricted_ssh_disposition":"pass"},sort_keys=True))
 PY
