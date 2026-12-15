@@ -17,3 +17,13 @@ jobs:
         working-directory: go-gateway
       - run: go vet ./... && go build ./...
         working-directory: go-gateway
+      - name: Verify durable audio dispatch against synthetic SQLite
+        shell: bash
+        working-directory: go-gateway/experiments/stateproof
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -c 'import cryptography'
+          go mod download all
+          go mod verify
+          GOPROXY=off go test -race -count=1 -run '^TestSyntheticAudioSQLite' -v

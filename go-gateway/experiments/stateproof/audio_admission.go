@@ -52,10 +52,23 @@ func (a audioAdmission) reserve(ctx context.Context, r chat.AdmissionRequest, ua
 	if a.state == nil {
 		return "", errInput
 	}
-	id, err := a.state.reserve(ctx, reservation{
+	id, err := a.state.reserveMode(ctx, reservation{
 		member: r.MemberID, token: r.MemberToken, model: r.Model, credits: r.Hold, client: ua,
-	})
-	return id, messagesRejection(err)
+	}, true)
+	if err != nil {
+		return "", messagesRejection(err)
+	}
+	// Hold is durable first. Never give the handler an ID unless arming
+	// succeeded and we consumed the sole send permit. A lost arm ACK is not
+	// permission to replay; the send_intent stays available to recovery.
+	permit, err := a.state.armDispatch(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !permit.take(id) {
+		return "", errDispatchPhase
+	}
+	return id, nil
 }
 
 func (a audioAdmission) FinalizeASR(ctx context.Context, id string, r asr.Result) error {
