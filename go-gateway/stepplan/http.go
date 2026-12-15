@@ -41,7 +41,7 @@ func client(next http.RoundTripper) *http.Client {
 type guardedTransport struct { next http.RoundTripper }
 
 func (g guardedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
- if r == nil || r.URL == nil { return nil, errDestination }
+ if g.next == nil || r == nil || r.URL == nil { return nil, errDestination }
  u := r.URL
  if u.Scheme != "https" || u.Host != host || (r.Host != "" && r.Host != host) ||
   u.User != nil || u.Opaque != "" || u.RawPath != "" || u.RawQuery != "" ||
@@ -73,4 +73,25 @@ func replayHeader(h http.Header) bool {
   if strings.EqualFold(k, "Idempotency-Key") || strings.EqualFold(k,"X-Idempotency-Key") { return true }
  }
  return false
+}
+
+// Guard applies the Step Plan URL and replay policy to an adapter's existing
+// direct, different-deadline HTTP transport.
+func Guard(next *http.Transport) http.RoundTripper {
+ if next == nil || next.Proxy != nil || !next.DisableKeepAlives ||
+  (next.TLSClientConfig != nil && next.TLSClientConfig.InsecureSkipVerify) {
+  return guardedTransport{}
+ }
+ return guardedTransport{next}
+}
+
+// ValidProviderKey follows the gateway's visible ASCII provider-key contract.
+func ValidProviderKey(key string) bool {
+ if len(key)<20 || len(key)>512 { return false }
+ for _, c := range key {
+  if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+   strings.ContainsRune("_.+=/-",c) { continue }
+  return false
+ }
+ return true
 }

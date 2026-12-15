@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"sync"
 	"time"
+
+	"github.com/Kiva007/KivaStep/go-gateway/stepplan"
 )
 
 const upstreamChatPath = "/step_plan/v1/chat/completions"
@@ -34,6 +36,7 @@ type LocalTransport struct {
 }
 
 type chatTransport struct {
+	fixedStepPlan bool
 	endpoint          string
 	messagesEndpoint  string
 	ttsEndpoint       string
@@ -90,6 +93,18 @@ func NewLocalTransport(cfg LocalTransportConfig) (*LocalTransport, error) {
 			step5First:       cfg.FirstEvent, idle: cfg.Idle, dialTimeout: cfg.Connect, tlsConfig: tlsCfg,
 		},
 	}, nil
+}
+
+// NewStepPlanTransport binds the existing protocol and timeout machinery to
+// the fixed subscription origin. It does not dial or start a gateway.
+func NewStepPlanTransport(key string) (*LocalTransport, error) {
+ if !stepplan.ValidProviderKey(key) { return nil, errors.New("invalid Step Plan provider credential") }
+ return &LocalTransport{key:key, transport:&chatTransport{
+  fixedStepPlan:true, endpoint:stepPlanEndpoint, messagesEndpoint:stepPlanMessagesEndpoint,
+  ttsEndpoint:stepPlanTTSEndpoint, asrEndpoint:stepPlanASREndpoint,
+  ttsTimeout:15*time.Second, asrTimeout:15*time.Second, step5First:100*time.Second,
+  idle:15*time.Second, dialTimeout:15*time.Second, nonstreamDeadline:110*time.Second,
+ }},nil
 }
 
 type session struct {
@@ -182,6 +197,7 @@ func (t *chatTransport) openWithBudget(parent context.Context, endpoint string, 
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	if t.fixedStepPlan { client.Transport = stepplan.Guard(transport) }
 	collectDeadline := func() {
 		mu.Lock()
 		// Trace hooks can be invoked concurrently, so an old callback

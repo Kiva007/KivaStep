@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"time"
+
+	"github.com/Kiva007/KivaStep/go-gateway/stepplan"
 )
 
 const UsagePath = "/step_plan/v1/usage"
@@ -48,6 +50,13 @@ func NewLoopbackClient(address string, roots *x509.CertPool) (*Client, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
+}
+
+// NewStepPlanClient binds quota reads to the fixed subscription origin.
+func NewStepPlanClient() *Client {
+ httpClient := stepplan.NewHTTPClient()
+ httpClient.Timeout = 5*time.Second
+ return &Client{url:stepplan.Origin+UsagePath,http:httpClient}
 }
 
 func (c *Client) Fetch(ctx context.Context, key string) (*Snapshot, error) {
