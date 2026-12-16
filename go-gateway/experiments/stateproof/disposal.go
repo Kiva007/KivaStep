@@ -55,7 +55,14 @@ func (l *ledger) applyEvidenceDisposal(ctx context.Context, id string, manual bo
 		return disposalOutcome{}, err
 	}
 	defer t.Rollback()
-	out, err := inspectDisposal(ctx, t, id)
+	out, err := l.applyEvidenceDisposalInTx(ctx,t,id,manual)
+	if err != nil { return disposalOutcome{},err }
+	if err := t.Commit(); err != nil { return disposalOutcome{},err }
+	return out,nil
+}
+
+func (l *ledger) applyEvidenceDisposalInTx(ctx context.Context,t *tx,id string,manual bool)(disposalOutcome,error){
+	out, err := inspectDisposal(ctx,t,id)
 	if err != nil {
 		return disposalOutcome{}, err
 	}
@@ -109,9 +116,6 @@ WHERE id=? AND status='unknown'`, id)
 	if _, err := t.ExecContext(ctx, `INSERT INTO audit(at,action,member_id)
 SELECT ?,?,member_id FROM requests WHERE id=?`,
 		l.now().UTC().Format("2006-01-02T15:04:05-07:00"), auditAction, id); err != nil {
-		return disposalOutcome{}, err
-	}
-	if err := t.Commit(); err != nil {
 		return disposalOutcome{}, err
 	}
 	return out, nil
