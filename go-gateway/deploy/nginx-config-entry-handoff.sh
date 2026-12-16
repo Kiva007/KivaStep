@@ -18,11 +18,15 @@ home=$(realpath -e -- "$HOME")
 base=$(mktemp -d "$home/kivastep-stateproof-XXXXXXXX")
 trap 'rm -rf -- "$base"' EXIT
 install -m 0700 -- "$artifact" "$base/kivastep-gateway"
+# Bind only within the local-only transient systemd service namespace.
+printf '127.0.0.1 localhost api.stepfun.com\n::1 localhost ip6-localhost\n' > "$base/fixture-hosts"
 test "$(sha256sum "$base/kivastep-gateway" | cut -d' ' -f1)" = "$digest"
 sudo -n systemd-run --quiet --pipe --wait --collect \
   --unit="kivastep-config-entry-stage-${base##*-}" \
   -p "User=$(id -un)" -p "Group=$(id -gn)" -p UMask=0077 -p NoNewPrivileges=yes \
   -p ProtectSystem=strict -p "ReadWritePaths=$base" -p PrivateNetwork=yes \
+  -p "BindReadOnlyPaths=$base/fixture-hosts:/etc/hosts" \
+  -p AmbientCapabilities=CAP_NET_BIND_SERVICE -p CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
   -p PrivateTmp=yes -p RuntimeMaxSec=120s /usr/bin/python3 -IB \
   "$root/go-gateway/deploy/legacy-daemon-stage.py" "$base" "$nginx" "$legacy" \
   "$(readlink /proc/self/ns/net)" "$base/kivastep-gateway" "$digest"

@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import ssl
+import socket
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -41,7 +43,12 @@ def run_handoff(g, local):
     }
 
     class DispatchOrigin(g["Origin"]):
+        def do_GET(self):
+            assert self.headers.get("Host") == "api.stepfun.com"
+            return super().do_GET()
+
         def do_POST(self):
+            assert self.headers.get("Host") == "api.stepfun.com"
             if self.path in audio_routes:
                 model = audio_routes[self.path]
                 with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
@@ -54,8 +61,19 @@ def run_handoff(g, local):
                 observed_audio_intent.add(model)
             return super().do_POST()
 
-    direct = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DispatchOrigin)
-    direct.socket = g["tls"].wrap_socket(direct.socket, server_side=True)
+    assert {x[4][0] for x in socket.getaddrinfo("api.stepfun.com", 443, family=socket.AF_UNSPEC,
+                                               type=socket.SOCK_STREAM)} == {"127.0.0.1"}
+    fixed_sni = []
+    fixed_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    fixed_tls.load_cert_chain(g["cert"], g["priv"])
+    def inspect_sni(_, name, _context):
+        if name != "api.stepfun.com":
+            return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+        fixed_sni.append(name)
+        return None
+    fixed_tls.set_servername_callback(inspect_sni)
+    direct = http.server.ThreadingHTTPServer(("127.0.0.1", 443), DispatchOrigin)
+    direct.socket = fixed_tls.wrap_socket(direct.socket, server_side=True)
     threading.Thread(target=direct.serve_forever, daemon=True).start()
     config = base / "deployment-fixture.json"
     credential_dir = base / "credentials"
@@ -68,11 +86,12 @@ def run_handoff(g, local):
         assert secret.stat().st_mode & 0o777 == 0o600
     config.write_text(json.dumps({"mode":"isolated-installed","listen":"127.0.0.1:0",
         "isolated_installed":{"state_root":str(base),"mock_tls":f"127.0.0.1:{direct.server_port}",
-                              "rehearse_release_identity":True,"audio_member_ids":[g["member"]]},
+                              "rehearse_release_identity":True,"rehearse_fixed_origin":True,"audio_member_ids":[g["member"]]},
         "isolated_audio_chat":True,"isolated_realtime":True}))
     assert config.stat().st_mode & 0o777 == 0o600
     go_args = [str(go), "-config", str(config)]
-    go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8"}
+    go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8",
+              "GODEBUG":"netdns=go", "SSL_CERT_FILE":str(g["cert"])}
     try:
         # Run only against a pin whose common-lock and startup refusals passed preflight.
         # New contender MUST refuse before boot, while the old Python still owns .lock.
@@ -167,7 +186,7 @@ def run_handoff(g, local):
                     raise RuntimeError("Go readiness: " + gerr.read_text()[-500:])
                 port = int(gout.read_text().strip().split(":")[-1])
                 release_port = port
-                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "isolated-release-identity"
+                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "isolated-release-fixed-origin"
                 assert guarded_db_lock() and rows() == [settled]
                 migrated = dispatch_schema()
                 assert migrated and "REFERENCES requests(id)" in migrated[0]
@@ -230,11 +249,12 @@ def run_handoff(g, local):
         assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
         assert dispatch_schema() == migrated
         assert not g["mistakes"]
+        assert len(fixed_sni) == 12, fixed_sni
         print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"fixed_step_plan_served_via_mock_tls":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()

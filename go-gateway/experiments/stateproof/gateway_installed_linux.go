@@ -61,11 +61,15 @@ func runInstalledFixture(ctx context.Context, cfg DeploymentConfig, ready func(n
 			members = make(map[string]struct{}, len(cfg.Installed.AudioMembers))
 			for _, id := range cfg.Installed.AudioMembers { members[id] = struct{}{} }
 		}
+		if cfg.Installed.RehearseFixedOrigin {
+			mode = "isolated-release-fixed-origin"
+		}
 		return runIsolatedLockedGateway(ctx, FixtureGatewayConfig{
 			StateDir: root, Listen: cfg.Listen, Mock: cfg.Installed.MockTLS,
 			EnableAudioChat: cfg.AudioChat, EnableRealtime: cfg.Realtime,
 			ActivateDispatchSchema: true, Provisioned: true, ManualDisposal: cfg.ManualDisposal, runtimeMode: mode,
 			rehearseIdentity: cfg.Installed.RehearseIdentity, audioMembers: members,
+			rehearseFixedOrigin: cfg.Installed.RehearseFixedOrigin,
 		}, l, provider, admin, key, ready)
 	})
 }

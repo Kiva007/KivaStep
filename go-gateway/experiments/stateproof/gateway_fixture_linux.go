@@ -42,6 +42,7 @@ type FixtureGatewayConfig struct {
 	ActivateDispatchSchema bool // opt-in additive migration on a marked fixture only
 	runtimeMode     string // private entry-point health provenance
 	rehearseIdentity bool
+	rehearseFixedOrigin bool
 	audioMembers map[string]struct{}
 	Provisioned     bool   // require separate synthetic credential files
 }
@@ -170,7 +171,15 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 	if err != nil {
 		return err
 	}
-	clients, err := newFixtureProviderClients(cfg.Mock, provider, roots, cfg.EnableRealtime)
+	var clients gatewayProviderClients
+	if cfg.rehearseFixedOrigin {
+		if !cfg.rehearseIdentity || fixtureFixedOriginSafe(ctx,cfg.StateDir) != nil {
+			return errFixedOriginRehearsal
+		}
+		clients, err = newFixedProviderClients(provider)
+	} else {
+		clients, err = newFixtureProviderClients(cfg.Mock, provider, roots, cfg.EnableRealtime)
+	}
 	if err != nil {
 		return err
 	}

@@ -12,7 +12,7 @@ This is not production access, a deployable configured upstream, full site Nginx
 
 This config-entry Nginx gate requires an installed `nginx` binary and a fixture operator home outside `/tmp` and `/var/tmp`. It adds a third gate to the same command: real Nginx holds and drains Chat SSE and opt-in Realtime, then moves pinned Python → Go config entry → pinned Python without replacing the synthetic SQLite inode. The systemd unit sees a private, digest-verified copy of the single compiled gateway artifact and has loopback only. It verifies blocked new ingress while draining, bidirectional writer exclusion, three Chat settlements of 394 Credits and one Realtime settlement of 1,507 Credits. During the Go phase it uses private synthetic credential files and verifies these additional routes through the same Nginx: Messages (186), ASR (1000), TTS (580) and Audio Chat (2083). All eight settlements occur on the same inode without POST replay. Administrative HTTP and member models/usage are smoke-tested, not compared comprehensively to production and not browser evidence. Only Chat streaming is compared across all three legs. This does not establish production config or production permission closure.
 
-For HTTP APIs, the staged Nginx strips `/step_plan` before proxying to the pinned Python-compatible `/v1/` routes. Large unauthenticated ASR sends are compared on both backends through the same Nginx master: report status per backend and assert zero origin requests and zero ledger changes without assuming the edge status is identical. Separate small no-auth requests require 401.
+For HTTP APIs, the staged Nginx strips `/step_plan` before proxying to the pinned Python-compatible `/v1/` routes. Large unauthenticated ASR sends are compared on both backends through the same Nginx master: report status per backend and assert zero origin requests and zero ledger changes requiring an exact 401 on each backend. Separate small no-auth requests require 401.
 
 The executable gate also requires one local Go manual disposition witness. Only the marked, provisioned fixture can opt into `/admin/disposition`. The loopback admin action requires existing admin Basic credentials, an exact same-origin form and a startup-bound CSRF token. It accepts a request ID, not an amount, and re-evaluates persisted evidence with the existing writer and rules; `manual_settle`/`manual_release` audit inside the same SQLite transaction. An ambiguous send intent stays pending. No Nginx mapping or production role is added.
 
@@ -45,3 +45,10 @@ through loopback; a wrong Host or forged forwarded Host is denied. The
 public-profile route excludes private manual disposition. All origin
 traffic is loopback TLS; the fixed Step Plan factory runs separately with
 no socket or request. The actual release service entry remains locked.
+
+The Go Nginx leg selects the fixed Step Plan serving factory. The disposable
+systemd service has only loopback and a private hosts file resolving the fixed
+provider name to 127.0.0.1. Its mock on port 443 verifies SNI and HTTP Host and
+presents a local certificate for the fixed name. No URL or address override
+is introduced in the provider, and no external request is sent. Production
+release mode remains locked.

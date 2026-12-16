@@ -83,6 +83,7 @@ assert hop.get("additive_dispatch_migration_under_both_locks") is True
 assert hop.get("audio_dispatch_intent_and_finalized") is True
 assert hop.get("installed_config_entry") is True
 assert hop.get("release_identity_via_nginx") is True
+assert hop.get("fixed_step_plan_served_via_mock_tls") is True
 assert hop.get("model_post_counts") == [1,1,1] and hop.get("settled_credits") == [394,394,394]
 assert hop.get("ws_charge") == 1507 and hop.get("new_upgrade_during_drain") == 503
 assert hop.get("extra_http_credits") == dict(messages=186, asr=1000, tts=580, audio_chat=2083)
@@ -91,8 +92,8 @@ assert hop.get("edge_pid_unchanged") is True and hop.get("bidirectional_conflict
 large_asr = hop["large_unauthorized_asr"]
 assert set(large_asr) == {"python", "go"}
 assert large_asr["python"]["bytes"] == large_asr["go"]["bytes"] and large_asr["go"]["bytes"] > 250000
-assert all(v["http_status"] >= 400 and v["upstream_delta"] == v["ledger_delta"] == 0 for v in large_asr.values())
+assert all(v["http_status"] == 401 and v["upstream_delta"] == v["ledger_delta"] == 0 for v in large_asr.values())
 print(json.dumps({"large_unauthorized_asr":large_asr,"nginx_http_and_realtime_same_sqlite_roundtrip":"pass","additive_dispatch_migration_under_both_locks":"pass","fixed_upstream_audio_transport_tls":"pass","durable_asr_tts_dispatch":"pass","scope":"isolated only, no production/cutover", "gateway_sha256":digest,
-    "core_routes_and_billing":"pass", "provisioned_credentials_and_billing":"pass", "go_manual_disposition":"pass", "installed_manual_disposition":"pass", "installed_config_entry":"pass", "release_identity_via_nginx":"pass", "release_profile_offline_only":"pass", "release_resource_factory":"pass", "private_unix_manual_disposition":"pass", "installed_realtime_ledger_auth":"pass", "offline_fixed_provider_factory":"pass", "runtime_dependency_injection":"pass", "audio_chat_and_realtime":"pass",
+    "core_routes_and_billing":"pass", "provisioned_credentials_and_billing":"pass", "go_manual_disposition":"pass", "installed_manual_disposition":"pass", "installed_config_entry":"pass", "release_identity_via_nginx":"pass", "fixed_step_plan_served_via_mock_tls":"pass", "release_profile_offline_only":"pass", "release_resource_factory":"pass", "private_unix_manual_disposition":"pass", "installed_realtime_ledger_auth":"pass", "offline_fixed_provider_factory":"pass", "runtime_dependency_injection":"pass", "audio_chat_and_realtime":"pass",
     "pinned_python_writer_fencing":"pass", "restricted_ssh_disposition":"pass"},sort_keys=True))
 PY
