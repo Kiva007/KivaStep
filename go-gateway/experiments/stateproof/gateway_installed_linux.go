@@ -48,12 +48,19 @@ func runInstalledFixture(ctx context.Context, cfg DeploymentConfig, ready func(n
 		return errors.New("installed rehearsal requires private isolated configuration and non-root")
 	}
 	root := cfg.Installed.StateRoot
-	return withFixtureGatewayWriter(ctx, root, defaultBusy, time.Now, func(l *ledger) error {
+	serve := func(l *ledger, input *releaseCredentials) error {
 		provider, admin, key, err := loadInstalledFixture(root)
 		if err != nil {
 			return err
 		}
 		defer clear(key)
+		if input != nil {
+			providerAgain, err := input.loadProvider(ctx)
+			if err != nil || provider != providerAgain || admin != input.adminPassword || !bytes.Equal(key, input.aead[:]) {
+				return errInstalledCredentials
+			}
+			provider = providerAgain
+		}
 		mode := "isolated-installed"
 		var members map[string]struct{}
 		if cfg.Installed.RehearseIdentity {
@@ -70,8 +77,15 @@ func runInstalledFixture(ctx context.Context, cfg DeploymentConfig, ready func(n
 			ActivateDispatchSchema: true, Provisioned: true, ManualDisposal: cfg.ManualDisposal, runtimeMode: mode,
 			rehearseIdentity: cfg.Installed.RehearseIdentity, audioMembers: members,
 			rehearseFixedOrigin: cfg.Installed.RehearseFixedOrigin,
+			rehearseScheduler: cfg.Installed.RehearseScheduler,
 		}, l, provider, admin, key, ready)
-	})
+	}
+	if cfg.Installed.RehearseScheduler {
+		// Real resource guards and SQLite identity verification, confined
+		// by the installed rehearsal configuration and synthetic secret check.
+		return withReleaseResources(ctx,root,filepath.Join(root,installedCredentialDir),installedAdminFile,serve)
+	}
+	return withFixtureGatewayWriter(ctx,root,defaultBusy,time.Now,func(l *ledger)error{return serve(l,nil)})
 }
 
 // The installation-shaped entry uses the same file encodings as pinned

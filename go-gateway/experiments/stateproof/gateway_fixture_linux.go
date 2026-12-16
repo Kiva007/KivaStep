@@ -43,6 +43,7 @@ type FixtureGatewayConfig struct {
 	runtimeMode     string // private entry-point health provenance
 	rehearseIdentity bool
 	rehearseFixedOrigin bool
+	rehearseScheduler bool
 	audioMembers map[string]struct{}
 	Provisioned     bool   // require separate synthetic credential files
 }
@@ -227,6 +228,10 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 	if err != nil {
 		return err
 	}
+	var scheduler *privateDispositionService
+	defer func() {
+		if scheduler != nil { scheduler.Close() }
+	}()
 	return serveGatewayListener(ctx, cfg.Listen, router, func() error {
 		if cfg.ActivateDispatchSchema {
 			if err := l.activateDispatchSchema(ctx); err != nil {
@@ -235,6 +240,13 @@ func runIsolatedLockedGateway(ctx context.Context, cfg FixtureGatewayConfig, l *
 		}
 		if err := l.recoverSynthetic(ctx); err != nil {
 			return fmt.Errorf("fixture recovery: %w", err)
+		}
+		if cfg.rehearseScheduler {
+			if err := l.activateScheduledJobs(ctx); err != nil { return err }
+			scheduler, err = startScheduledDisposition(ctx,l,privateDispositionConfig{
+				directory:filepath.Join(cfg.StateDir,"scheduled-operator"),operatorUID:uint32(os.Geteuid()),
+			},true)
+			if err != nil { return err }
 		}
 		return nil
 	}, ready)

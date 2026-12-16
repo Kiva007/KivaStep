@@ -52,3 +52,10 @@ provider name to 127.0.0.1. Its mock on port 443 verifies SNI and HTTP Host and
 presents a local certificate for the fixed name. No URL or address override
 is introduced in the provider, and no external request is sent. Production
 release mode remains locked.
+
+The fixed-origin rehearsal also uses the guarded release resource opener and
+starts the scoped Unix scheduler in the same Go process. On the same SQLite
+inode it settles one pre-seeded synthetic job once, returns a durable receipt
+on query/retry, rejects a conflicting retry, and removes the socket before
+Python resumes. The operator is the disposable service UID in this proof;
+production scheduler identity and activation are not exercised.

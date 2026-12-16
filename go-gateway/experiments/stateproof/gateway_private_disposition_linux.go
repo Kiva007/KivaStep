@@ -42,11 +42,16 @@ type privateDispositionService struct {
 // The owning release entry must call Wait/Close before it returns from
 // withReleaseInputs. This listener never opens another SQLite ledger.
 func startPrivateDisposition(ctx context.Context, l *ledger, cfg privateDispositionConfig) (*privateDispositionService,error) {
+	return startPrivateUnix(ctx,l,cfg,privateDispositionBasename,true,servePrivateDispositionConn)
+}
+
+func startPrivateUnix(ctx context.Context,l *ledger,cfg privateDispositionConfig,basename string,requireIdentity bool,
+	serve func(context.Context,*ledger,*net.UnixConn,uint32))(*privateDispositionService,error) {
 	uid:=uint32(os.Geteuid())
-	if uid==0 || cfg.operatorUID==0 || l==nil||l.db==nil||l.db.verifyIdentity==nil || ctx.Err()!=nil {
+	if uid==0 || cfg.operatorUID==0 || l==nil||l.db==nil|| (requireIdentity && l.db.verifyIdentity==nil) || ctx.Err()!=nil || serve==nil {
 		return nil,errPrivateDisposition
 	}
-	if err:=l.db.verifyIdentity();err!=nil{return nil,err}
+	if l.db.verifyIdentity!=nil{if err:=l.db.verifyIdentity();err!=nil{return nil,err}}
 	d,di,err:=releaseOpenDir(cfg.directory)
 	if err!=nil{return nil,errPrivateDisposition}
 	defer d.Close()
@@ -57,7 +62,7 @@ func startPrivateDisposition(ctx context.Context, l *ledger, cfg privateDisposit
 		(!local && (cfg.groupGID==0||st.Gid!=cfg.groupGID||di.Mode().Perm()!=0o750)){
 		return nil,errPrivateDisposition
 	}
-	path:=filepath.Join(cfg.directory,privateDispositionBasename)
+	path:=filepath.Join(cfg.directory,basename)
 	if _,err:=os.Lstat(path);!os.IsNotExist(err){return nil,errPrivateDisposition}
 	if !releaseSame(cfg.directory,di){return nil,errPrivateDisposition}
 	ln,err:=net.ListenUnix("unix",&net.UnixAddr{Name:path,Net:"unix"})
@@ -96,7 +101,7 @@ func startPrivateDisposition(ctx context.Context, l *ledger, cfg privateDisposit
 			if ctx.Err()!=nil{conn.Close();return}
 			s.active.Store(true)
 			s.accepted.Add(1)
-			servePrivateDispositionConn(context.WithoutCancel(ctx),l,conn,cfg.operatorUID)
+			serve(context.WithoutCancel(ctx),l,conn,cfg.operatorUID)
 			s.active.Store(false)
 		}
 	}()

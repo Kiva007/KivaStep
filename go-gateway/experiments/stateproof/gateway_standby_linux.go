@@ -19,6 +19,7 @@ import (
 type isolatedInstalledConfig struct {
 	StateRoot string `json:"state_root"`
 	MockTLS   string `json:"mock_tls"`
+	RehearseScheduler bool `json:"rehearse_scheduler,omitempty"`
 	RehearseFixedOrigin bool `json:"rehearse_fixed_origin,omitempty"`
 	RehearseIdentity bool `json:"rehearse_release_identity,omitempty"`
 	AudioMembers []string `json:"audio_member_ids,omitempty"`
@@ -73,10 +74,11 @@ func (c DeploymentConfig) valid() bool {
 			return false
 		}
 		if !c.Installed.RehearseIdentity {
-			return !c.Installed.RehearseFixedOrigin && len(c.Installed.AudioMembers) == 0
+			return !c.Installed.RehearseScheduler && !c.Installed.RehearseFixedOrigin && len(c.Installed.AudioMembers) == 0
 		}
 		// Public-profile routing never mounts private manual review.
-		return !c.ManualDisposal && (!c.Installed.RehearseFixedOrigin || c.Installed.MockTLS == "127.0.0.1:443") &&
+		return !c.ManualDisposal && (!c.Installed.RehearseScheduler || c.Installed.RehearseFixedOrigin) &&
+			(!c.Installed.RehearseFixedOrigin || c.Installed.MockTLS == "127.0.0.1:443") &&
 			(c.AudioChat || c.Realtime) == (len(c.Installed.AudioMembers) > 0) &&
 			validInstalledRehearsalRoster(c.Installed.AudioMembers)
 	default:

@@ -86,9 +86,30 @@ def run_handoff(g, local):
         assert secret.stat().st_mode & 0o777 == 0o600
     config.write_text(json.dumps({"mode":"isolated-installed","listen":"127.0.0.1:0",
         "isolated_installed":{"state_root":str(base),"mock_tls":f"127.0.0.1:{direct.server_port}",
-                              "rehearse_release_identity":True,"rehearse_fixed_origin":True,"audio_member_ids":[g["member"]]},
+                              "rehearse_release_identity":True,"rehearse_fixed_origin":True,"rehearse_scheduler":True,"audio_member_ids":[g["member"]]},
         "isolated_audio_chat":True,"isolated_realtime":True}))
     assert config.stat().st_mode & 0o777 == 0o600
+    jobs = base / "scheduled-operator"
+    jobs.mkdir(mode=0o700)
+    job_lock = base / ".kivastep-stateproof.writer.lock"
+    job_lock.touch(mode=0o600, exist_ok=False)
+    sock = jobs / "scheduler.sock"
+    row_id = "fixture-scheduled-no-usage"
+    job_id = "fixture-tracked-page"
+    def scheduled(body):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(6)
+            conn.connect(str(sock))
+            conn.sendall(json.dumps(body).encode()+b"\n")
+            with conn.makefile("rb") as data:
+                return json.loads(data.readline(2048))
+    def scheduled_witness():
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
+            row = c.execute("SELECT status,consumed FROM requests WHERE id=?", (row_id,)).fetchone()
+            audits = c.execute("SELECT count(*) FROM audit WHERE action='auto_settle' AND member_id=?", (g["member"],)).fetchone()[0]
+            receipts = c.execute("SELECT count(*) FROM go_disposition_jobs WHERE job_id=?", (job_id,)).fetchone()[0]
+            return row, audits, receipts
+
     go_args = [str(go), "-config", str(config)]
     go_env = {"PATH":"/usr/bin:/bin", "HOME":str(base), "TZ":"UTC", "LANG":"C.UTF-8",
               "GODEBUG":"netdns=go", "SSL_CERT_FILE":str(g["cert"])}
@@ -97,10 +118,18 @@ def run_handoff(g, local):
         # New contender MUST refuse before boot, while the old Python still owns .lock.
         busy = subprocess.run(go_args, env=go_env, cwd=base, timeout=5, capture_output=True)
         assert busy.returncode != 0 and b"READY" not in busy.stdout
-        assert b"writer already active" in busy.stderr, busy.stderr[-500:]
+        assert b"release writer exclusion is not established" in busy.stderr, busy.stderr[-500:]
         assert rows() == [settled] and len(posts) == 1 and not probes and dispatch_schema() is None
         old.terminate()
         old.wait(timeout=6)
+        # Synthetic-only pre-activation seed with the old gateway stopped.
+        assert base.name.startswith("kivastep-stateproof-") and not sock.exists()
+        with contextlib.closing(sqlite3.connect(db)) as c:
+            with c:
+                c.execute("""INSERT INTO requests
+(id,member_id,period,model,reserved,status,at,settle_reason,probe_delta,probe_status,probe_pre_remaining,probe_post_remaining)
+VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstream_timeout',127,'ok',800001,799874)""",
+                          (row_id,g["member"]))
 
         def guarded_db_lock():
             with Path(str(db)+".lock").open("a") as f:
@@ -166,13 +195,12 @@ def run_handoff(g, local):
             assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
 
         assert not guarded_db_lock()
-        job_lock = base / ".kivastep-stateproof.writer.lock"
         lockfd = os.open(job_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(lockfd, "rb+") as job:
             fcntl.flock(job, fcntl.LOCK_EX | fcntl.LOCK_NB)
             busy = subprocess.run(go_args, env=go_env, cwd=base, timeout=5, capture_output=True)
             assert busy.returncode != 0 and b"READY" not in busy.stdout
-            assert b"writer already active" in busy.stderr, busy.stderr[-500:]
+            assert b"release writer exclusion is not established" in busy.stderr, busy.stderr[-500:]
             assert dispatch_schema() is None and not guarded_db_lock()
             assert rows() == [settled] and len(posts) == 1 and not probes
         gout = base / "go-ready"
@@ -192,6 +220,17 @@ def run_handoff(g, local):
                 assert migrated and "REFERENCES requests(id)" in migrated[0]
                 with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
                     assert c.execute("SELECT count(*) FROM go_dispatch").fetchone()[0] == 0
+                assert (sock.stat().st_mode & 0o777) == 0o600 and guarded_db_lock()
+                assert scheduled_witness() == (("unknown",None),0,0)
+                assert scheduled({"op":"query","job_id":job_id})["state"] == "not_found"
+                request_job = {"op":"submit","job_id":job_id,"after_row_id":0,"limit":5}
+                receipt = scheduled(request_job)
+                assert receipt["state"] == "completed" and receipt["settled"] == 1 and receipt["scanned"] == 1
+                assert scheduled({"op":"query","job_id":job_id}) == receipt
+                assert scheduled(request_job) == receipt
+                assert scheduled(dict(request_job,limit=6))["state"] == "conflict"
+                assert scheduled_witness() == (("settled",127),1,1)
+                assert req(port, "GET", "/scheduler")[0] != 200
                 # Confirm old Python also refuses before Ledger startup or migration.
                 other_ready = base/"refused-ready"
                 conflict = subprocess.run(py_args[:-1]+[str(other_ready)], env=env, cwd=base, timeout=6, capture_output=True)
@@ -213,7 +252,8 @@ def run_handoff(g, local):
                 if daemon.poll() is None:
                     daemon.terminate()
                     daemon.wait(timeout=8)
-        assert not guarded_db_lock() and len(probes) == 6
+        assert not guarded_db_lock() and len(probes) == 6 and not sock.exists()
+        assert scheduled_witness() == (("settled",127),1,1)
         assert req(19091, "GET", "/mode")[0] == 202
         # No copy, restore or replacement between these commands.
         back_ready = base/"python-back-ready"
@@ -231,7 +271,7 @@ def run_handoff(g, local):
                 back.wait(timeout=8)
         assert not guarded_db_lock()
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
-            distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests").fetchone()
+            distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests WHERE id!='fixture-scheduled-no-usage'").fetchone()
             assert (distinct,count,total)==(8,8,6538), (distinct,count,total)
             assert c.execute("SELECT COUNT(*) FROM requests WHERE status != 'settled'").fetchone()[0] == 0
             assert g["ws_state"].witness()==[("settled",1507,"finalized")]
@@ -248,13 +288,14 @@ def run_handoff(g, local):
                                    ("stepaudio-2.5-tts","settled","finalized",580)], final_audio
         assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
         assert dispatch_schema() == migrated
+        assert scheduled_witness() == (("settled",127),1,1) and not sock.exists()
         assert not g["mistakes"]
         assert len(fixed_sni) == 12, fixed_sni
         print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"fixed_step_plan_served_via_mock_tls":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"fixed_step_plan_served_via_mock_tls":True,"scheduler_same_runtime_sqlite":True,"scheduled_debit":127,"scheduler_removed_before_rollback":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()

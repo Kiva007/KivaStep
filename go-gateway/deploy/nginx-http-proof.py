@@ -67,7 +67,7 @@ def extra_http(g, headers):
     req, db = g["request"], g["state"]
     def rows():
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
-            return c.execute("SELECT status,consumed,settle_reason FROM requests ORDER BY rowid").fetchall()
+            return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE id!='fixture-scheduled-no-usage' ORDER BY rowid").fetchall()
     before = rows()
     assert len(before) == 2 and all(r == ("settled", 394, "stream_done_usage") for r in before)
     assert req(19091, "GET", "/dashboard?view=logs")[0] == 401

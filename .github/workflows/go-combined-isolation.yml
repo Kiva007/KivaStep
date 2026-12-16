@@ -1,4 +1,4 @@
-name: "Fixed Step Plan serving in the release rehearsal (production locked)"
+name: "Integrated fixed-serving and scheduler release rehearsal (production locked)"
 
 on:
   push:
