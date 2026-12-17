@@ -42,7 +42,10 @@ def recv(f,masked):
 def accept(k):return base64.b64encode(hashlib.sha1((k+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
 def origin(h,s):
     try:
-        assert h.headers["Authorization"]=="Bearer synthetic-provider-fixture-not-a-secret"
+        # The real-release lane has already atomically rotated its
+        # disposable credential between startup and inference.
+        expected = "synthetic-provider-after-rotation-not-real" if s.db.parent == Path("/var/lib/kivastep-prod") else "synthetic-provider-fixture-not-a-secret"
+        assert h.headers["Authorization"] == "Bearer " + expected
         assert h.path==PATH and h.headers["Upgrade"].lower()=="websocket"
         s.upgrades+=1;assert s.upgrades==1
         h.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: "+accept(h.headers["Sec-WebSocket-Key"])+"\r\n\r\n").encode())
