@@ -27,13 +27,16 @@ type releaseProfile struct {
 	CredentialsDir   string `json:"credentials_directory"`
 	PublicHost       string `json:"public_host"`
 	AdminFile        string `json:"admin_password_file"`
+	OperatorUID uint32 `json:"operator_uid,omitempty"`
+	OperatorGID uint32 `json:"operator_gid,omitempty"`
+	AudioMembers []string `json:"audio_member_ids,omitempty"`
 }
 
 func (p *releaseProfile) valid() bool {
 	return p != nil && p.EnableProduction &&
 		p.StateDir == releaseStateDir && p.CredentialsDir == releaseCredentialDir &&
 		p.PublicHost == releasePublicHost && filepath.Clean(p.AdminFile) == p.AdminFile &&
-		filepath.Dir(p.AdminFile) == releaseCredentialDir && validReleaseBasename(filepath.Base(p.AdminFile))
+		filepath.Dir(p.AdminFile) == releaseCredentialDir && validReleaseBasename(filepath.Base(p.AdminFile)) && validInstalledRehearsalRoster(p.AudioMembers)
 }
 
 func validReleaseBasename(s string) bool {
@@ -49,7 +52,6 @@ func validReleaseBasename(s string) bool {
 	return true
 }
 
-var errReleaseNotServing = errors.New("release serving is closed: production router policies, live writer ownership and verified legacy disposer fencing are not established")
 var errReleaseSnapshot = errors.New("release preflight requires a compatible completed offline SQLite snapshot in a private temporary directory")
 
 // Enumerate columns used by admission, billing/repair, and member/admin/Key
@@ -120,7 +122,7 @@ func CheckReleaseProfile(ctx context.Context, cfg DeploymentConfig, snapshot str
 	}
 	report := ReleasePreflightReport{
 		LegacySchema: true, StepPlanHTTPS: releaseUpstream, StepPlanRealtime: releaseRealtime,
-		Unmet: []string{"production_router_policies", "live_writer_ownership", "legacy_disposer_fencing"},
+		Unmet: []string{"live_writer_ownership", "legacy_disposer_fencing"},
 	}
 	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM main.requests WHERE status='inflight')").Scan(&report.Inflight); err != nil {
 		return ReleasePreflightReport{}, errReleaseSnapshot

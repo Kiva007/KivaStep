@@ -24,9 +24,8 @@ type releaseIdentityPolicies struct {
 	memberPolicy func(http.Handler) http.Handler
 }
 
-// These are reusable policy dependencies. No command wires them to a
-// production listener. The activation owner still needs the fenced writer,
-// vetted credentials, production transport and feature admission.
+// These policies protect public serving from the fixed reverse-proxy path.
+// Only the activation owner may combine them with mutation-capable resources.
 func newReleaseIdentityPolicies(l *ledger, c releaseIdentityConfig) (releaseIdentityPolicies, error) {
 	if c.PublicHost != releasePolicyHost || !utf8.ValidString(c.AdminPassword) ||
 		utf8.RuneCountInString(c.AdminPassword) < 20 || len(c.AdminPassword) > 200 ||

@@ -31,8 +31,7 @@ type releaseCredentials struct {
 	loadProvider func(context.Context)(string,error)
 }
 
-// This is the resource factory for a future authorized release entry, not
-// a production mode switch. RunDeploymentGateway does not call it yet. The
+// This is the production resource authority. The
 // caller must complete the writer/scheduler handoff before the root marker
 // is installed, and supply a callback that owns the complete serve/drain
 // lifecycle. A separate private operator channel must own manual disposal.
@@ -40,11 +39,15 @@ func withReleaseInputs(ctx context.Context, cfg DeploymentConfig, work func(*led
 	if os.Geteuid() == 0 || cfg.Mode != "release" || !cfg.valid() || !hasReleaseAuthority() {
 		return errReleaseAuthority
 	}
+	if !hasReleaseMarker(legacyFenceFile,legacyFenceContents) { return errReleaseLegacyFence }
+	if cfg.Release.OperatorUID == 0 || cfg.Release.OperatorGID == 0 { return errPrivateDisposition }
 	return withReleaseResources(ctx, cfg.Release.StateDir, cfg.Release.CredentialsDir,
 		filepath.Base(cfg.Release.AdminFile), work)
 }
 
-func hasReleaseAuthority() bool {
+func hasReleaseAuthority() bool { return hasReleaseMarker(releaseAuthorityFile,releaseAuthorityContents) }
+
+func hasReleaseMarker(name,contents string) bool {
 	dir, info, err := releaseOpenDir(releaseAuthorityDir)
 	if err != nil {
 		return false
@@ -53,16 +56,16 @@ func hasReleaseAuthority() bool {
 	if !releaseOwner(info, 0, false) || info.Mode().Perm() != 0o755 {
 		return false
 	}
-	file, st, err := releaseOpenFile(dir, releaseAuthorityFile)
+	file, st, err := releaseOpenFile(dir,name)
 	if err != nil {
 		return false
 	}
 	defer file.Close()
-	if !releaseOwner(st, 0, true) || st.Mode().Perm() != 0o444 || st.Size() != int64(len(releaseAuthorityContents)) {
+	if !releaseOwner(st, 0, true) || st.Mode().Perm() != 0o444 || st.Size() != int64(len(contents)) {
 		return false
 	}
-	data, err := io.ReadAll(io.LimitReader(file, int64(len(releaseAuthorityContents))+1))
-	return err == nil && string(data) == releaseAuthorityContents
+	data, err := io.ReadAll(io.LimitReader(file, int64(len(contents))+1))
+	return err == nil && string(data) == contents
 }
 
 func releaseOwner(info os.FileInfo, uid uint32, oneLink bool) bool {

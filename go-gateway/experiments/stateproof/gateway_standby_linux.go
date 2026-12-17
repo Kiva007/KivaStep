@@ -87,13 +87,13 @@ func (c DeploymentConfig) valid() bool {
 }
 
 // RunDeploymentGateway selects an offline standby listener or the guarded
-// isolated router. No production-serving mode or credentials are accepted.
+// isolated router, or separately authorized and fenced release entry.
 func RunDeploymentGateway(ctx context.Context, cfg DeploymentConfig, ready func(net.Addr) error) error {
 	if !cfg.valid() {
 		return errors.New("invalid gateway configuration")
 	}
 	if cfg.Mode == "release" {
-		return errReleaseNotServing
+		return runReleaseGateway(ctx,cfg,ready)
 	}
 	if cfg.Mode == "standby" {
 		return RunDeploymentStandby(ctx, cfg, ready)

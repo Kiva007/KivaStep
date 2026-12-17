@@ -52,7 +52,7 @@ func newFixtureProviderClients(mock, key string, roots *x509.CertPool, realtime 
 }
 
 // newFixedProviderClients has no user-selected URL, proxy, CA or fallback.
-// Constructing these clients does not dial. No serving mode selects them yet.
+// Constructing these clients does not dial. Guarded release and its rehearsal select them.
 func newFixedProviderClients(key string) (gatewayProviderClients, error) {
 	text, err := chat.NewStepPlanTransport(key)
 	if err != nil { return gatewayProviderClients{}, err }

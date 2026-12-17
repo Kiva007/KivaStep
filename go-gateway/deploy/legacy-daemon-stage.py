@@ -22,22 +22,32 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 base, nginx, legacy, outer_net = sys.argv[1:5]
-assert len(sys.argv)==7
+assert len(sys.argv) in {7,8}
+release_rehearsal = len(sys.argv) == 8 and sys.argv[7] == 'real-release'
 go_bin = Path(sys.argv[5]).resolve(strict=True)
 gateway_digest = sys.argv[6]
 assert go_bin.name == "kivastep-gateway" and hashlib.sha256(go_bin.read_bytes()).hexdigest() == gateway_digest
-if go_bin is not None:
+if release_rehearsal:
+    mount_paths = {ln.split()[4] for ln in Path("/proc/self/mountinfo").read_text().splitlines()}
+    assert {"/var/lib", "/etc", "/run", "/var/lib/kivastep-prod", "/etc/kivastep-prod",
+            "/run/kivastep-release", "/run/kivastep-release/operator"} <= mount_paths
+    assert Path("/var/lib/kivastep-prod").samefile(Path(base)/"release-state")
+    assert Path("/etc/kivastep-prod").samefile(Path(base)/"release-secrets")
+    assert Path("/run/kivastep-release/operator").samefile(Path(base)/"release-operator")
+    base = "/var/lib/kivastep-prod"
+elif go_bin is not None:
     import tempfile
     # Within PrivateTmp; only disposable synthetic state may use isolated-fixture config.
     private_state = tempfile.TemporaryDirectory(prefix="kivastep-stateproof-", dir="/tmp")
     base = private_state.name
 base, legacy = Path(base).resolve(strict=True), Path(legacy).resolve(strict=True)
-assert base.name.startswith("kivastep-stateproof-") and stat.S_IMODE(base.stat().st_mode) == 0o700
+assert (release_rehearsal or base.name.startswith("kivastep-stateproof-")) and stat.S_IMODE(base.stat().st_mode) == 0o700
 assert os.getuid() != 0 and Path("/proc/1/comm").read_text().strip() == "systemd"
 assert os.readlink("/proc/self/ns/net") != outer_net
 assert sorted(n for _, n in socket.if_nameindex()) == ["lo"]
 assert "NoNewPrivs:\t1" in Path("/proc/self/status").read_text()
-assert not Path("/etc/kivastep-prod").exists() and not Path("/var/lib/kivastep-prod").exists()
+if not release_rehearsal:
+    assert not Path("/etc/kivastep-prod").exists() and not Path("/var/lib/kivastep-prod").exists()
 sys.path.insert(0, str(legacy))
 from ledger import Ledger
 
@@ -206,7 +216,7 @@ def one_stream(payload, headers):
 
 def rows():
     with contextlib.closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as c:
-        return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE id!='fixture-scheduled-no-usage' ORDER BY rowid").fetchall()
+        return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE id NOT IN ('fixture-scheduled-no-usage','fixture-manual-no-usage') ORDER BY rowid").fetchall()
 
 
 conf = base / "stage-nginx.conf"

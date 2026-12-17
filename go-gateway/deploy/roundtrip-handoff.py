@@ -18,7 +18,8 @@ import threading
 
 def run_handoff(g, local):
     base, go, db = g["base"], g["go_bin"], g["state"]
-    assert base.parent == Path("/tmp") and base.name.startswith("kivastep-stateproof-")
+    release_rehearsal = g["release_rehearsal"]
+    assert base == Path("/var/lib/kivastep-prod") if release_rehearsal else (base.parent == Path("/tmp") and base.name.startswith("kivastep-stateproof-"))
     assert go.is_file() and not go.is_symlink()
     rows, req, wait = g["rows"], g["request"], g["wait_for"]
     def rows():
@@ -76,33 +77,43 @@ def run_handoff(g, local):
     direct.socket = fixed_tls.wrap_socket(direct.socket, server_side=True)
     threading.Thread(target=direct.serve_forever, daemon=True).start()
     config = base / "deployment-fixture.json"
-    credential_dir = base / "credentials"
-    credential_dir.mkdir(mode=0o700)
+    credential_dir = Path("/etc/kivastep-prod") if release_rehearsal else base / "credentials"
+    if not release_rehearsal:
+        credential_dir.mkdir(mode=0o700)
     for basename, value in {"stepfun.key":g["upstream"].read_text().strip().encode()+b"\n",
                             "admin.password":g["http_proof"]["ADMIN"].strip().encode()+b"\n",
                             "key-encryption.key":g["enc"].read_bytes()}.items():
         secret = credential_dir / basename
         secret.write_bytes(value)
         assert secret.stat().st_mode & 0o777 == 0o600
-    config.write_text(json.dumps({"mode":"isolated-installed","listen":"127.0.0.1:0",
+    release_config = {"mode":"release","listen":"127.0.0.1:8775","release":{
+        "enable_production":True,"state_directory":str(base),"credentials_directory":str(credential_dir),
+        "public_host":g["RELEASE_HOST"],"admin_password_file":str(credential_dir/"admin.password"),
+        "operator_uid":os.geteuid(),"operator_gid":os.getegid(),"audio_member_ids":[g["member"]]}}
+    config.write_text(json.dumps(release_config if release_rehearsal else {"mode":"isolated-installed","listen":"127.0.0.1:0",
         "isolated_installed":{"state_root":str(base),"mock_tls":f"127.0.0.1:{direct.server_port}",
                               "rehearse_release_identity":True,"rehearse_fixed_origin":True,"rehearse_scheduler":True,"audio_member_ids":[g["member"]]},
         "isolated_audio_chat":True,"isolated_realtime":True}))
     assert config.stat().st_mode & 0o777 == 0o600
-    jobs = base / "scheduled-operator"
-    jobs.mkdir(mode=0o700)
+    jobs = Path("/run/kivastep-release/operator") if release_rehearsal else base / "scheduled-operator"
+    if not release_rehearsal:
+        jobs.mkdir(mode=0o700)
+    manual_sock = jobs / "disposition.sock"
+    manual_id = "fixture-manual-no-usage"
     job_lock = base / ".kivastep-stateproof.writer.lock"
     job_lock.touch(mode=0o600, exist_ok=False)
     sock = jobs / "scheduler.sock"
     row_id = "fixture-scheduled-no-usage"
     job_id = "fixture-tracked-page"
-    def scheduled(body):
+    def private_call(body, target):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(6)
-            conn.connect(str(sock))
+            conn.connect(str(target))
             conn.sendall(json.dumps(body).encode()+b"\n")
             with conn.makefile("rb") as data:
                 return json.loads(data.readline(2048))
+    def scheduled(body):
+        return private_call(body, sock)
     def scheduled_witness():
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
             row = c.execute("SELECT status,consumed FROM requests WHERE id=?", (row_id,)).fetchone()
@@ -123,13 +134,17 @@ def run_handoff(g, local):
         old.terminate()
         old.wait(timeout=6)
         # Synthetic-only pre-activation seed with the old gateway stopped.
-        assert base.name.startswith("kivastep-stateproof-") and not sock.exists()
+        assert (release_rehearsal or base.name.startswith("kivastep-stateproof-")) and not sock.exists() and not manual_sock.exists()
         with contextlib.closing(sqlite3.connect(db)) as c:
             with c:
                 c.execute("""INSERT INTO requests
 (id,member_id,period,model,reserved,status,at,settle_reason,probe_delta,probe_status,probe_pre_remaining,probe_post_remaining)
 VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstream_timeout',127,'ok',800001,799874)""",
                           (row_id,g["member"]))
+                if release_rehearsal:
+                    c.execute("""INSERT INTO requests
+(id,member_id,period,model,reserved,status,at,settle_reason,probe_delta,probe_status,probe_pre_remaining,probe_post_remaining)
+VALUES (?, ?, '2001-01', 'step-5', 192, 'unknown', '2001-01-01T00:00:02+00:00','upstream_timeout',129,'ok',720001,719872)""",(manual_id,g["member"]))
 
         def guarded_db_lock():
             with Path(str(db)+".lock").open("a") as f:
@@ -214,13 +229,18 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
                     raise RuntimeError("Go readiness: " + gerr.read_text()[-500:])
                 port = int(gout.read_text().strip().split(":")[-1])
                 release_port = port
-                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == "isolated-release-fixed-origin"
+                assert json.loads(req(port, "GET", "/healthz")[1])["mode"] == ("prod-real" if release_rehearsal else "isolated-release-fixed-origin")
                 assert guarded_db_lock() and rows() == [settled]
                 migrated = dispatch_schema()
                 assert migrated and "REFERENCES requests(id)" in migrated[0]
                 with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
                     assert c.execute("SELECT count(*) FROM go_dispatch").fetchone()[0] == 0
                 assert (sock.stat().st_mode & 0o777) == 0o600 and guarded_db_lock()
+                if release_rehearsal:
+                    assert manual_sock.stat().st_mode & 0o777 == 0o600
+                    cmd = {"op":"manual","request_id":manual_id}
+                    assert private_call(cmd, manual_sock)["credits"] == 129
+                    assert private_call(cmd, manual_sock)["state"] == "unchanged"
                 assert scheduled_witness() == (("unknown",None),0,0)
                 assert scheduled({"op":"query","job_id":job_id})["state"] == "not_found"
                 request_job = {"op":"submit","job_id":job_id,"after_row_id":0,"limit":5}
@@ -237,6 +257,19 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
                 assert conflict.returncode != 0 and not other_ready.exists()
                 assert b"another gateway owns this state" in conflict.stderr
                 assert rows() == [settled] and not probes and len(posts) == 1
+                if release_rehearsal:
+                    edge_mode(port, False)
+                    model_path = "/step_plan/v1/chat/completions"
+                    provider_file = credential_dir/"stepfun.key"
+                    provider_file.rename(credential_dir/"stepfun.key.offline")
+                    assert req(19091, "POST", model_path, payload, headers)[0] == 503
+                    assert len(posts) == 1 and not probes and rows() == [settled]
+                    candidate_key = credential_dir/"stepfun.key.next"
+                    candidate_key.write_text("synthetic-provider-after-rotation-not-real\n")
+                    candidate_key.rename(provider_file)
+                    (credential_dir/"stepfun.key.offline").unlink()
+                    g["upstream"].write_text(provider_file.read_text().strip())
+                    edge_mode(port, True)
                 drain_request(port, 1, daemon, False)
                 edge_mode(port, False)
                 go_large_asr = g["http_proof"]["large_unauthorized_asr"](g)
@@ -271,7 +304,7 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
                 back.wait(timeout=8)
         assert not guarded_db_lock()
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
-            distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests WHERE id!='fixture-scheduled-no-usage'").fetchone()
+            distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests WHERE id NOT IN ('fixture-scheduled-no-usage','fixture-manual-no-usage')").fetchone()
             assert (distinct,count,total)==(8,8,6538), (distinct,count,total)
             assert c.execute("SELECT COUNT(*) FROM requests WHERE status != 'settled'").fetchone()[0] == 0
             assert g["ws_state"].witness()==[("settled",1507,"finalized")]
@@ -289,13 +322,18 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
         assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
         assert dispatch_schema() == migrated
         assert scheduled_witness() == (("settled",127),1,1) and not sock.exists()
+        assert not manual_sock.exists()
+        if release_rehearsal:
+            with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+                assert c.execute("SELECT status,consumed FROM requests WHERE id=?",(manual_id,)).fetchone() == ("settled",129)
+                assert c.execute("SELECT count(*) FROM audit WHERE action='manual_settle'").fetchone()[0] == 1
         assert not g["mistakes"]
         assert len(fixed_sni) == 12, fixed_sni
         print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"fixed_step_plan_served_via_mock_tls":True,"scheduler_same_runtime_sqlite":True,"scheduled_debit":127,"scheduler_removed_before_rollback":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"real_release_entry":release_rehearsal,"release_private_manual":release_rehearsal,"fixed_step_plan_served_via_mock_tls":True,"scheduler_same_runtime_sqlite":True,"scheduled_debit":127,"scheduler_removed_before_rollback":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()

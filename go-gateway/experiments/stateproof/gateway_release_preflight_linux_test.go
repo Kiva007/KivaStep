@@ -59,7 +59,7 @@ func testReleaseProfilePreflight(t *testing.T, ctx context.Context, exe string) 
 		bad("invalid gateway configuration")
 	}
 	write(cfg)
-	bad("release serving is closed")
+	bad("production activation requires a separately installed root authority marker")
 	bad(errReleaseSnapshot.Error(), "-preflight-snapshot", "/var/lib/kivastep-prod/state.sqlite")
 
 	l, dir := fixture(t)
@@ -92,7 +92,7 @@ func testReleaseProfilePreflight(t *testing.T, ctx context.Context, exe string) 
 		if err != nil || json.Unmarshal(out, &report) != nil ||
 			report.Serving || !report.LegacySchema ||
 			report.StepPlanHTTPS != releaseUpstream || report.StepPlanRealtime != releaseRealtime ||
-			report.Inflight != wantInflight || report.UnresolvedSend != wantIntent || len(report.Unmet) != 3 {
+			report.Inflight != wantInflight || report.UnresolvedSend != wantIntent || len(report.Unmet) != 2 {
 			t.Fatalf("preflight result %q (%v)", out, err)
 		}
 		after, err := os.ReadFile(snapshot)

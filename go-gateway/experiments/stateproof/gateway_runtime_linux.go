@@ -31,6 +31,7 @@ type gatewayTextAdmission interface {
 // drain lifecycle. A route whose policy is absent cannot be mounted.
 type gatewayRuntimeDependencies struct {
 	mode               string
+	slots *chat.Slots
 	transport          *chat.LocalTransport
 	textAdmission      gatewayTextAdmission
 	asrClient          *asr.Client
@@ -57,7 +58,8 @@ func assembleGatewayRuntime(d gatewayRuntimeDependencies) (http.Handler, error) 
 		((d.audioChatAdmission == nil) != (len(d.audioChatMembers) == 0)) {
 		return nil, errors.New(invalid)
 	}
-	slots := &chat.Slots{}
+	slots := d.slots
+	if slots==nil { slots=&chat.Slots{} }
 	completion := &chat.Handler{Transport: d.transport, Ledger: d.textAdmission, Slots: slots, EnableNonstream: true}
 	message := &messages.Handler{Transport: d.transport, Ledger: d.textAdmission, Slots: slots, EnableNonstream: true}
 	recognize := &asr.Handler{Admission: d.asrAdmission, Client: d.asrClient, Slots: slots}
