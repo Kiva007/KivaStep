@@ -42,7 +42,7 @@ def lost_receipt(go, base, backend, env):
                         with upstream.makefile("rb") as response:
                             reply = response.readline(2048)
                         if i == 0:
-                            assert json.loads(reply)["state"] == "completed"
+                            assert json.loads(reply)["state"] == "completed", (reply, os.geteuid())
                         else:
                             client.sendall(reply)
             except BaseException as ex:
