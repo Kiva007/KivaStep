@@ -5,6 +5,7 @@ import http.client
 import http.server
 import json
 import os
+import runpy
 from pathlib import Path
 import signal
 import sqlite3
@@ -95,19 +96,12 @@ def run_handoff(g, local):
     job_lock.touch(mode=0o600, exist_ok=False)
     sock = jobs / "scheduler.sock"
     row_id = "fixture-scheduled-no-usage"
-    job_id = "fixture-tracked-page"
-    def scheduled(body):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(6)
-            conn.connect(str(sock))
-            conn.sendall(json.dumps(body).encode()+b"\n")
-            with conn.makefile("rb") as data:
-                return json.loads(data.readline(2048))
+    caller_proof = runpy.run_path(str(Path(__file__).resolve().parent / "scheduler-caller-proof.py"))
     def scheduled_witness():
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as c:
             row = c.execute("SELECT status,consumed FROM requests WHERE id=?", (row_id,)).fetchone()
             audits = c.execute("SELECT count(*) FROM audit WHERE action='auto_settle' AND member_id=?", (g["member"],)).fetchone()[0]
-            receipts = c.execute("SELECT count(*) FROM go_disposition_jobs WHERE job_id=?", (job_id,)).fetchone()[0]
+            receipts = c.execute("SELECT count(*) FROM go_disposition_jobs").fetchone()[0]
             return row, audits, receipts
 
     go_args = [str(go), "-config", str(config)]
@@ -222,14 +216,8 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
                     assert c.execute("SELECT count(*) FROM go_dispatch").fetchone()[0] == 0
                 assert (sock.stat().st_mode & 0o777) == 0o600 and guarded_db_lock()
                 assert scheduled_witness() == (("unknown",None),0,0)
-                assert scheduled({"op":"query","job_id":job_id})["state"] == "not_found"
-                request_job = {"op":"submit","job_id":job_id,"after_row_id":0,"limit":5}
-                receipt = scheduled(request_job)
-                assert receipt["state"] == "completed" and receipt["settled"] == 1 and receipt["scanned"] == 1
-                assert scheduled({"op":"query","job_id":job_id}) == receipt
-                assert scheduled(request_job) == receipt
-                assert scheduled(dict(request_job,limit=6))["state"] == "conflict"
-                assert scheduled_witness() == (("settled",127),1,1)
+                caller_report = caller_proof["lost_receipt"](go, base, sock, go_env)
+                assert scheduled_witness() == (("settled",127),1,2)
                 assert req(port, "GET", "/scheduler")[0] != 200
                 # Confirm old Python also refuses before Ledger startup or migration.
                 other_ready = base/"refused-ready"
@@ -246,14 +234,24 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
                 assert req(port, "GET", "/admin/disposition")[0] == 404
                 assert not g["token"].startswith("ksm_fixture_")
                 edge_mode(port, True)
-                g["ws"]["roundtrip"](g["ws_state"], port, edge_mode, daemon, guarded_db_lock, g["token"], g["RELEASE_HOST"])
+                stop_go = daemon.terminate
+                drain_report = {}
+                def drain_with_scheduled_job():
+                    daemon.terminate = stop_go
+                    drain_report.update(caller_proof["scheduled_drain"](go, db, sock, daemon, job_lock, g["member"], go_env))
+                daemon.terminate = drain_with_scheduled_job
+                try:
+                    g["ws"]["roundtrip"](g["ws_state"], port, edge_mode, daemon, guarded_db_lock, g["token"], g["RELEASE_HOST"])
+                finally:
+                    daemon.terminate = stop_go
+                assert drain_report.get("released")==1
             finally:
                 stopped.set()
                 if daemon.poll() is None:
                     daemon.terminate()
                     daemon.wait(timeout=8)
         assert not guarded_db_lock() and len(probes) == 6 and not sock.exists()
-        assert scheduled_witness() == (("settled",127),1,1)
+        assert scheduled_witness() == (("settled",127),1,3)
         assert req(19091, "GET", "/mode")[0] == 202
         # No copy, restore or replacement between these commands.
         back_ready = base/"python-back-ready"
@@ -271,9 +269,9 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
                 back.wait(timeout=8)
         assert not guarded_db_lock()
         with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
-            distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests WHERE id!='fixture-scheduled-no-usage'").fetchone()
+            distinct, count, total = c.execute("SELECT COUNT(DISTINCT id),COUNT(*),sum(consumed) FROM requests WHERE id NOT IN ('fixture-scheduled-no-usage','fixture-scheduled-drain')").fetchone()
             assert (distinct,count,total)==(8,8,6538), (distinct,count,total)
-            assert c.execute("SELECT COUNT(*) FROM requests WHERE status != 'settled'").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM requests WHERE status != 'settled' AND id != 'fixture-scheduled-drain'").fetchone()[0] == 0
             assert g["ws_state"].witness()==[("settled",1507,"finalized")]
             go_rows = c.execute("SELECT count(*) FROM requests r JOIN go_dispatch d ON r.id=d.request_id "
                                 "WHERE d.phase='finalized' AND r.probe_delta=394 AND r.probe_status='ok'").fetchone()[0]
@@ -288,14 +286,14 @@ VALUES (?,?,'2001-01','step-5',192,'unknown','2001-01-01T00:00:01+00:00','upstre
                                    ("stepaudio-2.5-tts","settled","finalized",580)], final_audio
         assert (db.stat().st_dev, db.stat().st_ino) == g["db_identity"]
         assert dispatch_schema() == migrated
-        assert scheduled_witness() == (("settled",127),1,1) and not sock.exists()
+        assert scheduled_witness() == (("settled",127),1,3) and not sock.exists()
         assert not g["mistakes"]
         assert len(fixed_sni) == 12, fixed_sni
         print(json.dumps({"sequence":["python","go-config-entry","python"],"gateway_sha256":g["gateway_digest"],"db_inode_unchanged":True,
                           "edge_pid_unchanged":edge.poll() is None,"model_post_counts":[1,1,1],
                           "settled_credits":[394,394,394],"row_ids_distinct":8,"extra_http_credits":extra_receipts,
                           "large_unauthorized_asr":{"python":local["python_large_asr"],"go":go_large_asr},"ws_upgrades":1,"ws_response_create":1,"ws_charge":1507,"new_upgrade_during_drain":503,"go_quota_gets":6,
-                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"fixed_step_plan_served_via_mock_tls":True,"scheduler_same_runtime_sqlite":True,"scheduled_debit":127,"scheduler_removed_before_rollback":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
+                          "go_finalized_probe":394,"installed_config_entry":True,"release_identity_via_nginx":True,"fixed_step_plan_served_via_mock_tls":True,"scheduler_same_runtime_sqlite":True,"scheduled_debit":127,"scheduled_caller_pages":caller_report["pages"],"scheduled_caller_lost_receipt_recovered":True,"scheduled_job_drained_before_rollback":True,"scheduler_removed_before_rollback":True,"audio_dispatch_intent_and_finalized":True,"additive_dispatch_migration_under_both_locks":True,"bidirectional_conflicting_start":"refused before work",
                           "local_disposer":"not started","authority":"isolated CI, not production"}))
     finally:
         stopped.set()

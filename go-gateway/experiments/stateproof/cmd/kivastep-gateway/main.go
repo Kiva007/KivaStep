@@ -20,7 +20,21 @@ func main() {
 	config := flag.String("config", "", "path to gateway JSON configuration")
 	snapshot := flag.String("preflight-snapshot", "", "completed private offline snapshot for release configuration preflight")
 	fixed := flag.Bool("check-fixed-provider-factory", false, "construct fixed clients on installed rehearsal material without opening a listener")
+	schedulerSocket:=flag.String("scheduler-socket","","private scheduled disposition Unix socket")
+	schedulerCycle:=flag.String("scheduler-cycle","","stable scheduler cycle ID, reused on retry")
+	schedulerPage:=flag.Int("scheduler-page-size",16,"scheduled disposition page size")
+	schedulerMax:=flag.Int("scheduler-max-pages",32,"maximum scheduled pages per invocation")
 	flag.Parse()
+	if *schedulerSocket!="" {
+		if flag.NArg()!=0||*config!=""||*snapshot!=""||*fixed{os.Exit(2)}
+		ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM)
+		defer stop()
+		report,err:=stateproof.RunScheduledCaller(ctx,*schedulerSocket,*schedulerCycle,*schedulerPage,*schedulerMax)
+		if err!=nil{fmt.Fprintln(os.Stderr,err);os.Exit(1)}
+		if json.NewEncoder(os.Stdout).Encode(report)!=nil{os.Exit(1)}
+		if !report.Done{os.Exit(3)}
+		return
+	}
 	if flag.NArg() != 0 || *config == "" || (*fixed && *snapshot != "") {
 		fmt.Fprintln(os.Stderr, "usage: kivastep-gateway -config <gateway.json>")
 		os.Exit(2)

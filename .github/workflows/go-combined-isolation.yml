@@ -2,14 +2,14 @@ name: "Integrated fixed-serving and scheduler release rehearsal (production lock
 
 on:
   push:
-    branches: ['verify/go-fixed-release-serving-rehearsal']
+    branches: ['verify/go-scheduled-caller']
 
 permissions:
   contents: read
 
 jobs:
   stateproof:
-    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-fixed-release-serving-rehearsal' && !github.event.deleted
+    if: github.repository == 'Kiva007/KivaStep' && github.ref == 'refs/heads/verify/go-scheduled-caller' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
