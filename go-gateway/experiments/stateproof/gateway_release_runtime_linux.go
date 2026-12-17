@@ -53,11 +53,15 @@ func serveReleaseLocked(ctx context.Context, cfg DeploymentConfig, l *ledger, cr
 		if len(roster)!=0 {
 			deps.audioChatAdmission=fixtureAudioChatAdmission{admission}
 			deps.audioChatMembers=roster
-			deps.realtime=func(slots *chat.Slots)(http.Handler,error){
-				return newGatewayRealtimeRoute(l,slots,clients.realtime,secret,
-					func(r *http.Request)bool{return r.Host==releasePolicyHost&&localProxyPeer(r.RemoteAddr)},
-					func(token string)bool{return strings.HasPrefix(token,"ksm_")},roster),nil
-			}
+		}
+		// Realtime is open to authenticated members in pinned Python;
+		// only Audio Chat uses the explicit cohort.
+		deps.realtime=func(slots *chat.Slots)(http.Handler,error){
+			route:=newGatewayRealtimeRoute(l,slots,clients.realtime,secret,
+				func(r *http.Request)bool{return r.Host==releasePolicyHost&&localProxyPeer(r.RemoteAddr)},
+				func(token string)bool{return strings.HasPrefix(token,"ksm_")},nil)
+			route.allowedMember=func(string)bool{return true}
+			return route,nil
 		}
 		return assembleGatewayRuntime(deps)
 	}

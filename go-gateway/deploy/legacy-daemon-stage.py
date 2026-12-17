@@ -73,7 +73,7 @@ if go_bin:
     http_proof = runpy.run_path(str(Path(__file__).resolve().parent / "nginx-http-proof.py"))
 db_identity = (state.stat().st_dev, state.stat().st_ino)
 cert, priv = base / "mock-ca.pem", base / "mock-ca.key"
-subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+subprocess.run(["openssl", "req", "-config", "/dev/null", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                 "-subj", "/CN=api.stepfun.com", "-addext", "subjectAltName=DNS:api.stepfun.com,IP:127.0.0.1",
                 "-keyout", str(priv), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
