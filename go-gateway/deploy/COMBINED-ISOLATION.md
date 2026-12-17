@@ -26,32 +26,29 @@ a durable send intent visible at the mock provider before handling each
 request and a finalized row afterwards. The SQLite route tests additionally
 require zero provider POSTs on arm failure and one debit after a lost Finish ACK.
 
-The isolated installed entry uses a non-root, loopback-only config, existing marked SQLite and a separate 0700 credentials directory. Under both stable writer locks, it reads the trimmed provider and admin files and exact 32 raw AEAD bytes with no symlinks, external paths, or fallback. It exposes no production mode. The Nginx handoff requires its distinct health report; a separate installed-entry end-to-end test requires authorized one-time manual settlement and restart replay.
+The isolated installed entry uses a non-root, loopback-only config, existing marked SQLite and a separate 0700 credentials directory. Under both stable writer locks, it reads the trimmed provider and admin files and exact 32 raw AEAD bytes with no symlinks, external paths, or fallback. This isolated profile remains separate from release mode. An installed-entry end-to-end test requires authorized one-time manual settlement and restart replay.
 
 The exact deployment-entry binary also runs an installed-mode offline preflight
 that constructs the fixed Step Plan clients, using only marked rehearsal
 credentials. The process does not listen, open the ledger or dispatch any call.
 The installed Realtime test uses a different valid member Key for the WebSocket
 than the HTTP request and checks that the chosen Key, shared member concurrency
-slot and durable settlement are used. The production service mode is still not
-enabled: fixed clients are constructed by preflight, not selected by serving.
+slot and durable settlement are used. The preflight alone does not prove that release serving uses the clients; the Nginx gate below does.
 
 The same executable runs the release-profile offline check, the guarded
 resource factory on disposable paths, and the private Unix review gate.
-In the Nginx round trip, the Go leg uses the explicit installed rehearsal
-release-identity policy, a new Key issued by the pinned legacy ledger,
+In the Nginx round trip, the Go leg uses the release identity policy,
+a new Key issued by the pinned legacy ledger,
 and an explicit audio member roster. It requires the canonical public Host
 through loopback; a wrong Host or forged forwarded Host is denied. The
 public-profile route excludes private manual disposition. All origin
-traffic is loopback TLS; the fixed Step Plan factory runs separately with
-no socket or request. The actual release service entry remains locked.
+traffic is loopback TLS; the actual release process selects the fixed Step Plan clients.
 
 The Go Nginx leg selects the fixed Step Plan serving factory. The disposable
 systemd service has only loopback and a private hosts file resolving the fixed
 provider name to 127.0.0.1. Its mock on port 443 verifies SNI and HTTP Host and
 presents a local certificate for the fixed name. No URL or address override
-is introduced in the provider, and no external request is sent. Production
-release mode remains locked.
+is introduced in the provider, and no external request is sent. Live production authorization is unchanged.
 
 The fixed-origin rehearsal also uses the guarded release resource opener and
 starts the scoped Unix scheduler in the same Go process. On the same SQLite
@@ -59,3 +56,19 @@ inode it settles one pre-seeded synthetic job once, returns a durable receipt
 on query/retry, rejects a conflicting retry, and removes the socket before
 Python resumes. The operator is the disposable service UID in this proof;
 production scheduler identity and activation are not exercised.
+
+## Canonical release-mode witness
+
+The Nginx gate now starts the actual guarded `mode=release` at its fixed loopback
+address and fixed filesystem paths. A disposable transient systemd service
+masks the host's `/etc`, `/var/lib`, and `/run`, then binds only fixture-owned
+directories there. Its network has only loopback; the fixed Step Plan origin
+resolves to the local TLS mock. Synthetic root authority and legacy-closure
+attestations exist only in that isolated namespace. The same binary supplies
+the restricted scheduler client for multipage jobs and retries a deliberately
+lost response without a second mutation. At handoff, an already admitted
+scheduled job and Realtime complete while both leases are held; private
+sockets are gone before Python resumes. The separate manual and scheduled
+outcomes are asserted without hiding them inside the eight inference rows.
+This does not create, validate or authorize actual production closure markers,
+change production permissions, or start Go with any live configuration.

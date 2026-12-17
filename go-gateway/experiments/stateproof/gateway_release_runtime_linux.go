@@ -5,6 +5,8 @@ package stateproof
 import (
 	"context"
 	"errors"
+	"io"
+	"time"
 	"net"
 	"net/http"
 	"os"
@@ -142,5 +144,34 @@ func (a *releaseRotationRouter) ServeHTTP(w http.ResponseWriter,r *http.Request)
 		panelReadError(w,503,"upstream_credential_unavailable")
 		return
 	}
+	if r.Method == http.MethodPost && (r.URL.EscapedPath()=="/step_plan/v1/audio/asr/sse" || r.URL.EscapedPath()=="/v1/audio/asr/sse") {
+		next.ServeHTTP(&releaseASRResponse{ResponseWriter:w,req:r},r)
+		return
+	}
 	next.ServeHTTP(w,r)
+}
+
+// Nginx buffers ASR and writes it to this loopback server. For a rejected
+// Content-Length above Go's 256 KiB automatic discard, abandoning unread
+// bytes may reset TCP before Nginx relays the already decided 401.
+// Discard only after rejection, with a finite byte/time limit, no upload
+// parsing, no origin or ledger, and no rejected 100-continue.
+type releaseASRResponse struct {
+	http.ResponseWriter
+	req *http.Request
+}
+
+func (w *releaseASRResponse) Unwrap() http.ResponseWriter {return w.ResponseWriter}
+func (w *releaseASRResponse) WriteHeader(status int) {
+	const maxBuffered = 10<<20 // deployed Nginx ASR location
+	r:=w.req
+	if status==http.StatusUnauthorized && r.Body!=nil && r.ContentLength>256<<10 &&
+		r.ContentLength<=maxBuffered && len(r.TransferEncoding)==0 && r.Header.Get("Expect")==""{
+		c:=http.NewResponseController(w.ResponseWriter)
+		if c.SetReadDeadline(time.Now().Add(2*time.Second))==nil {
+			_,_=io.CopyN(io.Discard,r.Body,r.ContentLength)
+			w.Header().Set("Connection","close")
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
 }
