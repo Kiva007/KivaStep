@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -17,9 +18,13 @@ def cli(go, sock, cycle, page, pages):
 
 
 def lost_receipt(go, base, backend, env):
-    directory = base / "caller-relay"
-    directory.mkdir(mode=0o700)
-    path = directory / "scheduler.sock"
+    # Do not change the opened state directory metadata. The Go loader
+    # deliberately fences parent-directory link/inode changes during serving.
+    with tempfile.TemporaryDirectory(prefix="ks-scheduler-relay-", dir="/tmp") as directory:
+        return lost_receipt_at(go, Path(directory) / "scheduler.sock", backend, env)
+
+
+def lost_receipt_at(go, path, backend, env):
     seen, errors = [], []
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as relay:
         relay.bind(str(path))
