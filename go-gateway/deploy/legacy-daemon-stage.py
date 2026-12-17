@@ -206,7 +206,7 @@ def one_stream(payload, headers):
 
 def rows():
     with contextlib.closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as c:
-        return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE id!='fixture-scheduled-no-usage' ORDER BY rowid").fetchall()
+        return c.execute("SELECT status,consumed,settle_reason FROM requests WHERE id NOT IN ('fixture-scheduled-no-usage','fixture-scheduled-drain') ORDER BY rowid").fetchall()
 
 
 conf = base / "stage-nginx.conf"
