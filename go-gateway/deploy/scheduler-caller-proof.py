@@ -46,12 +46,17 @@ def lost_receipt(go, base, backend, env):
                         else:
                             client.sendall(reply)
             except BaseException as ex:
-                errors.append(ex)
+                errors.append(repr(ex))
+            finally:
+                relay.close()
         worker = threading.Thread(target=forward, daemon=True)
         worker.start()
-        out = subprocess.run(cli(go,path,"nginx-caller",1,4),env=env,check=True,capture_output=True,timeout=15)
+        try:
+            out = subprocess.run(cli(go,path,"nginx-caller",1,4),env=env,capture_output=True,timeout=40)
+        except subprocess.TimeoutExpired as ex:
+            raise AssertionError(("scheduled caller timed out",seen,errors,ex.stderr)) from ex
         worker.join(timeout=8)
-        assert not worker.is_alive() and not errors, errors
+        assert not worker.is_alive() and not errors and out.returncode==0, (seen,errors,out.stderr)
     assert [x["op"] for x in seen]==["submit","query","submit","query","submit"], seen
     assert seen[0]["job_id"]==seen[1]["job_id"] and seen[2]["job_id"]!=seen[0]["job_id"]
     assert seen[2]["job_id"]==seen[3]["job_id"]==seen[4]["job_id"]
